@@ -143,6 +143,9 @@ The setup and the conclusions are in [record 47](../../../../spec/decisions/0047
 until a request was answered, "segments sent again" and "lost SYNs" are the machine's TCP counters, and lines with "start" are the times of a run
 that took longer than 1.4 s. The files are in [`runs/open-reads`](runs/open-reads).
 
+**All times here include the end of the process.** Where they are about 5 s, most of it can be the process waiting for lost look-ups
+after its answer, as [measured on 2026-12-30](../2026-12-30/README.md).
+
 - `look-ups.txt`: a sum over large files, with its connections, its name look-ups, and what the network dropped. A raw socket on the network interface
   saw the packets from and to port 53, `ethtool -S` counted the dropped ones, and `nstat` the connections. "Most packets in 1 s" counts questions and
   answers.

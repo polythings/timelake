@@ -1,0 +1,93 @@
+"""When a query's answer is there, and when its process has ended: two builds in turns, on S3 without a proxy."""
+
+import os, re, select, statistics, subprocess, sys, time
+
+root, rounds, seconds = sys.argv[1], int(sys.argv[2]), time.time() + 60 * float(sys.argv[3])
+os.chdir("target/ends")
+QUERIES = {
+    "sum": (f"{root}/bigfiles/lake", "SELECT sum(a), sum(b), sum(c) FROM big.r"),
+    "export": (f"{root}/export636b/lake", "COPY (SELECT * FROM tenants.readings WHERE customer = 'c099') TO 'o.parquet' STORED AS PARQUET OPTIONS ('format.compression' 'zstd(3)')"),
+}
+route = subprocess.run(["ip", "-o", "route", "get", "1.1.1.1"], capture_output=True, text=True).stdout
+interface = re.search(r"dev (\S+)", route)[1]
+
+
+def counters():
+    snmp = [line.split() for line in open("/proc/net/snmp")]
+    named = {f"{a[0]}{k}": int(v) for a, b in zip(snmp[::2], snmp[1::2]) for k, v in zip(a[1:], b[1:])}
+    driver = subprocess.run(["ethtool", "-S", interface], capture_output=True, text=True).stdout
+    dropped = re.search(r"linklocal_allowance_exceeded: (\d+)", driver)[1]
+    return named["Tcp:ActiveOpens"], named["Udp:OutDatagrams"], int(dropped)
+
+
+def run(build, query, prefix=(), env=None, watch=None):
+    lake, sql = QUERIES[query]
+    before = counters()
+    with open("stderr", "w") as err:
+        start = time.monotonic()
+        p = subprocess.Popen([*prefix, f"./cli-{build}", "-w", lake, "sql", sql, "--stats", "--format", "csv"], stdout=subprocess.PIPE, stderr=err, env={**os.environ, **(env or {})})
+        out, answer = b"", None
+        while data := os.read(p.stdout.fileno(), 65536):
+            out += data
+            answer = time.monotonic() - start
+            if watch:
+                watch(p, start)
+                watch = None
+        p.wait()
+        ended = time.monotonic() - start
+    if p.returncode:
+        sys.exit(f"{build} {query}: exit {p.returncode}\n{open('stderr').read()[-1500:]}")
+    after = counters()
+    requests = re.search(r"requests: (\d+)", open("stderr").read())
+    return answer, ended, int(requests[1]) if requests else 0, *(b - a for a, b in zip(before, after)), out.decode().split("\n")[-2][:60]
+
+
+print("query build run | answer s | process ended s | requests | connections opened | datagrams sent | look-ups dropped | answer", flush=True)
+got = {}
+for turn in range(rounds):
+    cases = [(q, b) for q in QUERIES for b in ("before", "after")]
+    for query, build in cases if turn % 2 else reversed(cases):
+        if time.time() > seconds:
+            break
+        r = run(build, query)
+        got.setdefault((query, build), []).append(r)
+        print(f"{query:6} {build:6} {turn + 1:2} | {r[0]:5.2f} | {r[1]:5.2f} | {r[2]:5} | {r[3]:4} | {r[4]:5} | {r[5]:4} | {r[6]}", flush=True)
+        time.sleep(1.5)
+print("\nmedian (least to most), s")
+for (query, build), v in sorted(got.items()):
+    a, e, w = [x[0] for x in v], [x[1] for x in v], [x[1] - x[0] for x in v]
+    f = lambda x: f"{statistics.median(x):5.2f} ({min(x):.2f} to {max(x):.2f})"
+    print(f"{query:6} {build:6} {len(v)} runs: answer {f(a)}, over 4 s {sum(x > 4 for x in a)}; from the answer to the end {f(w)}, over 4 s {sum(x > 4 for x in w)}; whole process {f(e)}; connections {statistics.median(x[3] for x in v):.0f}, dropped {statistics.median(x[5] for x in v):.0f}")
+
+print("\nthe resolver asks again after 1 s instead of 5 (RES_OPTIONS=timeout:1), before")
+for n in range(5):
+    for name, env in (("5 s", None), ("1 s", {"RES_OPTIONS": "timeout:1"})):
+        r = run("before", "sum", env=env)
+        print(f"asked again after {name}: answer {r[0]:5.2f}, ended {r[1]:5.2f}, dropped {r[5]}", flush=True)
+        time.sleep(1.5)
+
+
+def threads(p, start):
+    time.sleep(1)
+    if p.poll() is not None:
+        print("the process had ended")
+        return
+    print(f"\n{time.monotonic() - start:.2f} s after the start, 1 s after the answer: threads by name and what the kernel says they wait in")
+    counts = {}
+    for t in os.listdir(f"/proc/{p.pid}/task"):
+        read = lambda f: subprocess.run(["sudo", "cat", f"/proc/{p.pid}/task/{t}/{f}"], capture_output=True, text=True).stdout.strip()
+        key = read("comm"), read("wchan"), read("syscall").split(" ")[0]
+        counts[key] = counts.get(key, 0) + 1
+    for (name, where, number), n in sorted(counts.items(), key=lambda x: -x[1]):
+        print(f"  {n:4} {name:20} {where:30} system call {number}")
+    bt = subprocess.run(["sudo", "gdb", "-p", str(p.pid), "-batch", "-ex", "set print frame-arguments none", "-ex", "thread apply all -q bt 40"], capture_output=True, text=True)
+    open("stacks.txt", "w").write(bt.stdout + bt.stderr[-2000:])
+
+
+for n in range(3):
+    r = run("before", "sum", watch=threads)
+    print(f"watched: answer {r[0]:.2f}, ended {r[1]:.2f}, dropped {r[5]}", flush=True)
+    os.rename("stacks.txt", f"stacks-{n}.txt") if os.path.exists("stacks.txt") else None
+    time.sleep(1.5)
+r = run("before", "sum", prefix=["strace", "-f", "-tt", "-T", "-e", "trace=connect,sendto,sendmmsg,recvfrom,poll,write,futex,exit,exit_group", "-o", "strace.txt"])
+print(f"under strace: answer {r[0]:.2f}, ended {r[1]:.2f}, dropped {r[5]}")
