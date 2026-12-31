@@ -8,11 +8,12 @@ use lakekit_core::{Rng, SeededRng};
 
 use super::deleted_rows::{HOUR, check_buckets, created_now, random_step, refresh_only, refreshed, unused};
 use super::meanwhile::change_newest;
+use super::taken::tests::replace_as;
 use super::tests::{DAY, WIDTHS, check_answers, days, days_ago, maintain_with, stored};
 use super::*;
 use crate::query::Session;
 use crate::storage::Storage;
-use crate::testing::{FaultyStore, Held, Op, batch, no_maintenance, reopen};
+use crate::testing::{FaultyStore, Held, Op, append_without_index, batch, no_maintenance, reopen};
 use crate::{AppendOptions, MaintainOptions, MaintainReport};
 
 /// Refreshes at most about `values` of `iot.r`, as after an append.
@@ -581,6 +582,52 @@ async fn older_buckets_that_come_before_the_commit_of_the_rest_are_computed_agai
     check_buckets(&store, "").await;
     let (raw, rollup) = (table(&store, "r").await, table(&store, "r_hour").await);
     assert_eq!(reflected(&rollup), raw.current_snapshot().unwrap().sequence_number());
+}
+
+/// Between two steps, another program corrects the oldest days, and deletes the next one, in commits that don't say who
+/// made them. That isn't taken for a retention of 0.7.0, whose days a refresh would leave as they are: neither for days
+/// that are done, nor for the others, nor if there is a step between the two.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_correction_and_a_delete_between_two_steps_are_not_taken_for_a_retention() {
+    // The first step goes back to day 8.
+    for (corrected, deleted) in [(&[13][..], 12), (&[13, 12, 11, 10, 9, 8, 7], 6)] {
+        for step_between in [false, true] {
+            let case = format!("deleted: {deleted}, a step between: {step_between}");
+            let store = refreshed(&[0]).await;
+            // With the index of the snapshot before, a delete that loses it shows that it is another program's.
+            let ages: Vec<i64> = (5..14).collect();
+            append_without_index(&table(&store, "r").await, &[days(&ages, 5, &[1, 2, 3])]).await;
+            crate::flush().await;
+            let step = async || {
+                let report = maintain_with(&store, part(4 * OF_A_DAY)).await.unwrap();
+                assert_eq!(report.partitions_taken_for_dropped, Vec::<String>::new(), "{case}");
+                report
+            };
+            assert!(step().await.more_to_refresh, "{case}");
+            assert_eq!(back_to(&store, "r_hour").await, Some(8), "{case}");
+
+            for age in corrected {
+                let rows = batch(&[1, 2].map(|device| (days_ago(*age), device, 1000.0)));
+                replace_as(&store, &[*age], ("overwrite", false), |_| true, &[rows]).await;
+            }
+            check_answers(&store, &case).await;
+            if step_between {
+                step().await;
+                check_answers(&store, &case).await;
+            }
+            replace_as(&store, &[deleted], ("delete", false), |_| true, &[]).await;
+            check_answers(&store, &case).await;
+            for run in 0.. {
+                assert!(run < 200, "no end, {case}");
+                let more = step().await.more_to_refresh;
+                check_answers(&store, &case).await;
+                if !more {
+                    break;
+                }
+            }
+            check_buckets(&store, &case).await;
+        }
+    }
 }
 
 /// Makes the newest commit of the rollups one of a Timelake that knows of no parts: 0.7.0.
