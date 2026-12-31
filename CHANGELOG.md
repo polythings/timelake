@@ -980,6 +980,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   instead of 0.8. The command `timelake` also waited for the lost look-ups after its answer: it ended after 5.2 seconds in
   each of these sums and in some of the exports, and now ends right after the answer. The new storage option
   `timelake_open_reads` changes the number, and `0` takes the limit away.
+- Refreshing several rollups of a table computes the wider ones from the narrower ones also while a writer appends.
+  Before, an append between two of them made the next one read the raw rows. New rows that come in meanwhile are in the
+  next refresh (#746).
 - A refresh of a rollup computes only the series that changed, in the buckets in which they did. Before, one late reading
   computed all series again, in every bucket between the oldest and the newest row of its file. The setting
   `rollup-refresh-by` has the old way (`time`). With `rollup-skip-equal-rows`, a refresh also leaves out rows that are

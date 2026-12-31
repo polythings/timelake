@@ -14,6 +14,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{Value, json};
 use timelake_format::layout;
 
+use super::levels::refresh_while_rows_come;
 use super::meanwhile::without_field_ids;
 use super::taken::tests::refreshed_rollups;
 use super::tests::{
@@ -1130,6 +1131,12 @@ async fn any_order(seed: u64) {
         check_answers(&store, &case).await;
         if step < 7 {
             continue;
+        }
+        if step == 9 {
+            let late = [2 + pick(8), 2 + pick(8)].map(|age| (days_ago(i64::try_from(age).unwrap()) + HOUR / 2, 3, 3.0));
+            refresh_while_rows_come(&store, &batch(&late)).await;
+            case = format!("{case}, and {late:?} came during a refresh");
+            check_answers(&store, &case).await;
         }
         refresh_only(&store).await;
         check_answers(&store, &case).await;

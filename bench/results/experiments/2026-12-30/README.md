@@ -1,5 +1,7 @@
 # Experiments of 2026-12-30
 
+- [Seven rollups of a table, refreshed while a writer appends](rollup-levels/README.md) (#746)
+
 ## Is it the answer that takes 5 seconds, or the end of the process? (#708, #713)
 
 The setup and the conclusions are in [record 77](../../../../spec/decisions/0077-open-reads-again.md). The files are in
