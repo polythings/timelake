@@ -865,7 +865,7 @@ pub(crate) fn with_key_ids(metadata: TableMetadata) -> Result<TableMetadata> {
     let contract = Contract::of_table(metadata.properties(), &column_history(&metadata))?;
     let Some(ids) = &contract.key_ids else { return Ok(metadata) };
     let ids = HashMap::from([(property::KEY_FIELD_IDS.to_string(), ids.to_string())]);
-    Ok(times::next(&metadata, None).set_properties(ids)?.build()?.metadata)
+    Ok(times::unwritten(&metadata).set_properties(ids)?.build()?.metadata)
 }
 
 /// `schema` with the insertion-time column (`_ingest_ts`, a timestamp, never null) at the end, or
