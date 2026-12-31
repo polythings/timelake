@@ -15,7 +15,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   [#125](https://github.com/polythings/timelake/issues/125)). `distribution_quantile`, `distribution_share`,
   `distribution_mean`, `distribution_bins`, and `distribution_groups` read percentiles, the time above any limit, a
   histogram, and the groups of values from it, such as 1,200 rpm for 67% of the time and 0 for the rest. A rollup can
-  store it, and then answers for wider buckets with the same result as the readings.
+  store it, and then answers for wider buckets with the same result as the readings. `quantile` and `approx_quantile`
+  still read the raw rows. 0.7 and older can't refresh such a rollup.
 - `timelake load` loads history from files into a table that is in use: queries see all of it at once at the end, live
   appends aren't held up, a load that was cut short goes on where it stopped, and nothing is loaded twice. In Python,
   `table.load(id)` takes parts with `add` and shows them with `publish`; in Rust, `Table::load`. If the table has a row

@@ -203,6 +203,10 @@ fn quantiles_shares_and_means() {
     assert_eq!(few.quantile(0.0), Some(0.0));
     assert_eq!(few.quantile(1.0), Some(2.0));
     assert_eq!(few.range(5.0, 9.0), None);
+    let hundred = Shape::of(&bins((1..=100).map(f64::from)));
+    for percent in 1..=100 {
+        assert_eq!(hundred.quantile(f64::from(percent) / 100.0), Some(f64::from(percent)));
+    }
     let none = Shape::of(&bins([f64::NAN]));
     assert_eq!((none.quantile(0.5), none.share(0.0, 1.0)), (None, None));
 }

@@ -77,6 +77,9 @@ impl Shape {
     /// The value that a share `q` of the values is at or below. `None` without values.
     pub(super) fn quantile(&self, q: f64) -> Option<f64> {
         let rank = q.clamp(0.0, 1.0) * self.total().weight;
+        // 7% of 100 rows are 7, and not 7.000000000000001, which would be the eighth value.
+        let whole = rank.round();
+        let rank = if (rank - whole).abs() <= whole * 4.0 * f64::EPSILON { whole } else { rank };
         let at = self.before[1..].partition_point(|sum| sum.weight < rank).min(self.parts.len().checked_sub(1)?);
         let part = self.parts[at];
         Some(part.low + (part.high - part.low) * ((rank - self.before[at].weight) / part.weight).clamp(0.0, 1.0))

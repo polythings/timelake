@@ -113,6 +113,10 @@ This matters if another program, such as Spark or PyIceberg, deletes or overwrit
 
 If 0.7 or older goes on refreshing the rollups, the same can happen again, and each refresh by the later version looks again. So upgrade every program that writes to the table.
 
+### Rollups with distributions
+
+Timelake 0.7 and older don’t know a [rollup with distributions](/docs/rollups#distributions). Their queries read the raw rows instead, and are right. But they can’t refresh it: maintenance of its raw table refreshes the other rollups and then ends with an error. So upgrade every program that maintains the table before you create one. Rollups from before stay as they are, and one with distributions can be created beside them.
+
 ## Upgrading tables
 
 ```bash

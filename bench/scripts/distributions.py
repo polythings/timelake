@@ -1,4 +1,6 @@
-"""How exact and how large distributions are (spec 49): `distributions.py [groups | errors | rollup | row-groups]`.
+"""How exact, how large, and how fast distributions are (spec 49).
+
+`distributions.py [groups | errors | rollup | row-groups | hours | density | refresh]`.
 
 Made-up values of many shapes, with one seed, so each run asks the same questions. The groups' rule was written with
 other shapes and another seed. The rollup's times need a release build and a machine that does nothing else.
@@ -8,6 +10,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -126,8 +129,14 @@ def groups(lake: timelake.Lake, _warehouse: str) -> None:
 
 
 def errors(lake: timelake.Lake, _warehouse: str) -> None:
-    """The errors of quantiles and shares in a day that is merged from hours, beside those of `approx_quantile`."""
-    runs, rows, hours = 20, 360, 24
+    """The errors of quantiles and shares in an hour, and in a day that is merged from hours."""
+    for hours in (1, 24):
+        errors_of(lake, hours)
+
+
+def errors_of(lake: timelake.Lake, hours: int) -> None:
+    """The errors with so many hours, beside those of `approx_quantile`."""
+    runs, rows = 20, 360
     qs = [0.05, 0.5, 0.95]
     print(
         f"{hours} hours of {rows} rows merged, {runs} runs: mean and worst error, in points of the share of the values"
@@ -140,7 +149,7 @@ def errors(lake: timelake.Lake, _warehouse: str) -> None:
     print("|---|" + "--:|" * (2 * len(qs) + 1))
     for number, (name, (_, make)) in enumerate(SHAPES.items()):
         days = [make(rows * hours) for _ in range(runs)]
-        table = f"d.errors_{number}"
+        table = f"d.errors_{hours}_{number}"
         table_of(
             lake,
             table,
@@ -178,9 +187,9 @@ def rank_error(values: Values, found: float, q: float) -> float:
     return max(0.0, below - q * 100, q * 100 - up_to)
 
 
-def fill(lake: timelake.Lake, series: int, days: int) -> None:
-    """Readings of the shapes in turns, one every 10 seconds."""
-    steps = np.arange(days * 8640)
+def fill(lake: timelake.Lake, series: int, days: int, every: int = 10) -> None:
+    """Readings of the shapes in turns, one `every` so many seconds."""
+    steps = np.arange(days * 86400 // every)
     start = np.datetime64("2026-01-05", "us")
     schema = pa.schema([("time", pa.timestamp("us", "UTC")), ("series", pa.int32()), ("value", pa.float64())])
     table = lake.create_table("d.readings", schema, time_column="time", series_key=["series"])
@@ -188,7 +197,7 @@ def fill(lake: timelake.Lake, series: int, days: int) -> None:
     for first in range(0, series, 100):
         ids = np.arange(first, first + 100)
         values = np.concatenate([np.round(SHAPES[names[i % len(names)]][1](len(steps)), 3) for i in ids])
-        times = np.tile(start + steps * np.timedelta64(10, "s"), len(ids))
+        times = np.tile(start + steps * np.timedelta64(every, "s"), len(ids))
         table.append(
             pa.table(
                 {
@@ -220,6 +229,115 @@ def chart(reader: timelake.Lake, value: str, series: int) -> float:
                        WHERE series < {series} GROUP BY 1, 2""")
         times.append(time.perf_counter() - began)
     return round(sorted(times)[3] * 1000, 1)
+
+
+def median_ms(lake: timelake.Lake, sql: str) -> float:
+    """The median milliseconds of 15 runs, after one that isn't counted."""
+    lake.sql(sql)
+    times = []
+    for _ in range(15):
+        began = time.perf_counter()
+        lake.sql(sql)
+        times.append(time.perf_counter() - began)
+    return round(sorted(times)[7] * 1000, 1)
+
+
+LAST_DAY = "TIMESTAMP '2026-01-11 00:00:00Z'"  # of the 7 days of readings
+P95 = "distribution_quantile(distribution(value), 0.95)"
+
+
+def hours(lake: timelake.Lake, warehouse: str) -> None:
+    """The 95th percentile of each hour of the last day, from an hourly rollup and from the raw rows."""
+    fill(lake, SERIES, DAYS)
+    print(json.dumps(create(lake, warehouse, "hour", "distribution(value) AS s")))
+    raw = timelake.Lake(warehouse, settings={"rollup_routing": "false"})
+    ways = [("rollup", lake, P95), ("raw rows", raw, P95)]
+    ways += [(f"{name}, raw rows", raw, f"{name}(value, 0.95)") for name in ("approx_quantile", "quantile")]
+    for count in (10, 100, 1000):
+        # In turns, so that a busy moment doesn't hit one of them alone.
+        took: dict[str, list[float]] = {name: [] for name, _, _ in ways}
+        for _ in range(16):
+            for name, reader, value in ways:
+                began = time.perf_counter()
+                reader.sql(f"""SELECT series, time_bucket(INTERVAL '1 hour', time) AS b, {value} AS v FROM d.readings
+                               WHERE series < {count} AND time >= {LAST_DAY} GROUP BY 1, 2""")
+                took[name].append(time.perf_counter() - began)
+        print(count, "series, ms:", {name: round(sorted(t[1:])[7] * 1000, 1) for name, t in took.items()}, flush=True)
+
+
+def density(lake: timelake.Lake, warehouse: str) -> None:
+    """From how many readings a bucket on a rollup is faster, for its own buckets and for merged ones."""
+    raw = timelake.Lake(warehouse, settings={"rollup_routing": "false"})
+    for every in (900, 300, 120, 60, 30, 10):
+        fill(lake, SERIES, DAYS, every)
+        create(lake, warehouse, "hour", "distribution(value) AS s")
+        for count in (10, 100, 1000):
+            where = f"series < {count}"
+            of_raw = "SELECT series, time_bucket(INTERVAL '{}', time) AS b, " + P95 + " FROM d.readings WHERE {} "
+            by = " GROUP BY 1, 2"
+            day = f"{where} AND time >= {LAST_DAY}"
+            stored = f"SELECT series, bucket, distribution_quantile(s, 0.95) FROM d.r_hour WHERE {where}"
+            merged = f"""SELECT series, time_bucket(INTERVAL '1 day', bucket) AS b,
+                         distribution_quantile(distribution(s), 0.95) FROM d.r_hour WHERE {where}"""
+            found = {
+                "hours of a day, rollup": median_ms(raw, f"{stored} AND bucket >= {LAST_DAY}"),
+                "raw": median_ms(raw, of_raw.format("1 hour", day) + by),
+                "days of a week, rollup": median_ms(raw, merged + by),
+                "raw rows": median_ms(raw, of_raw.format("1 day", where) + by),
+            }
+            print(3600 // every, "readings an hour,", count, "series, ms:", found, flush=True)
+        lake.sql("DROP MATERIALIZED ROLLUP d.r_hour")
+        lake.drop_table("d.readings")
+        shutil.rmtree(Path(warehouse) / "d", ignore_errors=True)
+
+
+PLAIN = "avg(value) AS mean, min(value) AS low, max(value) AS high, count(value) AS n"
+REFRESHED = {
+    "plain": PLAIN,
+    "with distribution": f"{PLAIN}, distribution(value) AS s",
+    "with time_weighted_distribution": f"{PLAIN}, time_weighted_distribution(time, value) AS s",
+}
+
+
+def refresh(lake: timelake.Lake, warehouse: str) -> None:
+    """Time and memory of refreshes, each in a process of its own: all of 7 days, and late rows of 2% of the series."""
+    fill(lake, SERIES, DAYS)
+    late = pa.table(
+        {
+            "time": pa.array([np.datetime64("2026-01-08T00:00:01", "us")] * 20, pa.timestamp("us")).cast(
+                pa.timestamp("us", "UTC")
+            ),
+            "series": np.arange(0, 1000, 50).astype(np.int32),
+            "value": np.ones(20),
+        }
+    )
+    for turn in range(3):
+        for width in ("1 hour", "10 minutes"):
+            for name in REFRESHED:
+                for what in ("first", "late"):
+                    if what == "late":
+                        lake.table("d.readings").append(late, maintain=False)
+                    run = [sys.executable, __file__, "one-refresh", warehouse, name, width, what]
+                    done = subprocess.run(run, check=True, capture_output=True, text=True)
+                    print(turn, done.stdout, end="", flush=True)
+                lake.sql("DROP MATERIALIZED ROLLUP d.r")
+
+
+def one_refresh(warehouse: str, name: str, width: str, what: str) -> None:
+    """One refresh, and the peak of this process's memory."""
+    lake = timelake.Lake(warehouse)
+    began = time.perf_counter()
+    if what == "first":
+        lake.sql(f"""CREATE MATERIALIZED ROLLUP d.r AS
+                     SELECT series, time_bucket(INTERVAL '{width}', time) AS bucket, {REFRESHED[name]}
+                     FROM d.readings GROUP BY series, bucket WITH (refresh_interval = 'off')""")
+    else:
+        lake.sql("REFRESH MATERIALIZED ROLLUP d.r")
+    took = time.perf_counter() - began
+    # `ru_maxrss` would count what the parent process had, too.
+    status = Path("/proc/self/status").read_text()
+    peak = next(int(line.split()[1]) // 1024 for line in status.splitlines() if line.startswith("VmHWM"))
+    print(json.dumps({"rollup": name, "buckets": width, "refresh": what, "s": round(took, 2), "peak MB": peak}))
 
 
 def row_groups(lake: timelake.Lake, warehouse: str) -> None:
@@ -262,7 +380,17 @@ def rollup(lake: timelake.Lake, warehouse: str) -> None:
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "one-refresh":
+        one_refresh(*sys.argv[2:])
+        sys.exit()
+    modes = {
+        "groups": groups,
+        "errors": errors,
+        "rollup": rollup,
+        "row-groups": row_groups,
+        "hours": hours,
+        "density": density,
+        "refresh": refresh,
+    }
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as where:
-        {"groups": groups, "errors": errors, "rollup": rollup, "row-groups": row_groups}[sys.argv[1]](
-            timelake.Lake(where), where
-        )
+        modes[sys.argv[1]](timelake.Lake(where), where)
