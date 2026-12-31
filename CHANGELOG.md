@@ -258,6 +258,20 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- Some joins gave a wrong answer, without an error. 0.7.0 is affected; older versions weren't tested. All four come from
+  DataFusion:
+  - On local disk, joins of three tables or more could lose rows if two of the tables have a column of the same name,
+    such as `machines m JOIN (readings r JOIN picked p ON r.id = p.id) ON r.machine = m.id`
+    ([#731](https://github.com/polythings/timelake/issues/731)).
+  - A condition in `ON` with columns of three tables, such as `t JOIN (r JOIN s …) ON t.k = r.k AND t.y = r.x + s.plus`,
+    could be left out, which gave too many rows ([#716](https://github.com/polythings/timelake/issues/716)).
+  - `=` could find NULL next to a join by `IS NOT DISTINCT FROM`, or that join could miss it.
+  - `IS NOT DISTINCT FROM` and `INTERSECT` didn't find NULL in tables of the lake.
+
+  Of 4,500 random joins of small tables on local disk, 0.7.0 got 148 wrong, and 49 with `filter-pushdown = false`, which
+  is the default on object storage. That avoids the first, and most cases of the last. Another fault of such queries is
+  still there: `SELECT DISTINCT` over some grouped subqueries
+  ([#747](https://github.com/polythings/timelake/issues/747)).
 - A change without new rows, made on a machine whose clock is more than a minute behind, could make a table unreadable for
   Timelake, Spark, and other engines that use Iceberg for Java ([#744](https://github.com/polythings/timelake/issues/744)).
   With 0.7.0 and older, `alter`, `rollback`, `upgrade`, and a `maintain` that only expires snapshots, as with
@@ -422,7 +436,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   rollup isn't used now until its next refresh, which replaces the buckets of that time. `EXPLAIN` names the rollups that
   aren't used (`unused_rollups`), and so does `timelake info`. Expiry records which time was changed
   (`timelake.changed-rows`). Buckets stay if nothing tells whether their rows were deleted or dropped by retention, and
-  `timelake info` on the rollup says up to which time. For changes from before the upgrade, see the upgrade guide.
+  `timelake info` on the rollup says up to which time. A delete that doesn't say who made it only counts as dropped by
+  retention if a retention of Timelake 0.7.0 could have made it
+  ([#763](https://github.com/polythings/timelake/issues/763)). For changes from before the upgrade, see the upgrade
+  guide.
 - Rollups: a refresh is one commit now, however many buckets it computes. One of more than about a million rows took
   several. If one stopped in between, or if two ran at the same time, and the raw table was rolled back, queries could
   count rows that were gone, and no later refresh took them out
@@ -958,9 +975,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   0.79 instead of 0.94 with it.
   `datafusion.execution.parquet.metadata_size_hint` still sets the size, if it is another than DataFusion's default.
 - A lake has at most 64 reads of data open at the same time on object storage (#671, #713). On S3, queries that opened
-  hundreds of connections at once sent more name look-ups than AWS takes, and waited 5 seconds for those that got lost. A
-  sum over six large files took 0.8 seconds instead of 5.2, and the slowest of 15 exports from 365 files 0.7 instead of
-  5.2. The new storage option `timelake_open_reads` changes the number, and `0` takes the limit away.
+  hundreds of connections at once sent more name look-ups than AWS takes, and those that got lost were sent again after 5
+  seconds. The answer to a sum over six large files now takes 0.8 seconds instead of 1.1, and an export from 365 files 0.6
+  instead of 0.8. The command `timelake` also waited for the lost look-ups after its answer: it ended after 5.2 seconds in
+  each of these sums and in some of the exports, and now ends right after the answer. The new storage option
+  `timelake_open_reads` changes the number, and `0` takes the limit away.
 - Refreshing several rollups of a table computes the wider ones from the narrower ones also while a writer appends.
   Before, an append between two of them made the next one read the raw rows. New rows that come in meanwhile are in the
   next refresh (#746).
