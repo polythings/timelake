@@ -96,7 +96,7 @@ pub(super) struct Step {
 /// Where a refresh begins that goes to the commit `id` with this `sequence` number.
 pub(super) fn start(id: i64, sequence: i64) -> Goal {
     let end = if NEWEST_FIRST { FAR } else { -FAR };
-    Goal { id, sequence, from: end, until: end, is_first: false }
+    Goal { id, sequence, from: end, until: end, first: None }
 }
 
 /// Whether steps can go on from `goal`: another version can have gone the other way.

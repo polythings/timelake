@@ -31,9 +31,10 @@ pub struct Goal {
     pub from: i64,
     /// See `from`.
     pub until: i64,
-    /// Whether the rollup had no buckets before.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub is_first: bool,
+    /// If the rollup had no buckets before: up to when partitions of the raw table had been dropped as its first refresh
+    /// began (µs since the epoch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<i64>,
 }
 
 /// The note in the snapshot of a rollup ([`crate::summary::ROLLUP_PROGRESS`]).
@@ -88,7 +89,7 @@ mod tests {
     use super::*;
 
     const HALFWAY: Progress =
-        Progress { goal: Some(Goal { id: 70, sequence: 7, from: 50, until: 100, is_first: false }), newest: Some(9) };
+        Progress { goal: Some(Goal { id: 70, sequence: 7, from: 50, until: 100, first: None }), newest: Some(9) };
 
     #[test]
     fn a_rollback_shows_in_what_it_took_out() {

@@ -153,7 +153,7 @@ A refresh is one commit if the table has files without time bounds, and the firs
 
 A load of history makes all buckets of its time due for a refresh. The maintenance after an append does only a part of that, so that the append doesn't take as long as the whole refresh. It stops after reading about 15 million values (setting `inline-maintenance-values`), for all rollups of the table together. Values are rows times columns: 3 million rows of a table with a time, a key, two values, and the insertion time.
 
-- **In which order.** The rollup that has waited longest for a refresh comes first and gets up to half of the limit. The narrowest one gets the rest, and then the others, as far as it goes. So each rollup has its turn after a few appends. Where a narrower rollup is up to date, a wider one is computed from it, which reads far less than the table's rows.
+- **In which order.** The rollup that has waited longest for a refresh comes first. It gets up to half of the limit, or all of it if it is the narrowest one. The narrowest one gets the rest, and then the others, as far as it goes. So each rollup has its turn after a few appends. Where a narrower rollup is up to date, a wider one is computed from it, which reads far less than the table's rows.
 - **The exception.** If a single bucket alone has more values than the limit, it is computed at once when its rollup's turn comes, one such bucket in an append. A week of a table with 10,000 series and a reading a minute has 100 million rows. If appends must not wait for that, set `rollup-refresh-interval` of this rollup to `off`, and run `timelake maintain` or `REFRESH` in another process.
 - **Who goes on.** The next append, without waiting for `refresh_interval`. `timelake maintain` and `REFRESH` have no limit: run one of them after a load to have it done at once.
 - **`off`** does all at once in the next append, as before Timelake 0.8.
@@ -185,7 +185,7 @@ Another program can delete or overwrite rows of the raw table. A rollup still ha
 
 **To compute buckets again that stay,** for example to get a deleted device out of them, drop the rollup and create it again. That is right if their rows were deleted, or if the raw table has all rows of that time again, as after a backfill. The new rollup has no bucket of a time that the raw table has no rows of. If you need those of the other devices, copy the old rollup's rows to another table first ([#575](https://github.com/polythings/timelake/issues/575) is about a way without that).
 
-A refresh is one commit, whatever it adds or replaces. Someone who reads the rollup table itself sees it as it was before the refresh or as it is after it.
+A refresh commits what it adds and replaces together, in [steps](#steps) if there is much to do. Someone who reads the rollup table itself sees it as it was before a step or as it is after it. So while a long refresh is on its way, some buckets are up to date and others aren't yet.
 
 Timelake 0.7.0 and older don't notice deleted rows, neither in queries nor in a refresh: see [Upgrading](/docs/upgrading#rollups-and-other-programs).
 

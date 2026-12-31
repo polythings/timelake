@@ -3,14 +3,14 @@ number: 9
 title: Settings
 area: Tables and storage
 status: done
-updated: 2026-10-20
+updated: 2026-12-30
 versions: [0.5.0, unreleased]
 related: [4, 21]
 ---
 
 # 9. Settings
 
-**Done** · updated 2026-10-20 · versions 0.5.0, unreleased · milestone: [Installable, upgradable, switchable](milestones/upgrades-and-settings.md)
+**Done** · updated 2026-12-30 · versions 0.5.0, unreleased · milestone: [Installable, upgradable, switchable](milestones/upgrades-and-settings.md)
 · related: [spec 4](0004-table-contract.md), [spec 21](0021-reader.md)
 
 ## Summary
@@ -76,3 +76,4 @@ None open.
 - 2026-10-19: moved from SPEC.md into its own spec.
 - 2026-10-19: was spec 25; specs regrouped one per feature, with milestones on the roadmap.
 - 2026-10-20: typed kinds and values; values outside a setting's set are errors when a table is opened
+- 2026-12-30: `inline-maintenance-values` limits the refresh of rollups after an append ([spec 27](0027-rollups.md), #679).

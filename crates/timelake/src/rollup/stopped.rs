@@ -19,7 +19,10 @@ use crate::{MaintainOptions, Session, TableOptions};
 /// Refreshes `iot.r_hour`, and writes about `rows_at_once` rows at a time. A part has a day at least.
 async fn hourly_in_parts(lake: &Lake, raw: Option<&Table>, rows_at_once: usize) -> Result<Refresh> {
     let limits = Limits::default();
-    RefreshOf { lake, name: &hourly(), mode: RollupRefresh::Always, search: None, limits, rows_at_once }.run(raw).await
+    let (name, mut done) = (hourly(), Refresh::default());
+    let of = RefreshOf { lake, name: &name, mode: RollupRefresh::Always, search: None, limits, rows_at_once };
+    of.run(raw, &mut done).await?;
+    Ok(done)
 }
 
 /// The same by another process, with a part for each day.

@@ -44,7 +44,7 @@ impl RolledBack {
 
     /// Whether one of the snapshots with these numbers was taken out.
     pub fn any_of(&self, sequences: &RangeInclusive<i64>) -> bool {
-        self.0.iter().any(|r| r.start() <= sequences.end() && sequences.start() <= r.end())
+        !sequences.is_empty() && self.0.iter().any(|r| r.start() <= sequences.end() && sequences.start() <= r.end())
     }
 
     /// Whether the snapshot with the number `sequence` is in the history of a table, or was until it expired. `history`
@@ -184,6 +184,16 @@ mod tests {
         // Two commits after the rollback, then back to 9: those two are out, and 10 stays out.
         let more = [&TEN[..], &[(11, 8), (12, 11)]].concat();
         assert_eq!(updated("9-10", &more, 9, &[6, 7, 8, 9, 10, 8, 11, 12]), "10-12");
+    }
+
+    #[test]
+    fn no_number_is_none_of_those_taken_out() {
+        let out: RolledBack = "1-10".parse().unwrap();
+        assert!(out.any_of(&(7..=7)) && out.any_of(&(10..=12)) && !out.any_of(&(11..=12)));
+        // Nothing came since.
+        #[expect(clippy::reversed_empty_ranges, reason = "the empty range is what is tested")]
+        let none = 8..=7;
+        assert!(!out.any_of(&none));
     }
 
     #[test]

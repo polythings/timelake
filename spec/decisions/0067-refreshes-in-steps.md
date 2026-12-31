@@ -107,7 +107,9 @@ buckets with rows that were rolled back, until this version refreshes the rollup
 ## How sure we are
 
 Medium. The memory and what a kill costs are far apart and repeat. Progress is tested by killing a refresh at each of its
-requests, and with 300 random histories (seeds 0 to 299) of late rows, deletes, rollbacks, and refreshes. The times rest on two or three
+requests, and with random histories of late rows, deletes, rollbacks, and refreshes. More than 2,000 of them missed a
+fault that a review found: a rollback during the first refresh of a rollup left out late readings of dropped days. All of
+them began with rollups that had been refreshed. A third now begin with new ones. The times rest on two or three
 runs each.
 
 ## What the measurements can't show

@@ -4,8 +4,10 @@
 decided, are in [decision 67](../../../../../spec/decisions/0067-refreshes-in-steps.md).
 
 **Method:** made-up pumps on S3. "Before" is the same source without the change (`git apply` of the reverse patch), "after"
-has it, and "oldest" takes the oldest buckets first. Each has its own build; `runs.jsonl` has the first 16 digits of the
-SHA-256 of each. A rollback of the rollup brings back the start between two runs.
+has it, and "oldest" takes the oldest buckets first. The scripts expect `before.patch` and `steps.py` in the root of the
+tree: `git diff -R <commit without the change> HEAD -- crates > before.patch`, and a copy of `steps.py.txt`. Each has
+its own build; `runs.jsonl` has the first 16 digits of the SHA-256 of each. A rollback of the rollup brings back the
+start between two runs.
 
 | Script | What it does |
 |---|---|
@@ -24,6 +26,12 @@ SHA-256 of each. A rollback of the rollup brings back the start between two runs
   to one decimal, and a different order of adding changes some of those. "12 hours, each bucket compared" is the right one.
 - In "12 hours", the small refreshes of "after" wrote the same times as those of "before" just did, so they had more to
   read. The backlog has the fair comparison.
+- "One day of 60,000 series" is from when a step had one query and was as short as the memory limit asked for. The runs
+  with 125 and 312 commits are there.
+- `seven.py` takes the metadata file with the newest time, and S3 has times to the second. Of two files of one second, it
+  can have read the older one. That can show a rollup as behind for one sample more (3 s). It can't show one as caught up
+  too early: no refresh ran during the load, so every later one began from all of it. The 53 and 40 s can be a few seconds
+  too long.
 - After the load, the slowest append took 4.72 s, and on `main` 27.12 s, one run each. Both merged the same 41 partitions
   of the raw table (11.6 million rows) in that append, which no limit of the refresh covers. The rest of the time on
   `main` is the refresh. There, all seven rollups had the load after 40 s, and with the limit after 53 s. `main` lacks

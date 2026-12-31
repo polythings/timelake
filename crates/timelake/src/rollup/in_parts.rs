@@ -1,20 +1,24 @@
 //! Tests of refreshes that stop at a limit (spec 27). Whatever happens between two of them, no answer has a row that is
 //! gone or lacks one that is there, and the rollups end up as if they were created then.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use arrow::compute::concat_batches;
 use futures::StreamExt;
 use lakekit_core::{Rng, SeededRng};
 
 use super::deleted_rows::{HOUR, check_buckets, created_now, random_step, refresh_only, refreshed, unused};
 use super::meanwhile::change_newest;
 use super::taken::tests::replace_as;
-use super::tests::{DAY, WIDTHS, check_answers, days, days_ago, maintain_with, stored};
+use super::tests::{DAY, WIDTHS, check_answers, create_rollup, days, days_ago, maintain_with, stored};
 use super::*;
 use crate::query::Session;
 use crate::storage::Storage;
-use crate::testing::{FaultyStore, Held, Op, append_without_index, batch, no_maintenance, reopen};
-use crate::{AppendOptions, MaintainOptions, MaintainReport};
+use crate::testing::{
+    FaultyStore, Held, Op, answer, append_without_index, batch, faulty_lake, no_maintenance, opts, reopen, schema,
+};
+use crate::{AppendOptions, MaintainOptions, MaintainReport, TableOptions};
 
 /// Refreshes at most about `values` of `iot.r`, as after an append.
 fn part(values: u64) -> MaintainOptions {
@@ -253,6 +257,40 @@ async fn less_memory_makes_no_more_commits() {
             check_answers(store, &format!("{limit} bytes")).await;
         }
     }
+}
+
+/// If a step fails, the ones before it are in the report, and count towards the limit of all rollups together.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_steps_before_one_that_fails_count() {
+    let store = loaded().await;
+    with_a_large_bucket(&store).await;
+    let storage = Storage::from_store(store.clone(), "memory://test").refresh_in(3).refresh_within(64 << 10);
+    let raw = Lake::with_storage(storage, "memory://test/wh").table("iot.r").await.unwrap();
+    // Enough for the large bucket after the nine days, but only once.
+    let limit = 4 * 40_000 + 300;
+    let done = refresh_all(&raw, &part(limit), &[]).await;
+    crate::flush().await;
+    let failed: Vec<_> = done.failed.iter().map(|(name, _)| name.to_string()).collect();
+    assert_eq!(failed, ["iot.r_hour"], "{:?}", done.failed);
+    assert!(matches!(done.failed[0].1, Error::LimitExceeded(_)), "{:?}", done.failed);
+    assert!(done.more && done.rollups >= 1 && done.rows >= 27, "{done:?}");
+    assert!(back_to(&store, "r_hour").await.is_some());
+    check_answers(&store, "a failed step").await;
+
+    // The limit is for four days. The version that says that there are steps gets through, and so do two days, but no
+    // commit after them. What is left is less than a day of the hours that the next rollup reads.
+    let store = loaded().await;
+    let begun = table(&store, "r_hour").await.version();
+    store.fail(Op::Put, &format!("iot/r_hour/metadata/v{}.metadata.json", begun + 4));
+    let storage = Storage::from_store(store.clone(), "memory://test").refresh_in(3);
+    let raw = Lake::with_storage(storage, "memory://test/wh").table("iot.r").await.unwrap();
+    let done = refresh_all(&raw, &part(4 * OF_A_DAY), &[]).await;
+    crate::flush().await;
+    store.heal();
+    assert_eq!(done.failed.len(), 1, "{:?}", done.failed);
+    assert_eq!(back_to(&store, "r_hour").await, Some(6), "{done:?}");
+    assert!(done.more && done.rows == 6, "{done:?}");
+    check_answers(&store, "a failed commit").await;
 }
 
 /// How many rows the queries for `part` give within `memory`, and how many of them were too large.
@@ -634,10 +672,12 @@ async fn a_correction_and_a_delete_between_two_steps_are_not_taken_for_a_retenti
 async fn without_note(store: &Arc<FaultyStore>) {
     for (name, _) in WIDTHS {
         let rollup = table(store, name).await;
-        change_newest(&rollup, |entries| {
-            entries.remove(summary::ROLLUP_PROGRESS);
-        })
-        .await;
+        if rollup.current_snapshot().is_some() {
+            change_newest(&rollup, |entries| {
+                entries.remove(summary::ROLLUP_PROGRESS);
+            })
+            .await;
+        }
     }
 }
 
@@ -665,9 +705,118 @@ async fn a_rollback_after_a_part_leaves_none_of_its_rows() {
     }
 }
 
+/// A retention drops the partitions of `iot.r` that are older than `days`. No rollup is refreshed.
+async fn drop_older(store: &Arc<FaultyStore>, days: i64) {
+    let set = async |retention: Option<&str>| {
+        table(store, "r").await.set_properties(&[("retention", retention)]).await.unwrap();
+        crate::flush().await;
+    };
+    set(Some(&format!("{days}d"))).await;
+    let o = MaintainOptions { rollups: RollupRefresh::Never, compact: false, expire: false, ..Default::default() };
+    maintain_with(store, o).await.unwrap();
+    set(None).await;
+}
+
+/// The day of [`new_rollups`] that was dropped, and has a late reading.
+const DROPPED_AGE: i64 = 19;
+
+/// Rollups that no refresh has seen yet, of a table with readings of the days `ages`. It has dropped older ones, and one
+/// of those has got a late reading.
+async fn new_rollups(ages: &[i64]) -> Arc<FaultyStore> {
+    let (lake, store) = faulty_lake();
+    let o = TableOptions { chunk: Some("1d".parse().unwrap()), ..opts() };
+    let raw = lake.create_table("iot.r", &schema(), o).await.unwrap();
+    for (name, width) in WIDTHS {
+        answer(&Session::new(lake.clone()), &create_rollup(name, width)).await.unwrap();
+    }
+    let ages = [&[DROPPED_AGE + 1, DROPPED_AGE, DROPPED_AGE - 1], ages].concat();
+    raw.append(&[days(&ages, 0, &[1, 2, 3])], no_maintenance()).await.unwrap();
+    crate::flush().await;
+    drop_older(&store, DROPPED_AGE - 3).await;
+    table(&store, "r").await.append(&[days(&[DROPPED_AGE], 1, &[1])], no_maintenance()).await.unwrap();
+    crate::flush().await;
+    assert!(table(&store, "r").await.contract().dropped_before.is_some());
+    store
+}
+
+/// Goes back to the version `to` of `iot.r`.
+async fn go_back(store: &Arc<FaultyStore>, to: &Table) {
+    table(store, "r").await.rollback(to.current_snapshot().unwrap().snapshot_id()).await.unwrap();
+    crate::flush().await;
+}
+
+/// The first refresh takes the late readings of a dropped day. So it does if it stops halfway, and the raw table goes
+/// back before the next part. A late reading that is gone then leaves no bucket.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_in_a_first_refresh_leaves_no_bucket_out() {
+    for goes_back in [false, true] {
+        let store = new_rollups(&[6, 5, 4, 3, 2, 1]).await;
+        let case = format!("goes back: {goes_back}");
+        maintain_with(&store, part(2 * OF_A_DAY)).await.unwrap();
+        let before = table(&store, "r").await;
+        // Of a device that has no other reading there.
+        let new = concat_batches(&days(&[0], 1, &[1]).schema(), &[days(&[0], 1, &[1]), days(&[DROPPED_AGE], 2, &[4])]);
+        before.append(&[new.unwrap()], no_maintenance()).await.unwrap();
+        crate::flush().await;
+        maintain_with(&store, part(2 * OF_A_DAY)).await.unwrap();
+        assert!(back_to(&store, "r_hour").await.is_some(), "halfway, {case}");
+        if goes_back {
+            go_back(&store, &before).await;
+        }
+        check_answers(&store, &case).await;
+        finish(&store, 2 * OF_A_DAY, &case).await;
+        check_answers(&store, &case).await;
+        check_buckets(&store, &case).await;
+    }
+}
+
+/// The raw table goes back in the middle of a first refresh, and then a retention drops days that the refresh was
+/// through with. Their buckets stay: only late readings are left of those days, and what is left out is counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_refresh_keeps_the_buckets_of_days_dropped_since() {
+    for note in [true, false] {
+        let store = new_rollups(&[12, 11, 10, 9, 6, 2]).await;
+        let end = crate::Chunk::Day.label(i32::try_from(days_ago(8) / DAY).unwrap());
+        let of_dropped_days = async || {
+            let rows = stored(&store, "r_hour").await;
+            rows.lines().filter(|l| l.starts_with("| 2") && l[2..] < *end).map(String::from).collect::<BTreeSet<_>>()
+        };
+        let before = table(&store, "r").await;
+        before.append(&[days(&[0], 1, &[1])], no_maintenance()).await.unwrap();
+        crate::flush().await;
+        while back_to(&store, "r_hour").await.is_none_or(|age| age < 10) {
+            maintain_with(&store, part(2 * OF_A_DAY)).await.unwrap();
+        }
+        if !note {
+            without_note(&store).await;
+        }
+        let done = of_dropped_days().await;
+        assert!(done.len() >= 6, "{done:?}");
+        go_back(&store, &before).await;
+        drop_older(&store, 8).await;
+        table(&store, "r").await.append(&[days(&[10], 0, &[1])], no_maintenance()).await.unwrap();
+        crate::flush().await;
+        let case = format!("note: {note}");
+        check_answers(&store, &case).await;
+        let mut skipped = 0;
+        for run in 0.. {
+            let report = maintain_with(&store, part(9 * OF_A_DAY)).await.unwrap();
+            skipped += report.rollup_rows_skipped;
+            if !report.more_to_refresh {
+                break;
+            }
+            assert!(run < 30, "no end, {case}");
+        }
+        check_answers(&store, &case).await;
+        let now = of_dropped_days().await;
+        assert!(done.is_subset(&now), "{case}: {:?}", done.difference(&now).collect::<Vec<_>>());
+        assert!(skipped > 0, "{case}");
+    }
+}
+
 /// Appends, loads, late readings, corrections, deletes, expiries, rollbacks, retention, compaction, programs that know
 /// of no parts, two refreshes at once, and killed ones come in any order, and a part of what is due is refreshed in
-/// between.
+/// between. In a third of the runs, the rollups are new, so that the first refresh is one of those.
 #[tokio::test(flavor = "multi_thread")]
 async fn parts_and_changes_agree_in_any_order() {
     // Others with `FIRST_HISTORY=1000`, and more with `TIMELAKE_TEST_SEEDS=300`.
@@ -687,19 +836,32 @@ async fn parts_and_changes_agree_in_any_order() {
 async fn any_order(seed: u64) {
     let mut rng = SeededRng::new(seed ^ 0x9A27);
     let mut pick = move |n: usize| usize::try_from(rng.next_u64()).unwrap() % n;
-    let store = refreshed(&[9, 8, 6, 0]).await;
+    let mut firsts = (seed % 3 == 1).then(Firsts::default);
+    let store = if firsts.is_some() { new_rollups(&[9, 8, 6, 0]).await } else { refreshed(&[9, 8, 6, 0]).await };
     super::deleted_rows::append_one(&store).await;
+    let dropped = async || table(&store, "r").await.contract().dropped_before;
+    let dropped_at_first = dropped().await;
     // Half of the runs are of a table that gets new and late rows before each refresh.
     let stream = pick(2) == 0;
     let mut case = format!("seed {seed}, appends before each refresh: {stream}");
     for n in 0..14 {
-        let step = pick(15);
+        let step = pick(if firsts.is_some() { 16 } else { 15 });
         let what = match step {
             0..=7 => random_step(&store, step, &mut pick).await,
+            15 => {
+                let age = i64::try_from(8 + pick(9)).unwrap();
+                drop_older(&store, age).await;
+                format!("dropped what is older than {age} days")
+            }
             step => Box::pin(step_in_parts(&store, step, &mut pick)).await,
         };
         case = format!("{case}\n{step}: {what}");
         check_answers(&store, &case).await;
+        if let Some(firsts) = &mut firsts {
+            // Without the note, nothing tells that it was the first refresh.
+            firsts.has_notes &= !matches!(step, 10 | 11);
+            firsts.check(&store, dropped().await == dropped_at_first, &case).await;
+        }
         if pick(3) > 0 {
             if stream {
                 let late = (days_ago(i64::try_from(pick(12)).unwrap()) + 7 * HOUR + n, 9, 1.0);
@@ -711,10 +873,16 @@ async fn any_order(seed: u64) {
             let report = maintain_with(&store, part(values)).await.unwrap();
             case = format!("{case}\n   {values} values, {}", describe(&report));
             check_answers(&store, &case).await;
+            if let Some(firsts) = &mut firsts {
+                firsts.check(&store, dropped().await == dropped_at_first, &case).await;
+            }
         }
     }
     finish(&store, [40, 400][pick(2)], &case).await;
     check_answers(&store, &case).await;
+    if let Some(firsts) = &mut firsts {
+        firsts.check(&store, dropped().await == dropped_at_first, &case).await;
+    }
     assert_eq!(unused(&store).await, Vec::<String>::new(), "{case}");
     let from = table(&store, "r").await.contract().dropped_before.unwrap_or(-FAR);
     // A bucket of a week can have dropped days.
@@ -726,6 +894,47 @@ async fn any_order(seed: u64) {
             rows.map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect()
         };
         assert_eq!(rest(stored(&store, name).await), rest(created_now(&store, name).await), "{name}, {case}");
+    }
+}
+
+/// Which of the [`new_rollups`] have had their first refresh.
+struct Firsts {
+    done: HashSet<&'static str>,
+    /// Whether the late reading of the dropped day has been there all the time.
+    is_there: bool,
+    has_notes: bool,
+}
+
+impl Default for Firsts {
+    fn default() -> Self {
+        Self { done: HashSet::new(), is_there: true, has_notes: true }
+    }
+}
+
+impl Firsts {
+    /// A rollup has the late reading of the day that was dropped before it was created, once its first refresh is through,
+    /// if the table had the reading all the time and has dropped nothing else (`same_drop`).
+    async fn check(&mut self, store: &Arc<FaultyStore>, same_drop: bool, case: &str) {
+        let count = async |sql: String| {
+            let s = Session::new(reopen(store));
+            s.sql("SET timelake.rollup_routing = false").await.unwrap();
+            let rows = s.sql(&sql).await.unwrap().collect().await.unwrap();
+            super::tests::integers(&rows[0], 0)[0]
+        };
+        let end = days_ago(DROPPED_AGE - 1);
+        let late = format!("SELECT count(*) FROM iot.r WHERE time < to_timestamp_micros({end})");
+        self.is_there &= count(late).await == 1;
+        for (name, _) in WIDTHS {
+            let rollup = table(store, name).await;
+            if self.done.contains(name) || Reflects::of(&rollup).and_then(Reflects::sequence).is_none() {
+                continue;
+            }
+            self.done.insert(name);
+            if self.is_there && self.has_notes && same_drop {
+                let has = format!("SELECT count(*) FROM iot.{name} WHERE bucket < to_timestamp_micros({end})");
+                assert!(count(has).await > 0, "{name} lacks the late reading, {case}");
+            }
+        }
     }
 }
 

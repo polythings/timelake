@@ -758,23 +758,34 @@ pub(crate) async fn refresh_all(raw: &Table, opts: &MaintainOptions, expired: &[
         let part = opts.max_refresh_time.map(|time| time / u32::try_from(PARTS_OF_LIMIT).unwrap_or(1));
         let until = if out_of_turn { part.and_then(|part| begun.checked_add(part)) } else { until };
         let limits = Limits { share, until, memory: None };
-        match refresh(raw.lake(), &name, (!(failed && unsure)).then_some(&raw), mode, Some(&search), limits).await {
-            Ok(Refresh { rows, by_series, skipped, lost, values, more, replaced, recorded, committed: _ }) => {
-                done.rollups += usize::from(rows > 0 || replaced);
-                done.rows += rows;
-                done.by_series += by_series;
-                done.skipped += skipped;
-                done.lost += lost;
-                done.more |= more;
-                // What is computed from this one would read the raw table where this one lacks rows.
-                stop = more && !out_of_turn;
-                left = left.map(|left| left.saturating_sub(values));
-                spent |= values > 0;
-                if let Some(newer) = recorded {
-                    raw = newer.table.clone();
-                    done.recorded = Some(newer.after(done.recorded.take()));
-                }
-            }
+        let mut of_it = Refresh::default();
+        let given = (!(failed && unsure)).then_some(&raw);
+        let of = RefreshOf {
+            lake: raw.lake(),
+            name: &name,
+            mode,
+            search: Some(&search),
+            limits,
+            rows_at_once: ROWS_AT_ONCE,
+        };
+        let ended = of.run(given, &mut of_it).await;
+        // Also the steps before one that failed.
+        let Refresh { rows, by_series, skipped, lost, values, more, replaced, recorded, committed: _ } = of_it;
+        done.rollups += usize::from(rows > 0 || replaced);
+        done.rows += rows;
+        done.by_series += by_series;
+        done.skipped += skipped;
+        done.lost += lost;
+        done.more |= more;
+        left = left.map(|left| left.saturating_sub(values));
+        spent |= values > 0;
+        if let Some(newer) = recorded {
+            raw = newer.table.clone();
+            done.recorded = Some(newer.after(done.recorded.take()));
+        }
+        match ended {
+            // What is computed from this one would read the raw table where this one lacks rows.
+            Ok(()) => stop = more && !out_of_turn,
             // Dropped meanwhile.
             Err(Error::NotFound(_)) if matches!(listed(&raw, raw.lake().load(&name).await), Ok(None)) => {}
             Err(e) => done.failed.push((name, e)),
@@ -852,16 +863,17 @@ fn due_at_ms(rollup: &Table) -> Option<i64> {
 /// release dropped): recomputes the buckets that the raw table's data files committed since the last refresh cover, and
 /// writes them in steps, a commit for each ([`mod@steps`]). It stops at the caller's `limits`, and the next one goes on
 /// there. With a `search`, what changed is only looked for if another refresh didn't.
-pub(crate) fn refresh<'a>(
-    lake: &'a Lake,
-    name: &'a TableName,
-    raw: Option<&'a Table>,
+pub(crate) async fn refresh(
+    lake: &Lake,
+    name: &TableName,
+    raw: Option<&Table>,
     mode: RollupRefresh,
-    search: Option<&'a Search>,
+    search: Option<&Search>,
     limits: Limits,
-) -> Pin<Box<dyn Future<Output = Result<Refresh>> + Send + 'a>> {
-    // Boxed: a refresh commits to the rollup, whose inline maintenance refreshes rollups.
-    Box::pin(RefreshOf { lake, name, mode, search, limits, rows_at_once: ROWS_AT_ONCE }.run(raw))
+) -> Result<Refresh> {
+    let mut done = Refresh::default();
+    RefreshOf { lake, name, mode, search, limits, rows_at_once: ROWS_AT_ONCE }.run(raw, &mut done).await?;
+    Ok(done)
 }
 
 /// A refresh of rollup `name`.
@@ -879,18 +891,27 @@ struct RefreshOf<'a> {
 
 impl RefreshOf<'_> {
     /// Refreshes it, and then does the maintenance that is due for the rollup itself: once, since the steps of a day would
-    /// have its files merged again and again.
-    async fn run(self, raw: Option<&Table>) -> Result<Refresh> {
-        let mut done = self.refresh(raw).await?;
-        if let Some((table, appended)) = done.committed.take().filter(|(table, _)| table.contract().auto_maintain) {
-            // If it fails, a later refresh does it.
-            let _ = table.maintain_what_is_due(appended).await;
-        }
-        Ok(done)
+    /// have its files merged again and again. Adds to `done` what it did, also if it fails after some steps.
+    fn run<'b>(
+        self,
+        raw: Option<&'b Table>,
+        done: &'b mut Refresh,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'b>>
+    where
+        Self: 'b,
+    {
+        // Boxed: a refresh commits to the rollup, whose inline maintenance refreshes rollups.
+        Box::pin(async move {
+            self.refresh(raw, done).await?;
+            if let Some((table, appended)) = done.committed.take().filter(|(table, _)| table.contract().auto_maintain) {
+                // If it fails, a later refresh does it.
+                let _ = table.maintain_what_is_due(appended).await;
+            }
+            Ok(())
+        })
     }
 
-    async fn refresh(self, raw: Option<&Table>) -> Result<Refresh> {
-        let mut all = Refresh::default();
+    async fn refresh(self, raw: Option<&Table>, all: &mut Refresh) -> Result<()> {
         // What another process made useless counts, too. So one bucket above the limit is only computed once.
         let left = |values: u64| {
             self.limits.share.map(|share| Share {
@@ -902,14 +923,16 @@ impl RefreshOf<'_> {
         loop {
             // The raw table is loaded again if another refresh came first: it can have gone back to an earlier version.
             let given = raw.take();
-            let (done, end) = Box::pin(self.attempt(given.as_ref(), left(all.values), after)).await?;
+            let mut done = Refresh::default();
+            let end = Box::pin(self.attempt(given.as_ref(), left(all.values), after, &mut done)).await;
             all.add(done);
+            let end = end?;
             if end == End::Done {
-                return Ok(all);
+                return Ok(());
             }
             if left(all.values).is_some_and(|left| left.values == 0) {
                 all.more = true;
-                return Ok(all);
+                return Ok(());
             }
             if let End::Lost { steps } = end {
                 lost_in_a_row = if steps > 0 { 1 } else { lost_in_a_row + 1 };
@@ -922,26 +945,32 @@ impl RefreshOf<'_> {
         }
     }
 
-    /// Takes the steps to one commit of the raw table, `after` an attempt that ended in this way.
-    async fn attempt(self, raw: Option<&Table>, share: Option<Share>, after: Option<End>) -> Result<(Refresh, End)> {
+    /// Takes the steps to one commit of the raw table, `after` an attempt that ended in this way. Adds to `done` what it
+    /// did, also if it fails after some of them.
+    async fn attempt(
+        self,
+        raw: Option<&Table>,
+        share: Option<Share>,
+        after: Option<End>,
+        done: &mut Refresh,
+    ) -> Result<End> {
         let Self { lake, name, mode, search, limits, rows_at_once } = self;
         let mut rollup = lake.load(name).await?;
-        let mut done = Refresh::default();
         if mode == RollupRefresh::Due {
             if matches!(after, Some(End::Lost { .. })) && is_unfinished(&rollup) {
                 // Another process is at it. Two of them would compute each step twice.
                 done.more = true;
-                return Ok((done, End::Done));
+                return Ok(End::Done);
             }
             // What came after the goal is part of what was due.
             if after != Some(End::AtGoal) && !is_due(&rollup) {
-                return Ok((done, End::Done));
+                return Ok(End::Done);
             }
         }
         let def = Definition::of(&rollup)?;
         let raw = source_of(&rollup, &def, raw).await?;
         let ids = refreshable(&def, &raw, &rollup)?.to_string();
-        let Some(snapshot) = raw.current_snapshot() else { return Ok((done, End::Done)) };
+        let Some(snapshot) = raw.current_snapshot() else { return Ok(End::Done) };
         let (id, sequence) = (snapshot.snapshot_id(), snapshot.sequence_number());
 
         let own;
@@ -951,15 +980,14 @@ impl RefreshOf<'_> {
             own = search_for(&raw, [&def]);
             &own
         };
-        let Some(Planned { todo, skipped, in_steps }) = to_do(&raw, (&rollup, &def), search, &ids, &mut done).await?
-        else {
-            return Ok((done, End::Done));
+        let Some(Planned { todo, skipped, in_steps }) = to_do(&raw, (&rollup, &def), search, &ids, done).await? else {
+            return Ok(End::Done);
         };
         let of_snapshot = |r: &FirstRecord| r.table.metadata().current_snapshot_id() == Some(id);
         if !done.recorded.as_ref().is_none_or(of_snapshot) {
             // Another writer committed to `raw` before the record of a drop did. The buckets would have its rows, and
             // the rollup wouldn't say so. The drop is recorded now, so this happens once.
-            return Ok((done, End::Lost { steps: 0 }));
+            return Ok(End::Lost { steps: 0 });
         }
         let raw = done.recorded.as_ref().map_or(raw, |r| r.table.clone());
         let memory = limits.memory.or(lake.storage().refresh_memory());
@@ -985,7 +1013,7 @@ impl RefreshOf<'_> {
             let is_over = limits.until.is_some_and(|until| Instant::now() >= until);
             if is_over && (n > 0 || after == Some(End::AtGoal)) {
                 done.more = true;
-                return Ok((done, End::Done));
+                return Ok(End::Done);
             }
             let share = share.map(|share| Share {
                 values: share.values.saturating_sub(done.values),
@@ -995,21 +1023,21 @@ impl RefreshOf<'_> {
                 steps.next(&costs, Size { values: values.into_iter().chain(pace.left(query)).min(), query, share })?
             else {
                 done.more = true;
-                return Ok((done, End::Done));
+                return Ok(End::Done);
             };
             let mut record = step.buckets.reflects.record();
             record.insert(summary::ROLLUP_FIELD_IDS.into(), ids.clone());
             let in_parts = step.buckets.progress != Progress::default();
             let marked = with_source(&rollup, &raw, sequence, in_parts).await?;
             if !Reflects::same_progress(&rollup, &marked) {
-                return Ok((done, End::Lost { steps: n }));
+                return Ok(End::Lost { steps: n });
             }
             let written = write::write(&work, &marked, &step.buckets, &record).await?;
             done.values = done.values.saturating_add(step.values);
             pace.values = pace.values.saturating_add(step.values);
             if written.lost {
                 done.lost += written.rows;
-                return Ok((done, End::Lost { steps: n }));
+                return Ok(End::Lost { steps: n });
             }
             done.rows += written.rows;
             done.by_series += written.by_series;
@@ -1019,11 +1047,11 @@ impl RefreshOf<'_> {
             if step.is_last {
                 // What it leaves out counts once, with the commit that says so.
                 done.skipped = skipped;
-                return Ok((done, if goal < newest { End::AtGoal } else { End::Done }));
+                return Ok(if goal < newest { End::AtGoal } else { End::Done });
             }
             rollup = lake.load(name).await?;
             if Reflects::of(&rollup) != Some(step.buckets.reflects) || noted(&rollup) != Some(step.buckets.progress) {
-                return Ok((done, End::Lost { steps: n }));
+                return Ok(End::Lost { steps: n });
             }
         }
     }
@@ -1203,12 +1231,15 @@ async fn to_do(
     let recorded = rollup.summary_value(summary::ROLLUP_FIELD_IDS);
     let in_steps = after.is_none() || recorded == Some(ids);
     let goal = goal_of(raw, rollup).filter(|goal| in_steps && steps::goes_on(goal));
-    // Of a rollup without rows, each step is a part of its first refresh.
-    let is_first = reflected.is_none() || goal.is_some_and(|goal| goal.is_first);
-    let from = kept.filter(|_| !is_first);
+    // The first refresh takes the rows that are left there. Each step is a part of it, also after a rollback, when nothing
+    // counts as done. But if more was dropped since it began, it can have buckets of that from all their rows.
+    let note = noted(rollup);
+    let dropped_before = raw.contract().dropped_before.map_or(-FAR, |end| end.max(-FAR));
+    let first = if reflected.is_none() { Some(dropped_before) } else { note.and_then(|note| note.goal?.first) };
+    let from = kept.filter(|_| first != Some(dropped_before));
     let changed = unsaid || any || by_series || outdated.as_ref().is_none_or(|o| !o.is_empty()) || dropped.is_some();
     let rest = |goal: &Goal| one(steps::rest(goal));
-    let new_goal = Goal { is_first, ..steps::start(id, newest) };
+    let new_goal = Goal { first, ..steps::start(id, newest) };
     let mut goal = goal.unwrap_or(new_goal);
     let (outdated, due) = match (outdated, after) {
         (Some(outdated), Some(after)) if found.by_series => {
@@ -1217,7 +1248,7 @@ async fn to_do(
             (outdated, Due::Series(changes.within(&rest(&goal))?, series, always))
         }
         (outdated, _) => {
-            let outdated = starting_at(outdated.unwrap_or_else(|| one(-FAR..FAR)), kept.unwrap_or(-FAR));
+            let outdated = starting_at(outdated.unwrap_or_else(|| one(-FAR..FAR)), from.unwrap_or(-FAR));
             let due = to_compute(raw, &files, after, def.width, &outdated);
             if let Some(due) = due {
                 (outdated, Due::Times(both(&starting_at(due, from.unwrap_or(-FAR)), &rest(&goal))))
@@ -1229,7 +1260,14 @@ async fn to_do(
         }
     };
     let mut skipped = 0;
-    if let (Some(from), Some(after)) = (from, reflected.and_then(Reflects::sequence)) {
+    // A first refresh that is one no more can have left out any row, and so can one whose note is lost.
+    let all =
+        first.is_some() || note.is_none() && rollup.metadata().properties().contains_key(property::ROLLUP_IN_PARTS);
+    let reflects = match reflected {
+        Some(Reflects::Nothing) if all => Some(-1),
+        _ => reflected.and_then(Reflects::sequence),
+    };
+    if let (Some(from), Some(after)) = (from, reflects) {
         let new: Vec<_> = files.iter().filter(|f| f.sequence_number <= goal.sequence).cloned().collect();
         skipped = rows_before(raw, &new, after, from).await?;
     }
@@ -2212,7 +2250,7 @@ mod tests {
     }
 
     /// Column `i` of `rows`, with times in microseconds.
-    fn integers(rows: &RecordBatch, i: usize) -> Vec<i64> {
+    pub(super) fn integers(rows: &RecordBatch, i: usize) -> Vec<i64> {
         let mut column = Arc::clone(rows.column(i));
         if let DataType::Timestamp(_, zone) = column.data_type() {
             column = cast(&column, &DataType::Timestamp(TimeUnit::Microsecond, zone.clone())).unwrap();
