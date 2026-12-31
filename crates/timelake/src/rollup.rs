@@ -920,11 +920,12 @@ impl RefreshOf<'_> {
             })
         };
         let (mut lost_in_a_row, mut after, mut raw) = (0, None, raw.cloned());
+        let mut has_steps = false;
         loop {
             // The raw table is loaded again if another refresh came first: it can have gone back to an earlier version.
             let given = raw.take();
             let mut done = Refresh::default();
-            let end = Box::pin(self.attempt(given.as_ref(), left(all.values), after, &mut done)).await;
+            let end = Box::pin(self.attempt(given.as_ref(), left(all.values), (after, has_steps), &mut done)).await;
             all.add(done);
             let end = end?;
             if end == End::Done {
@@ -941,17 +942,18 @@ impl RefreshOf<'_> {
                 }
                 back_off(lost_in_a_row + 1).await;
             }
+            has_steps |= !matches!(end, End::Lost { steps: 0 });
             after = Some(end);
         }
     }
 
-    /// Takes the steps to one commit of the raw table, `after` an attempt that ended in this way. Adds to `done` what it
-    /// did, also if it fails after some of them.
+    /// Takes the steps to one commit of the raw table, `after` an attempt that ended in this way. `has_steps` is whether
+    /// this refresh has committed any before. Adds to `done` what it did, also if it fails after some of them.
     async fn attempt(
         self,
         raw: Option<&Table>,
         share: Option<Share>,
-        after: Option<End>,
+        (after, has_steps): (Option<End>, bool),
         done: &mut Refresh,
     ) -> Result<End> {
         let Self { lake, name, mode, search, limits, rows_at_once } = self;
@@ -1011,7 +1013,7 @@ impl RefreshOf<'_> {
         let (mut n, mut pace) = (0, Pace::new(limits.until.filter(|_| in_steps)));
         loop {
             let is_over = limits.until.is_some_and(|until| Instant::now() >= until);
-            if is_over && (n > 0 || after == Some(End::AtGoal)) {
+            if is_over && (n > 0 || has_steps) {
                 done.more = true;
                 return Ok(End::Done);
             }

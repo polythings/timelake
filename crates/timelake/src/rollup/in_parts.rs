@@ -400,6 +400,41 @@ async fn a_caller_can_end_a_refresh_by_time() {
     check_buckets(&store, "all").await;
 }
 
+/// Without time, a refresh takes one step in all, also if another one commits right after it, so that it looks again
+/// at what is left.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_that_lost_takes_no_step_after_its_time() {
+    let store = loaded().await;
+    let step = |store: &Arc<FaultyStore>| {
+        let storage = Storage::from_store(store.clone(), "memory://test").refresh_in(3);
+        tokio::spawn(async move {
+            let lake = Lake::with_storage(storage, "memory://test/wh");
+            let limits = Limits { until: Some(Instant::now()), ..Limits::default() };
+            let name = "iot.r_hour".parse().unwrap();
+            refresh(&lake, &name, None, RollupRefresh::Always, None, limits).await.unwrap()
+        })
+    };
+    // The version before the first step says that there are steps.
+    let first = table(&store, "r_hour").await.version() + 2;
+    let mut commit = store.hold(Op::Put, &format!("iot/r_hour/metadata/v{first}.metadata.json"));
+    let run = step(&store);
+    commit.arrived().await;
+    // After its commit, it looks for a newer version, and finds that of the other one.
+    let mut look = store.hold(Op::Get, &format!("iot/r_hour/metadata/v{}.metadata.json", first + 1));
+    commit.release();
+    look.arrived().await;
+    let other = step(&store).await.unwrap();
+    assert!(other.more && other.rows == 3, "{other:?}");
+    look.release();
+    let done = run.await.unwrap();
+    crate::flush().await;
+    assert!(done.more && done.rows == 3, "{done:?}");
+    assert_eq!(back_to(&store, "r_hour").await, Some(6));
+    check_answers(&store, "two steps").await;
+    finish(&store, 4 * OF_A_DAY, "the rest").await;
+    check_buckets(&store, "the rest").await;
+}
+
 /// The steps of a day each add a file to it. They are merged once, after the last step.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_rollup_is_compacted_once_for_all_steps() {

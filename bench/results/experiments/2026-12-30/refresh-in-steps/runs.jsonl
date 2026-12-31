@@ -233,3 +233,6 @@
 {"run": "earlier code with one query for each step: one day of 60,000 series, 32 cores shared", "name": "1024 MB", "s": 158.68, "peak MB": 2656, "read MB": 1255, "GET": 1594, "PUT": 2617, "rollup rows": 86399756, "commits": 331, "files": 45, "more": false}
 {"run": "earlier code with one query for each step: one day of 60,000 series, 32 cores shared", "name": "1000000 rows, 4096 MB", "s": 120.14, "peak MB": 2632, "read MB": 1106, "GET": 1286, "PUT": 1473, "rollup rows": 86399756, "commits": 181, "files": 17, "more": false}
 {"run": "earlier code with one query for each step: one day of 60,000 series, 32 cores shared", "name": "2500000 rows, 4096 MB", "s": 91.47, "peak MB": 2864, "read MB": 642, "GET": 791, "PUT": 1011, "rollup rows": 86399756, "commits": 133, "files": 148, "more": false}
+{"run": "earlier code: backlog, 32 cores shared, ended with an error in \"after\"", "program": ["before", "5a31a1a2a2f1e6fb"]}
+{"run": "earlier code: backlog, 32 cores shared, ended with an error in \"after\"", "rows": 345600000, "backlog": 259200000, "late": 0.02, "files": 146}
+{"run": "earlier code: backlog, 32 cores shared, ended with an error in \"after\"", "name": "before, no steps", "s": 136.86, "peak MB": 23624, "read MB": 1506, "GET": 1598, "PUT": 580, "rollup rows": 259199674, "commits": 2, "files": 183, "more": null}

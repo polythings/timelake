@@ -181,7 +181,9 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
   on, each with what is left. If the first one isn't the narrowest, it gets up to half of the limit. If a rollup that
   isn't the first can't have all that it lacks, the ones after it wait, since they would read raw rows in its place. The
   exception is a single bucket with more values than the limit: it is computed if nothing else was, so there is one at
-  most in an append. `timelake maintain` and `REFRESH` have no limit.
+  most in an append. A step that fails doesn't count towards the limit, so that a rollup that fails each time
+  doesn't take the turns of the others: that costs at most the reading of one step for each failing rollup in an append.
+  `timelake maintain` and `REFRESH` have no limit.
 - **A caller's limit:** `maintain` takes one by time and one by values. It ends between two steps, after one at least if
   there is one to take, reports `more_to_refresh`, and gives rollups their turns as after an append.
 - **What the raw table dropped stays as it was computed.** Retention drops whole partitions, and the commit that does

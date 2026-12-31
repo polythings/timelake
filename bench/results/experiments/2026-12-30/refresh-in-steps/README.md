@@ -21,7 +21,8 @@ start between two runs.
 **Marks:**
 
 - Runs named "earlier code" are from before the rollup's files were merged only once. Three of them ended early: two when
-  the check of the whole table took more memory than the machine had, one after 30 minutes.
+  the check of the whole table took more memory than the machine had, one after 30 minutes. A fourth has only the
+  time of "before": a query of "after" needed more than its limit of memory.
 - In "12 hours", the lines with `"equal": false` are faulty checks, not wrong rollups. They compared sums that were rounded
   to one decimal, and a different order of adding changes some of those. "12 hours, each bucket compared" is the right one.
 - In "12 hours", the small refreshes of "after" wrote the same times as those of "before" just did, so they had more to
