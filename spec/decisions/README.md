@@ -113,6 +113,7 @@ missing.
 | 61 | [The catalog doesn't announce commits](0061-the-catalog-announces-no-commits.md) | Rejected | 2026-12-26 | High | None |
 | 63 | [The newest row of some series comes from the last-value index](0063-newest-row-from-the-index.md) | Accepted | 2026-12-26 | High | In the repository |
 | 68 | [The first read of a footer is as long as the footer is likely to be](0068-first-read-of-a-footer.md) | Accepted | 2026-12-26 | High | In the repository |
+| 70 | [Rules of our own around DataFusion's wrong answers to joins](0070-rules-around-join-faults.md) | Accepted | 2026-12-26 | High | Partly |
 | 71 | [A version is never older than the one before it](0071-times-that-go-back.md) | Accepted | 2026-12-26 | High | In the repository |
 | 77 | [The limit of 64 open reads stays, though most of the 5 s it saved came after the answer](0077-open-reads-again.md) | Accepted | 2026-12-30 | High | In the repository |
 

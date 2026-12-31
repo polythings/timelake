@@ -1,0 +1,27 @@
+"""Random queries with joins in Timelake, against DuckDB. second-set.py NAME FIRST COUNT [option=value]"""
+import sys, tempfile, duckdb, pyarrow as pa, timelake
+sys.path.insert(0, "crates/timelake-py/tests"); from test_joins import Query, tables, in_order
+key = lambda r: tuple((x is None, x or 0) for x in r)
+DATA = tables()
+name, first, count = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]); opts = dict(o.split("=") for o in sys.argv[4:])
+duck = duckdb.connect(); duck.sql("SET threads = 1; CREATE SCHEMA x")
+with tempfile.TemporaryDirectory() as d:
+    l = timelake.Lake(d)
+    for t, tab in enumerate(DATA):
+        duck.sql(f"CREATE TABLE x.t{t} AS SELECT * FROM tab"); h = l.create_table(f"x.t{t}", tab.schema)
+        for i in range(0, len(tab), 5): h.append(tab.slice(i, 5))
+    l = timelake.Lake(d, settings={"datafusion.execution.target_partitions": "4", **opts}); wrong, errors, skipped, filled, seen = [], {}, 0, 0, {}
+    for seed in range(first, first + count):
+        q = Query(seed).sql()
+        for w in ("SEMI", "ANTI", "FULL", "RIGHT", "LEFT JOIN", "USING", "WITH", "IN (", "NOT IN", "EXISTS", "DISTINCT FROM", "GROUP"): seen[w] = seen.get(w, 0) + (w in q)
+        try:
+            cur = duck.execute(q.replace("LEFT SEMI", "SEMI").replace("LEFT ANTI", "ANTI")); right = sorted(cur.fetchmany(20001), key=key)
+        except Exception as e: skipped += 1; errors.setdefault("DuckDB: " + str(e)[:90], []).append(seed); continue
+        if len(right) > 20000: skipped += 1; errors.setdefault("over 20,000 rows", []).append(seed); continue
+        try: got = sorted((tuple(r.values()) if r else () for r in pa.table(l.sql(q)).to_pylist()), key=key)
+        except Exception as e: skipped += 1; errors.setdefault("Timelake: " + str(e)[:140], []).append(seed); continue
+        filled += bool(right)
+        if got != right: wrong.append((seed, len(got), len(right), q))
+print("===", name, "seeds", first, "to", first + count - 1, "duckdb", duckdb.__version__); print("compared", count - skipped, "with rows", filled, "wrong", len(wrong), "too few", sum(a < b for _, a, b, _ in wrong)); print("shapes", seen)
+for e, s in sorted(errors.items(), key=lambda x: -len(x[1]))[:14]: print("  skipped", len(s), e.replace("\n", " "), s[:3])
+for w in sorted(wrong, key=lambda w: len(w[3]))[:12]: print("  wrong", *w)
