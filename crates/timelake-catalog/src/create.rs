@@ -115,7 +115,7 @@ impl Catalog {
         guard::check_request(&base, &first)?;
         let files = guard::new_files(&base, &first).await?;
         let builder = TableMetadataBuilder::new_from_metadata(base.metadata().clone(), None);
-        let next = first.apply(name, builder)?.unwrap_or_else(|| base.metadata().clone());
+        let next = first.apply(name, base.metadata(), builder)?.unwrap_or_else(|| base.metadata().clone());
         guard::check(&base, &next, &files).await?.map_err(|why| Error::BadRequest(format!("{name}: {why}")))?;
         match self.lake().create_table_from_metadata(name, next).await {
             Ok(table) => Ok(Some(table)),

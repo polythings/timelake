@@ -23,7 +23,7 @@ mod histories;
 #[cfg(test)]
 mod levels;
 #[cfg(test)]
-mod meanwhile;
+pub(crate) mod meanwhile;
 mod plan;
 mod refilled;
 #[cfg(test)]

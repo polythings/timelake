@@ -36,10 +36,12 @@ use crate::name::TableName;
 use crate::rows::{align_batch, stable_sort};
 use crate::store::{Host, uuid_v4};
 use crate::table::{TableState, commits, live};
+use crate::times::after;
 use crate::{Chunk, property, summary};
 
 mod expired;
 mod plan;
+mod times;
 mod turn;
 
 pub use expired::*;
@@ -68,13 +70,17 @@ pub async fn maintain<H: Host>(
     table: TableState,
     opts: &MaintainOptions,
 ) -> WriteResult<(TableState, MaintainReport)> {
+    let started = host.now_ms();
+    let (table, times_put_in_order) = Box::pin(times::put_in_order(host, table)).await?;
     let lost = if opts.expire { replace_lost_ids(host, &table).await? } else { 0 };
     let (table, mut report) = Box::pin(maintain_this(host, table, opts)).await?;
-    report.batch_id_files_lost = lost;
+    (report.batch_id_files_lost, report.times_put_in_order) = (lost, times_put_in_order);
+    report.duration = since(host, started);
     Ok((table, report))
 }
 
-/// Like [`maintain`], after an append: without a look at files that nothing but another program deletes.
+/// Like [`maintain`], after an append: without a look at files that nothing but another program deletes, or at the
+/// table's times, which the append has put in order.
 pub(crate) async fn maintain_this<H: Host>(
     host: &H,
     table: TableState,
@@ -93,8 +99,12 @@ pub(crate) async fn maintain_this<H: Host>(
     if opts.expire {
         table = Box::pin(expire(host, table, &mut report)).await?;
     }
-    report.duration = Duration::from_millis(u64::try_from(host.now_ms().saturating_sub(started)).unwrap_or(0));
+    report.duration = since(host, started);
     Ok((table, report))
+}
+
+fn since<H: Host>(host: &H, started_ms: i64) -> Duration {
+    Duration::from_millis(u64::try_from(host.now_ms().saturating_sub(started_ms)).unwrap_or(0))
 }
 
 /// Drops whole time partitions entirely older than the retention period.
@@ -770,8 +780,9 @@ enum Expiry {
 /// down the files only those use.
 async fn publish_expiry<H: Host>(host: &H, table: &TableState, run: &mut ExpiryRun) -> WriteResult<Expiry> {
     let snapshots = table.metadata.snapshot_list();
-    let times: Vec<SnapshotTime> =
-        snapshots.iter().map(|s| SnapshotTime { id: s.id, timestamp_ms: s.timestamp_ms }).collect();
+    let time =
+        |s: &SnapshotRef| SnapshotTime { id: s.id, sequence_number: s.sequence_number, timestamp_ms: s.timestamp_ms };
+    let times: Vec<SnapshotTime> = snapshots.iter().map(time).collect();
     let (current, referenced) = (table.metadata.current_snapshot_id(), table.metadata.referenced_snapshots());
     let now_ms = host.now_ms();
     let ids = run.lists.snapshots(expired_snapshots(&table.contract, &times, current, &referenced, now_ms));
@@ -807,7 +818,8 @@ async fn publish_expiry<H: Host>(host: &H, table: &TableState, run: &mut ExpiryR
         host.put(&uri, bytes).await?;
     }
     let previous = metadata_uri(&table.location, table.version);
-    let mut metadata = table.metadata.without_snapshots(&ids, &previous, host.now_ms())?;
+    let at = after(table.metadata.last_updated_ms(), host.now_ms());
+    let mut metadata = table.metadata.without_snapshots(&ids, &previous, at)?;
     if record.replaces() {
         metadata = metadata.with_property(property::BATCH_ID_RECORD, record.uri())?;
     }
@@ -834,16 +846,8 @@ async fn publish_expiry<H: Host>(host: &H, table: &TableState, run: &mut ExpiryR
     if !matches!(publish(host, table, &next).await?, Published::Yes) {
         return Ok(Expiry::Lost);
     }
-    // Expiry keeps the current snapshot: its files, index and footers stay.
-    let table = Box::new(TableState {
-        files: table.files.clone(),
-        earlier: table.earlier.clone(),
-        manifest_list: table.manifest_list.clone(),
-        last_values: table.last_values.clone(),
-        footers: table.footers.clone(),
-        batch_ids,
-        ..next
-    });
+    // Expiry keeps the current snapshot.
+    let table = Box::new(TableState { batch_ids, ..next.with_rows_of(table) });
     Ok(Expiry::Published { table, snapshots: ids.len(), outside })
 }
 

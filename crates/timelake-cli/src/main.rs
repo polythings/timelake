@@ -473,6 +473,11 @@ fn maintained(r: &MaintainReport) -> String {
              them is written twice if it is sent again)"
         ),
     };
+    let repaired = if r.times_put_in_order {
+        ", put the table's times in order, which other engines had refused since they went back"
+    } else {
+        ""
+    };
     let more = if r.more_to_compact { "; more to compact, run again" } else { "" };
     let unmatched = match r.files_unmatched.len() {
         0 => String::new(),
@@ -494,7 +499,7 @@ fn maintained(r: &MaintainReport) -> String {
     format!(
         "compacted {} partitions ({} → {} files, {} rows, {} duplicates removed, {:.1} MB read{more}{unmatched}), \
          dropped {} partitions ({} files, {} rows), refreshed {} rollups ({} rows{by_series}{skipped}){index}, expired {} snapshots, deleted {} \
-         objects{waiting}{kept}{outside}{lost} in {:.2}s",
+         objects{waiting}{kept}{outside}{lost}{repaired} in {:.2}s",
         r.partitions_compacted,
         r.files_rewritten,
         r.files_written,
@@ -610,6 +615,8 @@ mod tests {
         assert!(line.contains("still in use, left 1 no longer used in another store in "), "{line}");
         let line = maintained(&MaintainReport { files_unmatched: vec!["a".into(), "b".into()], ..Default::default() });
         assert!(line.contains("0.0 MB read; left 2 files whose columns can't be matched"), "{line}");
+        let line = maintained(&MaintainReport { times_put_in_order: true, ..Default::default() });
+        assert!(line.contains(", put the table's times in order, which other engines had refused"), "{line}");
         let line = maintained(&MaintainReport { batch_id_files_lost: 1, ..Default::default() });
         let lost =
             "empty files in place of 1 with batch ids that another program had deleted (a batch that was in them is";

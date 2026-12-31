@@ -307,7 +307,7 @@ impl History {
             }
             9 if !self.drops => self.roll_back().await,
             13 if self.drops => self.drop_oldest().await,
-            14 => self.refresh_twice().await,
+            14 => Box::pin(self.refresh_twice()).await,
             15 => self.load().await,
             12 => self.rewrite().await,
             _ => {
