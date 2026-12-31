@@ -33,7 +33,7 @@ use crate::lvi;
 use crate::rollup::{Definition, Limits, Part, Refresh, RollupRefresh};
 use crate::{Chunk, TableOptions, parse_duration, property};
 use crate::{DEFAULT_NAMESPACE, Table, TableName};
-use timelake_format::rollup::FunctionFamily;
+use timelake_format::rollup::{FunctionFamily, Weight};
 
 /// Name of the helper column of [`Session::latest`]'s fallback query.
 const ROW_NUMBER: &str = "__timelake_row_number";
@@ -522,6 +522,12 @@ fn register_functions(ctx: &SessionContext) {
         .chain(super::rolling::window_udfs())
     {
         ctx.register_udwf(f);
+    }
+    for by in [Weight::Rows, Weight::Time] {
+        ctx.register_udaf(super::distribution::udaf(by));
+    }
+    for f in super::distribution::readers() {
+        ctx.register_udf(f);
     }
     register_family(ctx, super::signal::udaf);
     register_family(ctx, super::gaps::udaf);

@@ -10,6 +10,13 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Added
 
+- Distributions: `distribution(value)` keeps which values there were, and `time_weighted_distribution(time, value)` for how
+  long each, in one small state ([#632](https://github.com/polythings/timelake/issues/632),
+  [#125](https://github.com/polythings/timelake/issues/125)). `distribution_quantile`, `distribution_share`,
+  `distribution_mean`, `distribution_bins`, and `distribution_groups` read percentiles, the time above any limit, a
+  histogram, and the groups of values from it, such as 1,200 rpm for 67% of the time and 0 for the rest. A rollup can
+  store it, and then answers for wider buckets with the same result as the readings. `quantile` and `approx_quantile`
+  still read the raw rows. 0.7 and older can't refresh such a rollup.
 - `timelake load` loads history from files into a table that is in use: queries see all of it at once at the end, live
   appends aren't held up, a load that was cut short goes on where it stopped, and nothing is loaded twice. In Python,
   `table.load(id)` takes parts with `add` and shows them with `publish`; in Rust, `Table::load`. If the table has a row
@@ -258,6 +265,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- A rollup can have `m4(time, x)` and the signal aggregates, such as `time_weighted_mean(time, x)`, of a column that isn't
+  `DOUBLE` but another number, and answers queries with them. `CREATE MATERIALIZED ROLLUP` refused it.
 - Some joins gave a wrong answer, without an error. 0.7.0 is affected; older versions weren't tested. All four come from
   DataFusion:
   - On local disk, joins of three tables or more could lose rows if two of the tables have a column of the same name,

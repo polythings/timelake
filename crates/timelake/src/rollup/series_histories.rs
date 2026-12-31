@@ -27,8 +27,8 @@ const ROLLUPS: [(&str, &str, &str); 5] = [
     ("r_all", "1 day", ""),
 ];
 
-const AGGREGATES: &str =
-    "count(*) AS n, count(value) AS m, sum(value) AS total, min(value) AS lo, max(value) AS hi, avg(value) AS mean";
+const AGGREGATES: &str = "count(*) AS n, count(value) AS m, sum(value) AS total, min(value) AS lo, max(value) AS hi,
+    avg(value) AS mean, distribution(value) AS d";
 
 /// Time, device, site, and value.
 type Reading = (i64, i32, Option<i32>, Option<f64>);
@@ -323,7 +323,7 @@ impl History {
         answer(&s, "SET timelake.rollup_routing = false").await.unwrap();
         for (name, width, keys) in ROLLUPS {
             let order = if keys.is_empty() { String::new() } else { format!(", {keys}") };
-            let columns = format!("bucket{order}, n, m, total, lo, hi, mean");
+            let columns = format!("bucket{order}, n, m, total, lo, hi, mean, d");
             let of = |from: &str, part: &str| {
                 format!("SELECT {columns} FROM {from} WHERE bucket {part} ORDER BY bucket{order}")
             };
@@ -439,7 +439,7 @@ async fn refreshed_by(store: &Arc<FaultyStore>) -> (u64, u64) {
     let s = Session::new(reopen(store));
     answer(&s, "SET timelake.rollup_routing = false").await.unwrap();
     let of =
-        |from: &str| format!("SELECT bucket, device, n, m, total, lo, hi, mean FROM {from} ORDER BY bucket, device");
+        |from: &str| format!("SELECT bucket, device, n, m, total, lo, hi, mean, d FROM {from} ORDER BY bucket, device");
     let want = of(&format!("({})", grouped("1 hour", "device, site")));
     assert_eq!(answer(&s, &of("iot.r_hour")).await.unwrap(), answer(&s, &want).await.unwrap());
     (report.rollup_rows, report.rollup_rows_by_series)

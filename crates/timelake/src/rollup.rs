@@ -17,6 +17,8 @@ mod compare;
 #[cfg(test)]
 mod deleted_rows;
 #[cfg(test)]
+mod distributions;
+#[cfg(test)]
 mod dropped_days;
 #[cfg(test)]
 mod histories;
@@ -87,6 +89,9 @@ use steps::{Due, Size, Steps, Todo};
 
 /// How many rows a refresh sorts and writes at once, about.
 const ROWS_AT_ONCE: usize = 1 << 20;
+/// The same for a rollup with distributions, of which one takes up to 3 KB in memory. A million 10-minute buckets take 2.1
+/// GB instead of 3.5, and a fifth longer.
+const DISTRIBUTIONS_AT_ONCE: usize = 1 << 17;
 /// About how many rows one query of a refresh reads at most. A step can have several.
 const ROWS_OF_A_QUERY: u64 = 5_000_000;
 /// After a query needed too much memory, the next ones are shorter. After this many that fitted, they get longer again.
@@ -116,6 +121,10 @@ pub(crate) struct Definition {
 }
 
 impl Definition {
+    fn has_distributions(&self) -> bool {
+        self.aggregates.iter().any(|a| matches!(a.function, RollupFunction::Distribution(_)))
+    }
+
     /// The raw table of `rollup`.
     fn source(rollup: &Table) -> Result<TableName> {
         Ok(Self::property(rollup, property::ROLLUP_SOURCE)?.parse()?)
@@ -1486,6 +1495,7 @@ enum Computed {
 impl<'a> Work<'a> {
     fn new(raw: &'a Table, def: &'a Definition, session: Session, rows_at_once: usize, memory: Option<u64>) -> Self {
         let (longest, fitted) = (AtomicI64::new(i64::MAX), AtomicU32::new(0));
+        let rows_at_once = if def.has_distributions() { rows_at_once.min(DISTRIBUTIONS_AT_ONCE) } else { rows_at_once };
         Self { raw, def, session, rows_at_once, memory, longest, fitted }
     }
 
@@ -1862,11 +1872,11 @@ async fn rows_before(raw: &Table, files: &[LiveEntry], after: i64, until: i64) -
     Ok(rows)
 }
 
-/// Checks that `rollup` stores its states (`m4`, the signal aggregates) as `computed` gives them: a
+/// Checks that `rollup` stores its states (`m4`, the signal aggregates, distributions) as `computed` gives them: a
 /// state's layout can change between versions, and a rollup with an older one can't take new rows.
 fn same_states(rollup: &Table, computed: &arrow::datatypes::Schema) -> Result<()> {
     let stored = rollup.schema();
-    for field in computed.fields().iter().filter(|f| matches!(f.data_type(), DataType::List(_))) {
+    for field in computed.fields().iter().filter(|f| matches!(f.data_type(), DataType::List(_) | DataType::Struct(_))) {
         if stored.field_with_name(field.name()).is_ok_and(|s| layout(s.data_type()) != layout(field.data_type())) {
             return Err(Error::invalid(format!(
                 "rollup {} stores {} in an older layout: drop the rollup and create it again",
@@ -1901,6 +1911,10 @@ pub(crate) fn layout(t: &DataType) -> Vec<&str> {
     }
 }
 
+/// Rows per row group of a rollup with distributions, about 0.7 MB. One thread reads a row group and merges its states,
+/// which takes most of a query's time: with the default of a million rows, one thread did all of it.
+const DISTRIBUTION_ROW_GROUP: usize = 8 * 1024;
+
 /// Creates rollup `name` of `raw` with `def` (`opts` for the rollup table), computes it, and adds
 /// it to the raw table's rollups. Returns the rows written.
 pub(crate) async fn create(
@@ -1916,6 +1930,9 @@ pub(crate) async fn create(
     let interval = Contract::from_properties(&properties)?.rollup_refresh_interval;
     check_retention(name, def.width, interval, raw.name(), raw.contract())?;
     let mut definition = def.properties()?;
+    if def.has_distributions() && !opts.properties.contains_key(property::ROW_GROUP_ROWS) {
+        definition.insert(property::ROW_GROUP_ROWS.into(), DISTRIBUTION_ROW_GROUP.to_string());
+    }
     // Boxed, or the future of every statement has its size.
     let begun = Box::pin(begin_record(raw)).await?;
     let raw = begun.as_ref().map_or(raw, |begun| &begun.table);

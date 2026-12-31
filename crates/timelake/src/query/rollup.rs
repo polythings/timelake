@@ -1,15 +1,15 @@
 //! Rollups in DataFusion terms (spec 27): a rollup's definition read from a planned `SELECT`,
 //! the query that computes its buckets, and the expressions routing matches against it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
 
 use arrow::array::{AsArray, RecordBatch};
 use arrow::compute::max;
 use arrow::datatypes::{DataType, Int64Type, TimeUnit, TimestampMicrosecondType};
-use datafusion::common::ScalarValue;
-use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::{Column, Result as DfResult, ScalarValue};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::functions_aggregate::expr_fn as agg;
 use datafusion::logical_expr::expr::{AggregateFunction, Sort};
@@ -19,6 +19,7 @@ use futures::StreamExt;
 
 use super::among::among;
 use super::dedup::overlapping_groups;
+use super::distribution;
 use super::outside::outside;
 use super::provider::{Kind, TimelakeProvider, scan_under};
 use super::session::Session;
@@ -29,7 +30,7 @@ use crate::footer;
 use crate::ranges::{FAR, Ranges, complement};
 use crate::rollup::{Aggregate, Definition, Part, RollupFunction};
 use crate::table::{LiveEntry, Table};
-use timelake_format::rollup::{FunctionFamily, GapFunction};
+use timelake_format::rollup::{FunctionFamily, GapFunction, Weight};
 use timelake_format::rows::align_batch;
 
 /// How many values of a key column a refresh looks for in the bounds of files and row groups, at most.
@@ -85,6 +86,51 @@ pub(crate) fn is_time(e: &Expr, time: &str) -> bool {
     }
 }
 
+/// The column in `e`, itself or as a double, which the functions that take doubles make of any number.
+fn double_of(e: &Expr) -> Option<String> {
+    match unalias(e) {
+        Expr::Column(c) => Some(c.name.clone()),
+        Expr::Cast(c) if *c.field.data_type() == DataType::Float64 => match c.expr.as_ref() {
+            Expr::Column(c) => Some(c.name.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `a` with each cast in its functions again, if its input is a projection of nothing but columns and casts of columns:
+/// DataFusion makes one if several functions take the same column as a double.
+pub(crate) fn casts_in_place(a: &AggregateNode) -> DfResult<Option<AggregateNode>> {
+    let LogicalPlan::Projection(p) = a.input.as_ref() else { return Ok(None) };
+    let mut casts = HashMap::new();
+    for e in &p.expr {
+        match (e, unalias(e)) {
+            (Expr::Column(_), _) => {}
+            (Expr::Alias(alias), cast @ Expr::Cast(c)) if matches!(c.expr.as_ref(), Expr::Column(_)) => {
+                casts.insert(Column::new(alias.relation.clone(), &alias.name), cast);
+            }
+            _ => return Ok(None),
+        }
+    }
+    if casts.is_empty() {
+        return Ok(None);
+    }
+    let in_place = |e: &Expr| {
+        let e = e.clone().transform(|e| {
+            Ok(match &e {
+                Expr::Column(c) => {
+                    casts.get(c).map_or(Transformed::no(e.clone()), |&cast| Transformed::yes(cast.clone()))
+                }
+                _ => Transformed::no(e),
+            })
+        });
+        e.map(|e| e.data)
+    };
+    let all = |of: &[Expr]| of.iter().map(in_place).collect::<DfResult<Vec<_>>>();
+    let (groups, functions) = (all(&a.group_expr)?, all(&a.aggr_expr)?);
+    AggregateNode::try_new_with_schema(Arc::clone(&p.input), groups, functions, Arc::clone(&a.schema)).map(Some)
+}
+
 /// The function and column of an aggregate a rollup can store (`None` column for `count(*)`).
 pub(crate) fn aggregate_of(e: &Expr, time: &str) -> Option<(RollupFunction, Option<String>)> {
     let Expr::AggregateFunction(AggregateFunction { func, params }) = unalias(e) else { return None };
@@ -106,16 +152,20 @@ pub(crate) fn aggregate_of(e: &Expr, time: &str) -> Option<(RollupFunction, Opti
     let signal = Output::of(name);
     let readings = match (name, signal) {
         ("m4", _) => Some(RollupFunction::M4),
+        ("time_weighted_distribution", _) => Some(RollupFunction::Distribution(Weight::Time)),
         (_, Some(output)) => Some(RollupFunction::signal(output, Method::ForwardFill)),
         _ => None,
     };
     let (function, column) = match (params.args.as_slice(), readings) {
+        ([value], None) if name == Weight::Rows.function() => {
+            (RollupFunction::Distribution(Weight::Rows), Some(double_of(value)?))
+        }
         ([Expr::Column(c)], None) => (name.parse().ok()?, Some(c.name.clone())),
-        ([Expr::Column(t), Expr::Column(c)], Some(f)) if t.name == time => (f, Some(c.name.clone())),
+        ([Expr::Column(t), value], Some(f)) if t.name == time => (f, Some(double_of(value)?)),
         // A signal aggregate's method is part of what is stored: `integral(time, value, 'linear')`.
-        ([Expr::Column(t), Expr::Column(c), Expr::Literal(ScalarValue::Utf8(Some(m)), _)], _) if t.name == time => {
+        ([Expr::Column(t), value, Expr::Literal(ScalarValue::Utf8(Some(m)), _)], _) if t.name == time => {
             let output = signal.filter(|o| o.takes_method())?;
-            (RollupFunction::signal(output, m.parse().ok()?), Some(c.name.clone()))
+            (RollupFunction::signal(output, m.parse().ok()?), Some(double_of(value)?))
         }
         ([Expr::Literal(ScalarValue::Int64(Some(1)), _)], None) if name == "count" => (RollupFunction::Count, None),
         _ => return None,
@@ -143,6 +193,10 @@ fn aggregate_expr(a: &Aggregate, time: &str) -> Result<Expr> {
         RollupFunction::FirstValue => agg::first_value(column()?, by_time()),
         RollupFunction::LastValue => agg::last_value(column()?, by_time()),
         RollupFunction::M4 => super::m4::m4_udaf().call(vec![ident(time), column()?]),
+        RollupFunction::Distribution(Weight::Rows) => distribution::udaf(Weight::Rows).call(vec![column()?]),
+        RollupFunction::Distribution(Weight::Time) => {
+            distribution::udaf(Weight::Time).call(vec![ident(time), column()?])
+        }
         // The state: a bucket's runs, which wider buckets merge.
         RollupFunction::Signal(_, Method::Linear) => {
             udaf(Output::State).call(vec![ident(time), column()?, lit("linear")])
@@ -448,6 +502,8 @@ type Outputs = Vec<(String, usize, bool)>;
 pub(crate) fn definition_of(plan: &LogicalPlan, name: &crate::TableName) -> Result<(Table, Definition, Vec<String>)> {
     let fail = |msg: String| Error::invalid(format!("rollup {name}: {msg}"));
     let (outputs, node) = outputs_of(plan).map_err(fail)?;
+    let in_place = casts_in_place(node)?;
+    let node = in_place.as_ref().unwrap_or(node);
     let raw = raw_table_of(node).map_err(fail)?;
     let Some(time) = raw.contract().time_column.clone() else { return Err(fail(SHAPE.into())) };
     let (width, keys) = grouping_of(node, &raw, &time).map_err(fail)?;
@@ -545,7 +601,8 @@ fn stored_aggregate(e: &Expr, output: String, named: bool, time: &str) -> std::r
     let Some((function, column)) = aggregate_of(e, time) else {
         return Err(format!(
             "{e} isn't an aggregate a rollup stores: count, sum, min, max, avg, first_value / last_value ORDER BY \
-             {time}, m4, a signal aggregate or a gap aggregate"
+             {time}, m4, distribution, time_weighted_distribution, a signal aggregate or a gap aggregate, each of a \
+             column"
         ));
     };
     // `integral:linear` of `value` is `integral_linear_value`; `gap_count:300s` is `gap_count_300s`.

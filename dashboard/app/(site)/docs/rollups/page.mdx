@@ -33,7 +33,7 @@ The query must have this shape:
 - It reads one Timelake time-series table, with no `WHERE`, join, or subquery.
 - It groups by one `time_bucket` (or `date_bin`) of the table's time column, with a fixed width (seconds to days, not months) and the default origin.
 - It also groups by any of the table's series-key columns, and selects each of them under its own name.
-- Its aggregates are `count(*)`, `count(x)`, `sum`, `min`, `max`, `avg`, `first_value(x ORDER BY time)`, `last_value(x ORDER BY time)`, `m4(time, x)` (below), `time_weighted_mean(time, x [, 'linear'])`, `integral(time, x [, 'linear'])`, `counter_diff(time, x)`, `counter_rate(time, x)`, `gap_count(time, threshold)`, and `gap_seconds(time, threshold)`. Each bucket's rows give these exactly.
+- Its aggregates are `count(*)`, `count(x)`, `sum`, `min`, `max`, `avg`, `first_value(x ORDER BY time)`, `last_value(x ORDER BY time)`, `m4(time, x)` (below), `time_weighted_mean(time, x [, 'linear'])`, `integral(time, x [, 'linear'])`, `counter_diff(time, x)`, `counter_rate(time, x)`, `gap_count(time, threshold)`, `gap_seconds(time, threshold)`, `distribution(x)`, and `time_weighted_distribution(time, x)`. Each bucket's rows give these exactly.
 
 Outputs the query doesn't name get names like `bucket`, `avg_temp`, `count`, and `gap_count_300s`. Grouping only by series-key columns keeps a reading in the same group when a newer write replaces it (see [Rows sent twice](/docs/querying#rows-sent-twice)), so a rollup only ever gains rows.
 
@@ -270,6 +270,27 @@ as they would from the readings. One stored state answers all four for its colum
 `time_weighted_mean(time, x)` also answers `integral(time, x)` and the counters, and the counters from a linear one
 too.
 
+## Distributions
+
+A rollup with `distribution(x)` or `time_weighted_distribution(time, x)` answers for [every percentile, limit, and group of
+values](/docs/querying#distributions) that you ask for later, also of wider buckets:
+
+```sql
+CREATE MATERIALIZED ROLLUP factory.fans_1h AS
+SELECT fan, time_bucket(INTERVAL '1 hour', time) AS bucket, time_weighted_distribution(time, rpm) AS rpm
+FROM factory.fans GROUP BY fan, bucket;
+```
+
+The answers are the same as from the readings, bit for bit: the bins of several buckets merge into those of all their
+readings. The column holds the bins, as a struct of lists that other engines can read, and if
+you query the rollup itself, the function that made it merges them, here `time_weighted_distribution(rpm)`. The other one
+is an error. This state is the largest that a rollup
+stores, about 90 bytes for each bucket and series, or 136 if weighted by time. So it is used if the
+table has 64 readings or more for each row of the rollup, on average, and pays from some hundred on: take buckets wide enough for that. [`quantile` and
+`approx_quantile`](/docs/querying#percentiles-exact-estimated-and-from-a-rollup) are never answered from it.
+
+Such a rollup is created with row groups of 8,192 rows, since one thread reads and merges a row group; set `timelake.row-group-rows` in `WITH (…)` for another size.
+
 ## Gaps
 
 A rollup with `gap_count(time, threshold)` or `gap_seconds(time, threshold)` stores each bucket's run of reading times
@@ -309,7 +330,7 @@ print(report["rollups_refreshed"], report["rollup_rows"])
 
 ## Not yet
 
-- Percentiles.
+- The states of `quantile` and `approx_quantile`. For percentiles, there are [distributions](#distributions).
 - Calendar buckets (months), filters in the definition, and routing in plain DuckDB.
 
 The design is in [spec 27](/spec/0027-rollups).

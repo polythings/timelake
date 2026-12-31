@@ -494,6 +494,19 @@
     "issues": [612]
   },
   {
+    "number": 44,
+    "slug": "0044-distribution-bins",
+    "title": "Distributions in bins of one width, that merge exactly",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "high",
+    "rawData": "some",
+    "summary": "A rollup stores at most 128 bins of one width. Sensors often stay within a few percent of one value, and all their readings are in one bin if its width is relative. The bins merge exactly, so a rollup gives the same answer as the readings, and a late row or another order of merging changes nothing. A t-digest is up to ten times as large and depends on the order. What the choice costs: no bound of the error in percent, and values over many orders of magnitude need a distribution of their logarithm.",
+    "specs": [49],
+    "issues": [125, 632]
+  },
+  {
     "number": 47,
     "slug": "0047-open-reads",
     "title": "A lake has at most 64 reads of data open at the same time",
