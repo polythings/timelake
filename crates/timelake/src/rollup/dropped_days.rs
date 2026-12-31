@@ -2,6 +2,7 @@
 //! yet. 0.7.0 records nothing. The buckets of the days it drops can't be computed again, so a refresh has to leave
 //! them.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arrow::array::new_null_array;
@@ -476,4 +477,154 @@ async fn a_day_that_moved_to_a_file_in_no_partition_was_not_dropped() {
         check_buckets(&store, "a file in no partition").await;
         check_answers(&store, "a file in no partition").await;
     }
+}
+
+/// Days with readings that another program corrected or deleted, in commits that don't say who made them.
+async fn corrected_then_deleted(corrected: &[i64], deleted: &[i64]) -> Arc<FaultyStore> {
+    let store = refreshed_rollups(&ROLLUPS, &[days(&[12, 11, 1, 0], 0, &[1, 2])]).await;
+    // With the index of the snapshot before, a delete that loses it shows that it is another program's.
+    let t = reopen(&store).table("iot.r").await.unwrap();
+    append_without_index(&t, &[days(&[0], 5, &[1])]).await;
+    crate::flush().await;
+    for age in corrected {
+        let rows = batch(&[1, 2].map(|device| (days_ago(*age), device, 1000.0)));
+        replace_as(&store, &[*age], ("overwrite", false), |_| true, &[rows]).await;
+    }
+    replace_as(&store, deleted, ("delete", false), |_| true, &[]).await;
+    store
+}
+
+/// Marks the current snapshot as one of another program, as Iceberg's libraries do.
+async fn mark(store: &Arc<FaultyStore>) {
+    let t = reopen(store).table("iot.r").await.unwrap();
+    change_metadata(&t, |metadata| {
+        let id = metadata["current-snapshot-id"].clone();
+        let mut snapshots = metadata["snapshots"].as_array_mut().unwrap().iter_mut();
+        snapshots.find(|s| s["snapshot-id"] == id).unwrap()["summary"]["changed-partition-count"] = json!("1");
+    })
+    .await;
+    crate::flush().await;
+}
+
+/// The retention of 0.7.0 would have taken the corrected day as well, as it was when the retention began, and failed.
+#[tokio::test]
+async fn a_delete_after_a_correction_is_not_taken_for_a_retention() {
+    for (marked, index, by) in [(true, false, "auto"), (false, false, "auto"), (false, true, "auto")]
+        .into_iter()
+        .chain(["series", "time"].map(|by| (false, false, by)))
+    {
+        let case = format!("marked: {marked}, an index afterwards: {index}, by {by}");
+        let store = corrected_then_deleted(&[12], &[11]).await;
+        for (name, _) in ROLLUPS {
+            let rollup = reopen(&store).table(&format!("iot.{name}")).await.unwrap();
+            rollup.set_properties(&[("rollup-refresh-by", Some(by))]).await.unwrap();
+        }
+        crate::flush().await;
+        if marked {
+            mark(&store).await;
+        }
+        if index {
+            append(&store, days(&[0], 1, &[1])).await;
+        }
+        let report = refresh_only(&store).await;
+        assert_eq!(report.partitions_taken_for_dropped, Vec::<String>::new(), "{case}");
+        check_buckets(&store, &case).await;
+        check_answers(&store, &case).await;
+        assert_eq!(buckets(&store, "r_day", 9).await.len(), 2, "{case}");
+    }
+}
+
+/// The deletion of the oldest days as a whole looks like a retention, also after a correction of one of them.
+#[tokio::test]
+async fn a_delete_of_all_that_a_retention_takes_is_taken_for_one() {
+    // The report names the days that were corrected, and the last one.
+    for (corrected, named) in [(&[][..], &[11][..]), (&[12], &[12, 11]), (&[12, 11], &[12, 11])] {
+        let store = refreshed_rollups(&ROLLUPS, &[days(&[12, 11, 1, 0], 0, &[1, 2])]).await;
+        let before = all_buckets(&store).await;
+        let store = corrected_then_deleted(corrected, &[12, 11]).await;
+        let report = refresh_only(&store).await;
+        let named: Vec<_> = named.iter().map(|age| Chunk::Day.label(day_number(*age))).collect();
+        assert_eq!(report.partitions_taken_for_dropped, named, "{corrected:?}");
+        assert_eq!(all_buckets(&store).await, before, "{corrected:?}");
+        check_answers(&store, &format!("{corrected:?}")).await;
+    }
+}
+
+/// 0.7.0 begins a retention, and other commits come before its own: late readings of the days that it drops, also in
+/// several commits, and of today. It leaves those.
+#[tokio::test]
+async fn a_retention_that_leaves_late_readings_is_one() {
+    for late in [&[&[12][..]][..], &[&[11]], &[&[12, 11, 0], &[0], &[12]]] {
+        let store = refreshed_rollups(&ROLLUPS, &[days(&[12, 11, 1, 0], 0, &[1, 2])]).await;
+        let before = all_buckets(&store).await;
+        for (hour, ages) in (1..).zip(late) {
+            let t = reopen(&store).table("iot.r").await.unwrap();
+            append_without_index(&t, &[days(ages, hour, &[3])]).await;
+            crate::flush().await;
+        }
+        // The files that it began with are the first of each day.
+        delete_first_files(&store).await;
+        let report = refresh_only(&store).await;
+        assert!(!report.partitions_taken_for_dropped.is_empty(), "{late:?}");
+        assert_eq!(all_buckets(&store).await, before, "{late:?}");
+        check_answers(&store, &format!("{late:?}")).await;
+    }
+}
+
+/// A delete of the first commit's files of the days 12 and 11.
+async fn delete_first_files(store: &Arc<FaultyStore>) {
+    replace_as(store, &[12, 11], ("delete", false), |i| i < 2, &[]).await;
+}
+
+/// Without the snapshots from before the correction, nothing tells that a retention can't have begun there. So the
+/// buckets stay, and the report names the days.
+#[tokio::test]
+async fn a_delete_whose_earlier_snapshots_have_expired_is_taken_for_a_retention() {
+    let store = refreshed_rollups(&ROLLUPS, &[days(&[12, 11, 1, 0], 0, &[1, 2])]).await;
+    let before = all_buckets(&store).await;
+    let store = corrected_then_deleted(&[12], &[11]).await;
+    expire_all_but(&store, 2).await;
+    let report = refresh_only(&store).await;
+    assert_eq!(report.partitions_taken_for_dropped, [12, 11].map(|age| Chunk::Day.label(day_number(age))));
+    assert_eq!(all_buckets(&store).await, before);
+    check_answers(&store, "expired").await;
+}
+
+/// Another program expires all snapshots but the `newest` ones.
+async fn expire_all_but(store: &Arc<FaultyStore>, newest: usize) {
+    let t = reopen(store).table("iot.r").await.unwrap();
+    change_metadata(&t, |metadata| {
+        let snapshots = metadata["snapshots"].as_array_mut().unwrap();
+        snapshots.sort_by_key(|s| s["sequence-number"].as_i64());
+        snapshots.drain(..snapshots.len() - newest);
+        let left: Vec<_> = snapshots.iter().map(|s| s["snapshot-id"].clone()).collect();
+        metadata["snapshot-log"].as_array_mut().unwrap().retain(|entry| left.contains(&entry["snapshot-id"]));
+    })
+    .await;
+    crate::flush().await;
+}
+
+/// A refresh reads earlier versions only for a delete that doesn't say who made it, and that left files of its time:
+/// those from the newest deleted file on, up to where the first file came that it left.
+#[tokio::test]
+async fn only_a_delete_without_a_mark_reads_earlier_versions() {
+    let requests = async |corrected: &[i64], deleted: &[i64], marked: bool| {
+        let store = corrected_then_deleted(corrected, deleted).await;
+        if marked {
+            mark(&store).await;
+        }
+        store.cut(None);
+        let before = store.gets();
+        refresh_only(&store).await;
+        // Two readers at once can both fetch a file.
+        let read: BTreeSet<_> = store.read()[before..].iter().cloned().collect();
+        let of = |name: &str| read.iter().filter(|path| path.contains("/r/metadata/") && path.contains(name)).count();
+        (of("/snap-"), of(".avro"))
+    };
+    // The day before was corrected. Only the version before that can tell: its list, and a manifest.
+    let (marked, unmarked) = (requests(&[12], &[11], true).await, requests(&[12], &[11], false).await);
+    assert_eq!(unmarked, (marked.0 + 1, marked.1 + 2));
+    // An older file was left, or nothing.
+    assert_eq!(requests(&[], &[11], false).await, requests(&[], &[11], true).await);
+    assert_eq!(requests(&[], &[12, 11], false).await, requests(&[], &[12, 11], true).await);
 }

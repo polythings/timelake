@@ -133,5 +133,7 @@ export const DECISION_PAGES: Record<string, () => Promise<{ default: MDXContent 
   "0063-newest-row-from-the-index": () => import("@spec/decisions/0063-newest-row-from-the-index.md"),
   "0067-refreshes-in-steps": () => import("@spec/decisions/0067-refreshes-in-steps.md"),
   "0068-first-read-of-a-footer": () => import("@spec/decisions/0068-first-read-of-a-footer.md"),
+  "0070-rules-around-join-faults": () => import("@spec/decisions/0070-rules-around-join-faults.md"),
   "0071-times-that-go-back": () => import("@spec/decisions/0071-times-that-go-back.md"),
+  "0077-open-reads-again": () => import("@spec/decisions/0077-open-reads-again.md"),
 }

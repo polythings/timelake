@@ -498,7 +498,7 @@
     "slug": "0047-open-reads",
     "title": "A lake has at most 64 reads of data open at the same time",
     "status": "accepted",
-    "supersededBy": null,
+    "supersededBy": 77,
     "decided": "2026-12-26",
     "confidence": "medium",
     "rawData": "all",
@@ -637,6 +637,19 @@
     "issues": [636]
   },
   {
+    "number": 70,
+    "slug": "0070-rules-around-join-faults",
+    "title": "Rules of our own around DataFusion's wrong answers to joins",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "high",
+    "rawData": "some",
+    "summary": "Rules of our own, in two files that can each be deleted. Without the filters that joins give to scans, 7 of the 4,000 joins stay wrong, since other filters are passed on by name as well, and joins that select few rows would read whole tables. The rule for #731 stops only the filters on a name that several columns have.",
+    "specs": [23],
+    "issues": [716, 731, 193, 747, 748]
+  },
+  {
     "number": 71,
     "slug": "0071-times-that-go-back",
     "title": "A version is never older than the one before it",
@@ -648,5 +661,18 @@
     "summary": "A version gets the time of the machine's clock, or one a millisecond after that of the version before it if the clock is behind. So the times of a table never go back, everybody can read it, and a machine with a wrong clock can write. A table whose times go back already is read with its times put in order, and the next change, or `timelake maintain`, writes them so. Only the times change. Refusing the change instead would lose the rows of a device whose clock is wrong, and an exact time matters less: it is used for expiry and for queries for a table as it was at a certain time. There is no setting for it, since the other way makes a table that others can't read.",
     "specs": [2, 20, 32],
     "issues": [744, 583]
+  },
+  {
+    "number": 77,
+    "slug": "0077-open-reads-again",
+    "title": "The limit of 64 open reads stays, though most of the 5 s it saved came after the answer",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-30",
+    "confidence": "high",
+    "rawData": "all",
+    "summary": "**The limit of 64 open reads stays.** The answers come about 30% sooner: the sum in 0.77 s instead of 1.09, the export in 0.58 instead of 0.81. The 5 s in record 47 were real, but they were the time until the command had ended, not until the answer. The process waited for name look-ups that got lost, for connections that nobody needed any more. Whoever runs the command line for each query, as a script does, saves that time too.",
+    "specs": [22],
+    "issues": [671, 708, 713]
   }
 ]

@@ -167,6 +167,51 @@ impl FilesOf {
     }
 }
 
+/// Whether the retention of Timelake 0.7.0 can have made `snapshot` of `raw`, which removed files and doesn't say who did
+/// (`commit` is what it did). That retention takes all files that its partitions have in the version it begins from, and
+/// fails if one of them is gone by its commit. It leaves those that came later. So one of the versions before has to
+/// have had exactly the removed files up to the end of their partitions. Also `true` if the snapshots that would tell
+/// are gone.
+async fn can_be_retention(raw: &Table, snapshot: &SnapshotRef, commit: &FilesOf) -> Result<bool> {
+    let ends: Option<Vec<_>> = commit.own.iter().map(|f| Some(f.partition.as_ref()?.end)).collect();
+    let Some(end) = ends.and_then(|ends| ends.into_iter().max()) else { return Ok(true) };
+    // It can only have begun before a file came that it left.
+    let left = commit.left.iter().filter(|(start, _)| *start < end);
+    let Some(mut before) = left.map(|(_, sequence)| *sequence).min() else { return Ok(true) };
+    if commit.own.iter().any(|f| f.entry.status != ManifestStatus::Deleted) {
+        return Ok(false);
+    }
+    let gone: HashSet<_> = commit.own.iter().map(|f| f.entry.data_file.file_path()).collect();
+    let newest = commit.own.iter().map(|f| f.sequence).max().unwrap_or(0);
+    let metadata = raw.metadata();
+    let mut parent = snapshot.parent_snapshot_id();
+    while before > newest {
+        let Some(version) = parent.and_then(|id| metadata.snapshot_by_id(id)) else { return Ok(true) };
+        if version.sequence_number() < newest {
+            break;
+        }
+        parent = version.parent_snapshot_id();
+        if version.sequence_number() >= before {
+            continue;
+        }
+        let files = match raw.data_files_at(version).await {
+            Err(e) if is_not_found(&e) => return Ok(true),
+            files => files?,
+        };
+        let is_there = |f: &&LiveEntry| {
+            raw.partition_of(f).and_then(|p| partition_times(raw, p)).is_some_and(|times| times.start < end)
+        };
+        let (taken, left): (Vec<_>, Vec<_>) =
+            files.iter().filter(is_there).partition(|f| gone.contains(f.data_file.file_path()));
+        let left = left.iter().map(|f| f.sequence_number).min();
+        if left.is_none() && taken.len() == gone.len() {
+            return Ok(true);
+        }
+        before = before.min(left.unwrap_or(i64::MAX));
+    }
+    Ok(false)
+}
+
 /// The time of the partition that a file of `manifest` is in.
 fn partition_of(table: &Table, manifest: &ManifestFile, file: &LiveEntry) -> Option<Range<i64>> {
     let of_table = manifest.partition_spec_id == table.metadata().default_partition_spec_id();
@@ -213,14 +258,19 @@ pub(super) async fn outdated(
     let since = since_refresh(raw, rollup);
     let (mut times, mut deleted, mut dropped, mut by_series) = (Some(vec![]), vec![], None, false);
     for (id, rows) in &since.snapshots {
-        let commit = match raw.metadata().snapshot_by_id(*id) {
-            Some(snapshot) => FilesOf::commit(raw, snapshot, found.by_series || *rows == OldRows::Removed).await?,
+        let (snapshot, mut rows) = (raw.metadata().snapshot_by_id(*id), *rows);
+        let mut commit = match snapshot {
+            Some(snapshot) => FilesOf::commit(raw, snapshot, found.by_series || rows == OldRows::Removed).await?,
             None => None,
         };
-        let mut commit = commit;
+        if let (OldRows::Removed, Some(snapshot), Some(files)) = (rows, snapshot, &commit)
+            && !can_be_retention(raw, snapshot, files).await?
+        {
+            rows = OldRows::Changed;
+        }
         let mut is_whole = true;
         let changed = commit.as_mut().and_then(|files| {
-            let end = files.without_dropped(*rows);
+            let end = files.without_dropped(rows);
             (dropped, is_whole) = (dropped.max(end), end.is_none());
             if end.is_some() && files.own.is_empty() { Some(vec![]) } else { files.times(OldRows::Changed) }
         });

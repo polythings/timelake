@@ -104,7 +104,7 @@ missing.
 | 41 | [New rows can land in objects before they are committed, off by default](0041-landing-objects.md) | Accepted | 2026-12-26 | Medium | Partly |
 | 42 | [No cache service for several machines yet, the disk cache first](0042-no-shared-cache-service.md) | Put off | 2026-12-26 | Low | In the repository |
 | 43 | [Customers share a table, with the customer first in the series key](0043-customer-first-in-the-key.md) | Accepted | 2026-12-26 | Medium | In the repository |
-| 47 | [A lake has at most 64 reads of data open at the same time](0047-open-reads.md) | Accepted | 2026-12-26 | Medium | In the repository |
+| 47 | [A lake has at most 64 reads of data open at the same time](0047-open-reads.md) | Superseded by [77](0077-open-reads-again.md), was accepted | 2026-12-26 | Medium | In the repository |
 | 48 | [History is written beside the table and published at once](0048-staged-loads.md) | Accepted | 2026-12-26 | Medium | In the repository |
 | 49 | [A refresh computes only the series that changed](0049-refresh-by-series.md) | Accepted | 2026-12-26 | Medium | In the repository |
 | 50 | [A writer that comes too late asks the catalog to wait](0050-a-writer-asks-a-catalog-to-wait.md) | Accepted | 2026-12-26 | Medium | Partly |
@@ -115,7 +115,9 @@ missing.
 | 63 | [The newest row of some series comes from the last-value index](0063-newest-row-from-the-index.md) | Accepted | 2026-12-26 | High | In the repository |
 | 67 | [A long refresh is saved in steps, and its memory is limited by query](0067-refreshes-in-steps.md) | Accepted | 2026-12-30 | Medium | In the repository |
 | 68 | [The first read of a footer is as long as the footer is likely to be](0068-first-read-of-a-footer.md) | Accepted | 2026-12-26 | High | In the repository |
+| 70 | [Rules of our own around DataFusion's wrong answers to joins](0070-rules-around-join-faults.md) | Accepted | 2026-12-26 | High | Partly |
 | 71 | [A version is never older than the one before it](0071-times-that-go-back.md) | Accepted | 2026-12-26 | High | In the repository |
+| 77 | [The limit of 64 open reads stays, though most of the 5 s it saved came after the answer](0077-open-reads-again.md) | Accepted | 2026-12-30 | High | In the repository |
 
 <!-- decisions:end -->
 
