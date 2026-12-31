@@ -23,7 +23,7 @@ use crate::testing::{
     FaultyStore, Held, Op, append_without_index, batch, change_metadata, half_of_the_cores, new_files, no_maintenance,
     reopen,
 };
-use crate::{MaintainOptions, Session};
+use crate::{MaintainOptions, MaintainReport, Session};
 
 /// What the other one does. The days 12 and 11 are past the retention.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -204,20 +204,24 @@ async fn counted_before(store: &Arc<FaultyStore>, name: &str, end: i64) -> BTree
 
 /// Maintenance of `iot.r`, by the engine or the shared writer, which doesn't refresh rollups.
 pub(super) async fn run(store: Arc<FaultyStore>, shared: bool) -> Result<()> {
-    run_with(store, shared, MaintainOptions::default()).await
+    run_with(store, shared, MaintainOptions::default()).await.map(|_| ())
 }
 
 /// The steps that `options` says.
-pub(super) async fn run_with(store: Arc<FaultyStore>, shared: bool, options: MaintainOptions) -> Result<()> {
+pub(crate) async fn run_with(
+    store: Arc<FaultyStore>,
+    shared: bool,
+    options: MaintainOptions,
+) -> Result<MaintainReport> {
     let done = without_flush(store, shared, options).await;
     crate::flush().await;
     done
 }
 
 /// The same, and what it writes in the background can go on after that.
-async fn without_flush(store: Arc<FaultyStore>, shared: bool, options: MaintainOptions) -> Result<()> {
+async fn without_flush(store: Arc<FaultyStore>, shared: bool, options: MaintainOptions) -> Result<MaintainReport> {
     if !shared {
-        return raw(&store).await.maintain(options).await.map(|_| ());
+        return raw(&store).await.maintain(options).await.map(|(_, report)| report);
     }
     // On a thread of its own: the shared writer's futures stay on theirs.
     let work = move || {
@@ -225,11 +229,10 @@ async fn without_flush(store: Arc<FaultyStore>, shared: bool, options: MaintainO
             let raw = raw(&store).await;
             let host = SharedHost(raw.lake().storage().clone());
             let state = TableState::load(&host, raw.location()).await.unwrap();
-            timelake_format::maintain::maintain(&host, state, &options).await.unwrap();
-        });
+            timelake_format::maintain::maintain(&host, state, &options).await.unwrap().1
+        })
     };
-    tokio::task::spawn_blocking(work).await.unwrap();
-    Ok(())
+    Ok(tokio::task::spawn_blocking(work).await.unwrap())
 }
 
 /// When a run waits for the other one: before its commit number `n`, to any table, or before its request number `n`.
@@ -292,7 +295,7 @@ async fn waits(at: Before, store: Arc<FaultyStore>, shared: bool, meanwhile: Mea
     held.release();
     let done = running.await;
     process.run(crate::flush()).await;
-    assert!(matches!(*done, Ok(()) | Err(Error::Conflict(_) | Error::RollupNotRefreshed { .. })), "{case}: {done:?}");
+    assert!(matches!(*done, Ok(_) | Err(Error::Conflict(_) | Error::RollupNotRefreshed { .. })), "{case}: {done:?}");
     crate::flush().await;
     check_answers(&store, &case).await;
     maintain(&store).await.unwrap();
@@ -443,7 +446,7 @@ async fn a_commit_at_any_time_of_shared_maintenance_without_an_index_is_not_miss
 }
 
 /// The shared writer's host over the engine's storage.
-struct SharedHost(Storage);
+pub(crate) struct SharedHost(pub(crate) Storage);
 
 type StoreResult<T> = std::result::Result<T, StoreError>;
 
@@ -492,7 +495,7 @@ impl Store for SharedHost {
     }
 }
 
-struct Buffered {
+pub(crate) struct Buffered {
     storage: Storage,
     uri: String,
     bytes: Vec<u8>,

@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pyarrow as pa
@@ -23,6 +26,7 @@ from pyiceberg.exceptions import (
     UnauthorizedError,
     ValidationException,
 )
+from pyiceberg.table import StaticTable
 from pyiceberg.types import StringType
 from requests.adapters import HTTPAdapter
 
@@ -96,6 +100,30 @@ def test_appends_between_timelakes_own(client: RestCatalog, warehouse: Warehouse
     warehouse.timelake("maintain", "iot.readings")
     assert warehouse.rows("SELECT count(*) AS n FROM iot.readings") == [("7",)]
     assert table.refresh().scan(row_filter="device = 4").to_arrow()["value"].to_pylist() == [2.0]
+
+
+def test_a_client_whose_clock_is_behind_writes(
+    client: RestCatalog, warehouse: Warehouse, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its snapshots get the catalog's time, so that every reader takes the table."""
+    table = client.load_table("iot.readings")
+    updated = table.metadata.last_updated_ms
+    behind = SimpleNamespace(time=lambda: time.time() - 7_200)
+    monkeypatch.setattr("pyiceberg.table.snapshots.time", behind)
+    table.append(readings((2, 1, 4.0)))
+    assert table.metadata.last_updated_ms > updated
+    table.append(readings((0, 3, 7.0)))
+    assert table.scan().to_arrow().num_rows == 6
+    with client.create_table_transaction("iot.copied", schema=SCHEMA) as transaction:
+        transaction.append(readings((0, 1, 1.0)))
+    assert client.load_table("iot.copied").scan().to_arrow().num_rows == 1
+    assert warehouse.rows("SELECT count(*) AS n FROM iot.readings") == [("6",)]
+    assert warehouse.rows("SELECT count(*) AS n FROM iot.copied") == [("1",)]
+    for name in ("iot.readings", "iot.copied"):
+        metadata = client.load_table(name).metadata
+        times = [entry.timestamp_ms for entry in metadata.snapshot_log] + [metadata.last_updated_ms]
+        assert times == sorted(times)
+        assert len(set(times[:-1])) == len(times[:-1])
 
 
 def test_insertion_times_are_the_clients_to_write(client: RestCatalog, warehouse: Warehouse) -> None:
@@ -465,3 +493,42 @@ def test_plans_of_a_table_with_two_partitionings(client: RestCatalog, catalog: s
     assert files(asking, "value > 0") == files(client.load_table("iot.plain"), "value > 0")
     assert len(files(asking, "device = 2")) == 2
     assert asking.scan(row_filter="device = 2").to_arrow()["value"].to_pylist() == [4.0, 2.0]
+
+
+def test_reads_a_table_that_maintenance_repaired(warehouse: Warehouse) -> None:
+    """A machine whose clock was behind made the table's newest version, as Timelake 0.7.0 let it."""
+    warehouse.append("iot.readings", "time,device,value\n2024-01-02 00:00:00,2,3.0\n")
+    directory = warehouse.path / "iot" / "readings" / "metadata"
+    history = StaticTable.from_metadata(versions(directory)[-1].as_uri()).history()
+    for ahead_ms in (120_000, 0):
+        newest = versions(directory)[-1]
+        metadata = json.loads(newest.read_text())
+        before = {"timestamp-ms": metadata["last-updated-ms"], "metadata-file": newest.as_uri()}
+        metadata["metadata-log"] = [*metadata.get("metadata-log", []), before]
+        metadata["last-updated-ms"] = metadata["snapshots"][-1]["timestamp-ms"] + ahead_ms
+        (directory / f"v{len(versions(directory)) + 1}.metadata.json").write_text(json.dumps(metadata))
+    rows = warehouse.rows(COUNTS)
+
+    warehouse.timelake("maintain", "iot.readings", "--no-compact", "--no-expire")
+    table = StaticTable.from_metadata(versions(directory)[-1].as_uri())
+    times = [entry.timestamp_ms for entry in table.metadata.metadata_log] + [table.metadata.last_updated_ms]
+    assert times == sorted(times)
+    found = table.scan().to_arrow().group_by("device").aggregate([("value", "count"), ("value", "sum")])
+    assert [tuple(map(str, row.values())) for row in found.sort_by("device").to_pylist()] == rows
+    assert warehouse.rows(COUNTS) == rows
+    # The rows of each snapshot are still found, by its id and by its time.
+    first, second = history
+    assert table.history() == history
+    for entry, expected in ((first, 4), (second, 5)):
+        assert table.scan(snapshot_id=entry.snapshot_id).count() == expected
+        found_then = table.snapshot_as_of_timestamp(entry.timestamp_ms)
+        assert found_then is not None
+        assert found_then.snapshot_id == entry.snapshot_id
+    warehouse.timelake("rollback", "iot.readings", str(first.snapshot_id))
+    assert StaticTable.from_metadata(versions(directory)[-1].as_uri()).scan().count() == 4
+    assert warehouse.rows(COUNTS) != rows
+
+
+def versions(directory: Path) -> list[Path]:
+    """The metadata files of a table, by their number."""
+    return sorted(directory.glob("v*.metadata.json"), key=lambda file: int(file.name.split(".")[0][1:]))

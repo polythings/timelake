@@ -28,8 +28,8 @@ use crate::error::{Error, Result};
 use crate::footer::FileColumns;
 use crate::lake::Lake;
 use crate::storage::ETag;
-use crate::summary;
 use crate::write::{file_partition, partition_struct};
+use crate::{summary, times};
 
 /// A table at one committed version. Cheap to clone; call [`Table::refresh`] to see newer commits.
 ///
@@ -63,6 +63,8 @@ pub(crate) struct TableVersion {
     file_columns: Arc<OnceLock<FileColumns>>,
     /// Whether a query has found the file of the last-value index gone.
     index_gone: Arc<AtomicBool>,
+    /// Whether other engines refuse this version, since [its times go back](timelake_format::times).
+    others_refuse: bool,
 }
 
 impl TableVersion {
@@ -299,6 +301,7 @@ impl Table {
         version: u64,
         metadata: TableMetadata,
     ) -> Result<Self> {
+        let metadata = times::in_order(metadata)?;
         let contract = Contract::of_table(metadata.properties(), &column_history(&metadata))?;
         contract.check_readable().map_err(|e| Error::invalid(format!("{name}: {e}")))?;
         let schema = Arc::new(schema_to_arrow_schema(metadata.current_schema())?);
@@ -314,6 +317,7 @@ impl Table {
             metadata_file: MetadataFile::default(),
             file_columns: Arc::default(),
             index_gone: Arc::default(),
+            others_refuse: false,
         };
         Ok(Self { lake, version })
     }
@@ -345,6 +349,17 @@ impl Table {
     pub(crate) fn without_index(mut self) -> Self {
         self.version.index_gone = Arc::new(AtomicBool::new(true));
         self
+    }
+
+    /// This version, which other engines refuse if `refused`, since its times go back ([`crate::times`]).
+    pub(crate) fn refused_by_others(mut self, refused: bool) -> Self {
+        self.version.others_refuse = refused;
+        self
+    }
+
+    /// Whether other engines refuse this version because its times go back.
+    pub(crate) fn others_refuse(&self) -> bool {
+        self.version.others_refuse
     }
 
     /// This version, read from or written to its metadata file with this `ETag`.
@@ -409,7 +424,7 @@ impl Table {
     /// previous one.
     pub(crate) fn next_metadata(&self) -> TableMetadataBuilder {
         let previous = Some(timelake_format::layout::metadata_uri(self.location(), self.version()));
-        TableMetadataBuilder::new_from_metadata(self.metadata().clone(), previous)
+        times::next(self.metadata(), previous)
     }
 
     /// The live files if they are known without reading manifests.

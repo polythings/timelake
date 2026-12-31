@@ -3,7 +3,7 @@ number: 20
 title: Maintenance runs, retention and expiry
 area: Maintenance
 status: in-progress
-updated: 2026-12-25
+updated: 2026-12-26
 versions: [0.1.0, 0.3.0, 0.5.0, unreleased]
 related: [13, 19, 27]
 issues: [18, 50, 271, 313, 433, 443]
@@ -11,9 +11,9 @@ issues: [18, 50, 271, 313, 433, 443]
 
 # 20. Maintenance runs, retention and expiry
 
-**In progress** · updated 2026-12-25 · versions 0.1.0, 0.3.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Tuned on real data](milestones/real-data.md), [Technical preview](milestones/technical-preview.md)
+**In progress** · updated 2026-12-26 · versions 0.1.0, 0.3.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Tuned on real data](milestones/real-data.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 13](0013-wasm-writes.md), [spec 19](0019-compaction.md), [spec 27](0027-rollups.md)
-· decision records: [One append does the maintenance that several writers find due](decisions/0016-maintenance-in-turns.md)
+· decision records: [One append does the maintenance that several writers find due](decisions/0016-maintenance-in-turns.md), [A version is never older than the one before it](decisions/0071-times-that-go-back.md)
 
 ## Summary
 
@@ -174,8 +174,8 @@ An expiry that listed the files, or was about to, when another process did that 
       stays as it is in the rows: with the time of the commits, it tells when both had come.
     - A process with a clock that is behind finds a partition cold later, and leaves it to another one until then.
     - A table without a time column has no cold partitions, and its snapshots have no such time.
-  - The 10 minutes are by the times of the commits. After a commit by a clock that is ahead, the next ones get the same
-    time until the others have caught up. Until then, only the count of appends goes on.
+  - The 10 minutes are by the times of the commits. After a commit by a clock that is ahead, the next ones get
+    times just after it until the others have caught up. Until then, only the count of appends goes on.
   - Only appends that do maintenance count. Their snapshot says so (`timelake.maintains`): `all`, or `files` for the
     shared writer, which leaves rollups to the engine. Appends of 0.7.0 don't say it. They do all that is due, as before,
     and nobody waits for them.
@@ -296,3 +296,5 @@ An expiry that listed the files, or was about to, when another process did that 
   the newest one: the merges there hid since when it was cold (#443).
 - 2026-12-25: a row from the future makes no partition cold before its time has come (#531).
 - 2026-12-25: the report counts the rows that retention dropped, and a load says so (#477).
+- 2026-12-26: `maintain` first repairs a table that other engines refuse because its times go back
+  ([spec 2](0002-commits.md), #744).

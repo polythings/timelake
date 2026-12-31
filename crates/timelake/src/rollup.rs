@@ -18,7 +18,7 @@ mod dropped_days;
 #[cfg(test)]
 mod histories;
 #[cfg(test)]
-mod meanwhile;
+pub(crate) mod meanwhile;
 mod refilled;
 #[cfg(test)]
 mod rewritten;

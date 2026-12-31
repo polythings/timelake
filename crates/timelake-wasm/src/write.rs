@@ -491,6 +491,7 @@ mod tests {
             footers: BTreeMap::new(),
             batch_ids: IdFiles::default(),
             confirmed: true,
+            others_refuse: false,
         }
     }
 
