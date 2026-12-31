@@ -609,5 +609,18 @@
     "summary": "The size is worked out for each file. For small files it receives a fifth less than 512 KiB without the cache, and a third less with blocks of 64 KiB, and the export was a quarter faster in both. For wide tables it avoids the second read that 64 KiB needs.",
     "specs": [22],
     "issues": [636]
+  },
+  {
+    "number": 71,
+    "slug": "0071-times-that-go-back",
+    "title": "A version is never older than the one before it",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "high",
+    "rawData": "all",
+    "summary": "A version gets the time of the machine's clock, or one a millisecond after that of the version before it if the clock is behind. So the times of a table never go back, everybody can read it, and a machine with a wrong clock can write. A table whose times go back already is read with its times put in order, and the next change, or `timelake maintain`, writes them so. Only the times change. Refusing the change instead would lose the rows of a device whose clock is wrong, and an exact time matters less: it is used for expiry and for queries for a table as it was at a certain time. There is no setting for it, since the other way makes a table that others can't read.",
+    "specs": [2, 20, 32],
+    "issues": [744, 583]
   }
 ]

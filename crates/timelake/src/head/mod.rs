@@ -17,7 +17,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use iceberg::spec::TableMetadata;
 
 pub(crate) use self::codec::Codecs;
 use crate::TableName;
@@ -26,7 +25,7 @@ use crate::lake::Lake;
 use crate::maintain::is_not_found;
 use crate::storage::VersionedWrite;
 use crate::table::{LiveEntry, Table};
-use crate::{footer, lvi};
+use crate::{footer, lvi, times};
 pub use timelake_format::FormatError;
 use timelake_format::head::content::{Contents, HeadBuilder, footer_order};
 pub use timelake_format::head::{ArrowCodec, HeadCodec, HeadDoc, JsonCodec};
@@ -50,7 +49,9 @@ pub(crate) async fn stored_version(table: &Table) -> Result<Option<u64>> {
 /// Writes `table`'s head now (commits have it written by [`crate::pointers`], in the background).
 pub(crate) async fn write(table: &Table) -> Result<()> {
     let lake = table.lake();
-    if lake.has_newer(table.name(), table.version()) {
+    // The head would have the times in order that other engines refuse in the metadata file, and hide that from
+    // `maintain`, which repairs it.
+    if table.others_refuse() || lake.has_newer(table.name(), table.version()) {
         return Ok(());
     }
     let storage = lake.storage();
@@ -190,8 +191,9 @@ pub(crate) async fn read(lake: &Lake, name: &TableName, location: &str) -> Resul
 
 fn decode(lake: &Lake, name: &TableName, location: &str, bytes: &[u8]) -> Result<Table> {
     let head = Contents::decode(bytes, |codec| lake.head_codecs().get(codec))?;
-    let metadata: TableMetadata = serde_json::from_str(&head.metadata_json)?;
-    let table = Table::new(lake.clone(), name.clone(), location.to_string(), head.version, metadata)?;
+    let (metadata, others_refuse) = times::read(head.metadata_json.as_bytes())?;
+    let table = Table::new(lake.clone(), name.clone(), location.to_string(), head.version, metadata)?
+        .refused_by_others(others_refuse);
     let files = head.files.iter().map(|e| LiveEntry::from_shared(e, table.metadata())).collect::<Result<Vec<_>>>()?;
     if let (Some(uri), Some(index)) = (table.last_value_index(), &head.last_values) {
         lvi::keep(lake, uri, index.clone());

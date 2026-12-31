@@ -61,6 +61,20 @@ This is Iceberg’s Hadoop-catalog convention, which is why DuckDB’s `iceberg_
 
 So a commit waits for three round trips to the store: the uploads, the conditional write, and the listing.
 
+### Clocks that disagree
+
+A version has a time, and lists those of the versions and snapshots before it. The time comes from the clock of the machine that makes the version. If that clock is behind the table’s last change, the version gets a time one millisecond after that change instead. So a machine with a wrong clock can write, and the times never go back. Spark, Trino, and other engines that use Iceberg for Java refuse a table whose times go back by more than a minute.
+
+Timelake reads such a table anyway. The next change repairs it, whichever it is, and so does `timelake maintain`, also if there is nothing else to do. Only the times change: each that is before the one in front of it gets that one. Rows, snapshots, and their own times stay as they are. Timelake 0.7.0 could [make such tables](/docs/limitations).
+
+If a clock is ahead, the change gets a time in the future, and all changes after it get times just after it, until the other clocks have caught up:
+
+- A query for the table as it was at a time in between doesn’t find these changes.
+- Their snapshots are kept for longer than `timelake.snapshot-retention` says ([expiry](#snapshot-expiry)), by as much as the clock was ahead. If there are more than `timelake.max-snapshots`, the oldest ones still go first.
+- If the machine with that clock runs maintenance, it takes everything for older than it is. Snapshots expire too early, and so do rows of a table with a `retention`.
+
+`timelake info` warns if the last change is more than a minute ahead of the machine’s clock. Keep the clocks of all machines that write synchronized. A writer doesn’t notice yet that its own clock is ahead ([#744](https://github.com/polythings/timelake/issues/744)).
+
 ### Dropping a table
 
 `drop_table` is a commit, too. It creates `vN+1.metadata.json` with put-if-absent, as a marker: a small JSON file that says when the table was dropped, and which one it was (`timelake-dropped-ms`, `timelake-dropped-table`). Then it lists the versions, to make sure that no version of the table is above the marker, writes the marker’s number to the version hint, and deletes all other files. The marker and the hint stay. A process that finds a marker as the newest version knows that there is no table.

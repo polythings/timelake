@@ -258,6 +258,17 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- A change without new rows, made on a machine whose clock is more than a minute behind, could make a table unreadable for
+  Timelake, Spark, and other engines that use Iceberg for Java ([#744](https://github.com/polythings/timelake/issues/744)).
+  With 0.7.0 and older, `alter`, `rollback`, `upgrade`, and a `maintain` that only expires snapshots, as with
+  `--no-compact`, do that if the change before had no new rows either, and report success. No rows are lost. Now a version
+  is always later than the one before it, tables with this fault can be read again, and the next change or `timelake
+  maintain` repairs them for the other engines (`times_put_in_order` in the report, `timesPutInOrder` in TypeScript). To
+  repair one with 0.7.0: [Limitations](https://timelake.dev/docs/limitations).
+- A machine whose clock is more than a minute behind couldn't append, compact, or refresh a rollup, and the REST catalog
+  refused the rows of such a client ([#583](https://github.com/polythings/timelake/issues/583)). `timelake info` warns if
+  a table's last change is in the future, since a clock that was ahead made it.
+- An expiry of snapshots could keep the oldest ones for the newest if several had the same time.
 - `SET datafusion.execution.parquet.metadata_size_hint` applies to the scans of a session that is already open. Before,
   only the settings that a session was opened with did.
 - `timelake-ingest`: a pipeline whose table was dropped with its files kept, and created again together with its events
