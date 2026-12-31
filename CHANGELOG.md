@@ -980,6 +980,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   instead of 0.8. The command `timelake` also waited for the lost look-ups after its answer: it ended after 5.2 seconds in
   each of these sums and in some of the exports, and now ends right after the answer. The new storage option
   `timelake_open_reads` changes the number, and `0` takes the limit away.
+- A refresh of a rollup computes only the series that changed, in the buckets in which they did. Before, one late reading
+  computed all series again, in every bucket between the oldest and the newest row of its file. The setting
+  `rollup-refresh-by` has the old way (`time`). With `rollup-skip-equal-rows`, a refresh also leaves out rows that are
+  stored already. See [Refresh](https://timelake.dev/docs/rollups#refresh).
 - Rust and Python: commits that one lake object makes to the same table wait in a queue, first come, first served, and
   appends that wait there go into one commit (#563). So the threads and tasks of one process no longer race for the next
   version, and a table takes more appends a second than commits. On S3 with 8 writers in one process, each with an append

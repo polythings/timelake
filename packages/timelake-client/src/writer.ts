@@ -114,6 +114,8 @@ export interface MaintainReport {
   rollupsRefreshed: number
   /** Always 0 here, as `rollupsRefreshed`. */
   rollupRows: number
+  /** Always 0 here, as `rollupsRefreshed`. */
+  rollupRowsBySeries: number
   /** Rows that retention dropped and that rollups don't have, counted for each rollup. */
   rollupRowsSkipped: number
   /** Always false here: the engine builds a last-value index for a table without one, the WebAssembly writer doesn't. */

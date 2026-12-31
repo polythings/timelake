@@ -10,7 +10,8 @@ use iceberg::spec::{DataContentType, ManifestFile, ManifestStatus, SnapshotRef};
 use timelake_format::changed_rows::{ChangedRows, OldRows, Since, changed_times, oldest_left};
 use timelake_format::history::Commit;
 
-use super::{Definition, Reflects, RollupFunction, partition_times, partitions};
+use super::{Definition, Found, Reflects, RollupFunction, partition_times, partitions};
+use crate::changes::Rewrite;
 use crate::error::Result;
 use crate::maintain::is_not_found;
 use crate::query::time::DAY_MICROS;
@@ -90,6 +91,8 @@ struct FileOf {
 /// What a commit did to a table's files, by its manifests.
 struct FilesOf {
     own: Vec<FileOf>,
+    /// The files that it left as they were. Empty if nobody asked for what it left.
+    stayed: Vec<LiveEntry>,
     /// The start of the partition of each file that the table has afterwards, with its sequence number. Empty if nobody
     /// asked for it.
     left: Vec<(i64, i64)>,
@@ -108,7 +111,7 @@ impl FilesOf {
         let is_own = |m: &ManifestFile| m.added_snapshot_id == snapshot.snapshot_id();
         manifests.retain(|m| left || is_own(m));
         let loaded = futures::future::join_all(manifests.iter().map(|m| lake.manifest(m))).await;
-        let mut files = Self { own: vec![], left: vec![] };
+        let mut files = Self { own: vec![], stayed: vec![], left: vec![] };
         for (manifest, entries) in manifests.iter().zip(loaded) {
             let entries = match entries {
                 Err(e) if is_not_found(&e) => return Ok(None),
@@ -122,10 +125,20 @@ impl FilesOf {
                     sequence: e.sequence_number,
                 }));
             }
+            if left {
+                let stayed = |e: &&LiveEntry| e.status == ManifestStatus::Existing || !is_own(manifest);
+                let live = entries.iter().filter(|e| e.status != ManifestStatus::Deleted);
+                files.stayed.extend(live.filter(stayed).cloned());
+            }
             let live = entries.iter().filter(|e| e.status != ManifestStatus::Deleted);
             files.left.extend(live.filter_map(|e| Some((partition_of(table, manifest, e)?.start, e.sequence_number))));
         }
         Ok(Some(files))
+    }
+
+    /// The files to compare. Those of partitions that were dropped aren't among them.
+    fn rewrite(self) -> Rewrite {
+        Rewrite { own: self.own.into_iter().map(|f| f.entry).collect(), stayed: self.stayed }
     }
 
     /// The time of the rows that the commit changed, which did `rows`. `None` if it can't be told.
@@ -219,26 +232,30 @@ pub(super) fn buckets_of(times: impl IntoIterator<Item = Range<i64>>, width: i64
 /// What a refresh has to know of the rows that its raw table had and doesn't have any more.
 #[derive(Debug, Default)]
 pub(super) struct WhatChanged {
-    /// The buckets that rows were deleted from or overwritten in. `None` if those can be any.
+    /// The buckets that rows of any series can have been deleted from or overwritten in. `None` if those can be any.
     pub(super) buckets: Option<Ranges>,
+    /// Commits changed rows of the series and times that [`outdated`] added to the changes.
+    pub(super) by_series: bool,
     /// The partitions in which rows are known to have been deleted or overwritten.
     pub(super) deleted: Ranges,
     /// Up to where a retention dropped partitions without a record, or can have, by the snapshots that are there.
     pub(super) dropped: Option<i64>,
 }
 
-/// What happened to the rows of `raw`, whose live files are `files`, that `rollup` had at its last refresh.
+/// What happened to the rows of `raw`, whose live files are `files`, that `rollup` had at its last refresh. The
+/// series and times that a commit changed are added to `found`, if it goes by them and the commit's files tell.
 pub(super) async fn outdated(
     raw: &Table,
     files: &[LiveEntry],
     (rollup, def): (&Table, &Definition),
+    found: &mut Found<'_>,
 ) -> Result<WhatChanged> {
     let since = since_refresh(raw, rollup);
-    let (mut times, mut deleted, mut dropped) = (Some(vec![]), vec![], None);
+    let (mut times, mut deleted, mut dropped, mut by_series) = (Some(vec![]), vec![], None, false);
     for (id, rows) in &since.snapshots {
         let (snapshot, mut rows) = (raw.metadata().snapshot_by_id(*id), *rows);
-        let commit = match snapshot {
-            Some(snapshot) => FilesOf::commit(raw, snapshot, rows == OldRows::Removed).await?,
+        let mut commit = match snapshot {
+            Some(snapshot) => FilesOf::commit(raw, snapshot, found.by_series || rows == OldRows::Removed).await?,
             None => None,
         };
         if let (OldRows::Removed, Some(snapshot), Some(files)) = (rows, snapshot, &commit)
@@ -246,13 +263,21 @@ pub(super) async fn outdated(
         {
             rows = OldRows::Changed;
         }
-        let changed = commit.and_then(|mut files| {
+        let mut is_whole = true;
+        let changed = commit.as_mut().and_then(|files| {
             let end = files.without_dropped(rows);
-            dropped = dropped.max(end);
+            (dropped, is_whole) = (dropped.max(end), end.is_none());
             if end.is_some() && files.own.is_empty() { Some(vec![]) } else { files.times(OldRows::Changed) }
         });
         deleted.extend(changed.iter().flatten().cloned());
-        times = both(times, changed);
+        let compared = match commit {
+            Some(files) if found.by_series && changed.is_some() => {
+                found.add_rewrite(*id, &files.rewrite(), is_whole).await?
+            }
+            _ => false,
+        };
+        by_series |= compared;
+        times = both(times, if compared { Some(vec![]) } else { changed });
     }
     for time in since.expired {
         let time = time.map(|time| time.start.saturating_mul(1000)..time.end.saturating_mul(1000));
@@ -264,7 +289,7 @@ pub(super) async fn outdated(
         times = both(times, miscounted(raw, files, (rollup, def), after).await?);
     }
     let deleted = merge(deleted.into_iter().filter_map(|time| whole_partitions(raw, &time)).collect());
-    Ok(WhatChanged { buckets: times.map(|times| buckets_of(times, def.width)), deleted, dropped })
+    Ok(WhatChanged { buckets: times.map(|times| buckets_of(times, def.width)), by_series, deleted, dropped })
 }
 
 /// The time of the partitions of `table` that `time` reaches into.

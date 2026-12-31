@@ -171,6 +171,18 @@ choice! {
 }
 
 choice! {
+    /// What a refresh of a rollup computes again (`rollup-refresh-by`, spec 27).
+    pub enum RefreshBy {
+        /// The series that changed, or all series in buckets in which many did.
+        Auto = "auto",
+        /// The series that changed, in the buckets in which they did, however many there are.
+        Series = "series",
+        /// All series, in all buckets from the first changed row of a file to its last.
+        Time = "time",
+    }
+}
+
+choice! {
     /// How the Timelake reader removes copies of a `(series…, time)` (`read-dedup-strategy`, spec 12).
     pub enum ReadDedupStrategy {
         /// Merge the files that may share keys in key order.

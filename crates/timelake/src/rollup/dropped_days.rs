@@ -509,9 +509,17 @@ async fn mark(store: &Arc<FaultyStore>) {
 /// The retention of 0.7.0 would have taken the corrected day as well, as it was when the retention began, and failed.
 #[tokio::test]
 async fn a_delete_after_a_correction_is_not_taken_for_a_retention() {
-    for (marked, index) in [(true, false), (false, false), (false, true)] {
-        let case = format!("marked: {marked}, an index afterwards: {index}");
+    for (marked, index, by) in [(true, false, "auto"), (false, false, "auto"), (false, true, "auto")]
+        .into_iter()
+        .chain(["series", "time"].map(|by| (false, false, by)))
+    {
+        let case = format!("marked: {marked}, an index afterwards: {index}, by {by}");
         let store = corrected_then_deleted(&[12], &[11]).await;
+        for (name, _) in ROLLUPS {
+            let rollup = reopen(&store).table(&format!("iot.{name}")).await.unwrap();
+            rollup.set_properties(&[("rollup-refresh-by", Some(by))]).await.unwrap();
+        }
+        crate::flush().await;
         if marked {
             mark(&store).await;
         }

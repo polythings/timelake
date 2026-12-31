@@ -1,7 +1,7 @@
 //! Test support: an in-memory object store that fails chosen operations or adds latency, and table
 //! fixtures.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::ready;
@@ -1081,7 +1081,31 @@ const DAY: i64 = 24 * 60 * 60 * 1_000_000;
 /// waits for the next one first ([`away_from_midnight`]).
 pub(crate) fn today() -> i64 {
     away_from_midnight();
-    chrono::Utc::now().timestamp_micros().div_euclid(DAY) * DAY
+    (chrono::Utc::now().timestamp_micros().div_euclid(DAY) - DAYS_BACK.get()) * DAY
+}
+
+thread_local! {
+    /// How many days before the real one [`today`] is for this test.
+    static DAYS_BACK: Cell<i64> = const { Cell::new(0) };
+}
+
+/// While this is there, [`today`] is the same day of a bucket of seven days whenever the test runs.
+pub(crate) struct SameWeekday;
+
+impl SameWeekday {
+    /// `today` is `day` days after the start of a bucket of seven, and the real one at least a week later, so that no
+    /// partition of the test is the one of the real day. Only for a test on one thread.
+    pub(crate) fn new(day: i64) -> Self {
+        DAYS_BACK.set(0);
+        DAYS_BACK.set(7 + (today() / DAY - day).rem_euclid(7));
+        Self
+    }
+}
+
+impl Drop for SameWeekday {
+    fn drop(&mut self) {
+        DAYS_BACK.set(0);
+    }
 }
 
 /// Waits for the next day (UTC) if the tests of this process began less than ten minutes before it. A test that counts
@@ -1129,10 +1153,11 @@ pub(crate) async fn each_way<F: Future<Output = ()>>(
 }
 
 /// A table that `make` makes once in this process, for each `key`: each test gets the store as it was then, and has it
-/// alone. So `key` names all that `make` depends on, but for the day.
+/// alone. So `key` names all that `make` depends on, but for the day of [`today`].
 pub(crate) async fn made_once(key: String, make: impl Future<Output = Arc<FaultyStore>>) -> Arc<FaultyStore> {
     type Made = Arc<tokio::sync::OnceCell<Arc<FaultyStore>>>;
     static MADE: LazyLock<Mutex<HashMap<String, Made>>> = LazyLock::new(Mutex::default);
+    let key = format!("{key}, {} days back", DAYS_BACK.get());
     let made = Arc::clone(MADE.lock().unwrap_or_else(PoisonError::into_inner).entry(key).or_default());
     made.get_or_init(|| make).await.fork()
 }

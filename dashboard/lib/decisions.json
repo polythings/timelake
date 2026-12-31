@@ -520,6 +520,19 @@
     "issues": [679, 707, 715]
   },
   {
+    "number": 49,
+    "slug": "0049-refresh-by-series",
+    "title": "A refresh computes only the series that changed",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "medium",
+    "rawData": "all",
+    "summary": "A refresh reads the keys and times of the new rows, from the files as they were appended, and computes the series that changed in the buckets in which they did. With 2% late rows, that takes 40 to 60% of the time, and writes a hundredth of the rows. From a quarter of the series on, a whole bucket is computed. `rollup-refresh-by` = `time` is the old way.",
+    "specs": [27],
+    "issues": [638]
+  },
+  {
     "number": 50,
     "slug": "0050-a-writer-asks-a-catalog-to-wait",
     "title": "A writer that comes too late asks the catalog to wait",

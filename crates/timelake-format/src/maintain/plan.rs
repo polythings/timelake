@@ -227,6 +227,9 @@ pub struct MaintainReport {
     pub rollups_refreshed: usize,
     /// Rows appended to them.
     pub rollup_rows: u64,
+    /// Those of them that were computed only for the series that changed. The others are from buckets that were computed
+    /// for all series: many of them changed, nothing told which did, or `rollup-refresh-by` says so.
+    pub rollup_rows_by_series: u64,
     /// Rows rollups will never have, counted for each rollup: retention dropped them, or the rest of their bucket,
     /// before a refresh saw them. Counted by file, so rows that they do have count too once compaction merged both.
     pub rollup_rows_skipped: u64,

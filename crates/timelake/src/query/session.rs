@@ -30,7 +30,7 @@ use super::statement::{self, Options, RollupStatement, Statement, only};
 use crate::error::{Error, Result};
 use crate::lake::Lake;
 use crate::lvi;
-use crate::rollup::{Definition, Refresh, RollupRefresh};
+use crate::rollup::{Definition, Part, Refresh, RollupRefresh};
 use crate::{Chunk, TableOptions, parse_duration, property};
 use crate::{DEFAULT_NAMESPACE, Table, TableName};
 use timelake_format::rollup::FunctionFamily;
@@ -314,7 +314,7 @@ impl Session {
             }
             RollupStatement::Refresh { name } => {
                 let name = self.table_name(&name)?;
-                let done = crate::rollup::refresh(&self.lake, &name, None, RollupRefresh::Always).await?;
+                let done = crate::rollup::refresh(&self.lake, &name, None, RollupRefresh::Always, None).await?;
                 (name, done)
             }
         };
@@ -348,7 +348,7 @@ impl Session {
         let (raw, def, order) = definition_of(&plan, name)?;
         let ctx = refresh_session(&self.lake, raw.name(), name).await?;
         let order: Vec<&str> = order.iter().map(String::as_str).collect();
-        let frame = rollup_frame(&ctx, &raw, &def, Some(&[]))?.select_columns(&order)?;
+        let frame = rollup_frame(&ctx, &raw, &def, &Part::whole(Some(0..0)))?.select_columns(&order)?;
         let schema = frame.schema().as_arrow().clone();
         crate::rollup::create(&raw, name, &def, &schema, rollup_options(&def, options)?).await
     }

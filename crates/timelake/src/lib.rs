@@ -28,6 +28,7 @@ mod append;
 mod background;
 mod block_cache;
 mod cache;
+mod changes;
 mod commit;
 mod error;
 mod external;

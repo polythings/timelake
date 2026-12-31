@@ -17,35 +17,23 @@ use timelake_format::commit::MAX_ATTEMPTS;
 use timelake_format::maintain::Appended;
 use timelake_format::rows::{merge_latest, newest_time};
 
+use super::compare::Compared;
+use super::plan::Buckets;
 use super::{Reflects, Work};
-use crate::commit::{Change, Outcome, back_off, commit_if_it_holds, gave_up};
+use crate::commit::{Change, Outcome, Wanted, back_off, commit_if_it_holds, commit_index, gave_up};
 use crate::error::{Error, Result};
-use crate::ranges::{FAR, Ranges, merge, subtract};
+use crate::ranges::{FAR, merge, subtract};
 use crate::storage::Uploads;
 use crate::table::{LiveEntry, Table};
 use crate::upgrade::newest_rows;
 use crate::write::file_partition;
 
-/// The buckets that a refresh takes out of a rollup, and those that it computes.
-pub(super) struct Buckets {
-    /// Rows of them can be gone from the raw table.
-    pub outdated: Ranges,
-    /// The times to compute, with one query for each (`None` for all).
-    pub computed: Vec<Option<Range<i64>>>,
-}
-
-impl Buckets {
-    /// The buckets that files which leave the rollup have for nothing: they are gone, or computed again.
-    fn dropped(&self) -> Ranges {
-        let computed = self.computed.iter().map(|range| range.clone().unwrap_or(-FAR..FAR));
-        merge(self.outdated.iter().cloned().chain(computed).collect())
-    }
-}
-
 /// What [`write`] did.
 pub(super) struct Written {
     /// Rows computed.
     pub rows: u64,
+    /// Those that were computed only for the series that changed.
+    pub by_series: u64,
     /// Whether files left the rollup.
     pub replaced: bool,
 }
@@ -65,12 +53,26 @@ pub(super) async fn write(
         delete(rollup, new.computed.written.iter().chain(&new.kept.written)).await;
     }
     let Some((table, replaced)) = committed? else { return Ok(None) };
+    let table = with_index(rollup, table).await;
     if table.contract().auto_maintain {
         let own = table.current_snapshot().map_or(0, |s| s.sequence_number());
         // If it fails, a later refresh does it.
         let _ = table.maintain_what_is_due(Appended::new(own, new.touched())).await;
     }
-    Ok(Some(Written { rows: new.computed.rows, replaced }))
+    Ok(Some(Written { rows: new.computed.rows, by_series: new.by_series, replaced }))
+}
+
+/// `table`, a new version of `before`, with a last-value index if that one had one. New rows are added to the one from
+/// before, and another program can have deleted its file. If it can't be made, a later maintenance does it.
+async fn with_index(before: &Table, table: Table) -> Table {
+    if before.last_value_index().is_none() || table.last_value_index().is_some() {
+        return table;
+    }
+    let made = async { commit_index(&table, newest_rows(&table).await?.0, &Wanted::default()).await };
+    match made.await {
+        Ok(Outcome::Committed(table, _)) => table,
+        _ => table,
+    }
 }
 
 /// Deletes files that belong to no version. If that fails, they only take up space.
@@ -93,8 +95,12 @@ struct New {
     uploads: Uploads,
     /// With buckets computed from the raw table.
     computed: Files,
+    /// The rows in them that were computed only for the series that changed.
+    by_series: u64,
     /// With buckets that were in files that go.
     kept: Files,
+    /// Which stored rows don't stay, once everything is computed.
+    compared: Option<Compared>,
 }
 
 /// Files, as they are written.
@@ -157,13 +163,20 @@ impl New {
                 return Ok(None);
             }
         }
-        for range in &buckets.computed {
-            let ranges = range.clone().map(|range| vec![range]);
-            for rows in work.compute(ranges.as_deref()).await? {
+        // Outdated buckets leave the rollup, also those that would be the same as before.
+        let skip_equal = rollup.contract().rollup_skip_equal_rows && buckets.outdated.is_empty();
+        let mut compared = Compared::new(work.raw, work.def, buckets.gone, skip_equal)?;
+        for part in &buckets.computed {
+            let rows = compared.new_rows(&rollup, part, work.compute(part).await?).await?;
+            if part.among.is_some() {
+                self.by_series += rows.iter().map(|batch| batch.num_rows() as u64).sum::<u64>();
+            }
+            for rows in rows {
                 self.computed.add(work, &rollup, &self.uploads, rows).await?;
             }
         }
         self.computed.write(&rollup, &self.uploads).await?;
+        self.compared = Some(compared);
         for attempt in 1..=MAX_ATTEMPTS {
             let (change, replaced) = self.change(work, &rollup, buckets).await?;
             let summary = self.summary(&rollup, record)?;
@@ -196,9 +209,10 @@ impl New {
     /// The change that brings the computed buckets to this version of `rollup`, and whether it takes out files.
     async fn change(&mut self, work: &Work<'_>, rollup: &Table, buckets: &Buckets) -> Result<(Change, bool)> {
         let files = rollup.files().await?;
+        let gone = self.compared.as_ref().map_or_default(|compared| compared.gone.times());
         let has_outdated = |f: &LiveEntry| {
             let hull = bucket_starts(rollup, f);
-            buckets.outdated.iter().any(|r| r.start < hull.end && hull.start < r.end)
+            buckets.outdated.iter().chain(&gone).any(|r| r.start < hull.end && hull.start < r.end)
         };
         let (removed, stay): (Vec<_>, Vec<_>) = files.iter().cloned().partition(has_outdated);
         let mut added = self.computed.written.clone();
@@ -212,11 +226,16 @@ impl New {
         }
 
         let hulls = merge(removed.iter().map(|f| bucket_starts(rollup, f)).collect());
-        for range in subtract(&hulls, &buckets.dropped()) {
+        // Of buckets that were compared, some rows can have to stay.
+        let by_rows = self.compared.as_ref().is_some_and(Compared::by_rows);
+        let dropped = if by_rows { buckets.outdated.clone() } else { buckets.dropped() };
+        for range in subtract(&hulls, &dropped) {
             // From all files, since a newer one can have another copy of a bucket.
             let mut rows = crate::query::rows_in(rollup, range).await?;
             while let Some(rows) = rows.next().await {
-                self.kept.add(work, rollup, &self.uploads, rows?).await?;
+                let rows = rows?;
+                let rows = self.compared.as_ref().map_or_else(|| Ok(rows.clone()), |of| of.to_keep(&rows))?;
+                self.kept.add(work, rollup, &self.uploads, rows).await?;
             }
         }
         self.kept.write(rollup, &self.uploads).await?;

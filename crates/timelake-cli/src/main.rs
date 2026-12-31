@@ -487,6 +487,10 @@ fn maintained(r: &MaintainReport) -> String {
         0 => String::new(),
         n => format!(", up to {n} rows not in them: dropped, or the rest of their bucket was"),
     };
+    let by_series = match r.rollup_rows_by_series {
+        0 => String::new(),
+        n => format!(", {n} of them only for the series that changed"),
+    };
     let index = if r.index_built {
         format!(", built the last-value index ({:.1} MB read)", info::megabytes(r.index_bytes_read))
     } else {
@@ -494,7 +498,7 @@ fn maintained(r: &MaintainReport) -> String {
     };
     format!(
         "compacted {} partitions ({} → {} files, {} rows, {} duplicates removed, {:.1} MB read{more}{unmatched}), \
-         dropped {} partitions ({} files, {} rows), refreshed {} rollups ({} rows{skipped}){index}, expired {} snapshots, deleted {} \
+         dropped {} partitions ({} files, {} rows), refreshed {} rollups ({} rows{by_series}{skipped}){index}, expired {} snapshots, deleted {} \
          objects{waiting}{kept}{outside}{lost}{repaired} in {:.2}s",
         r.partitions_compacted,
         r.files_rewritten,

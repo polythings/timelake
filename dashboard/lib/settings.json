@@ -445,6 +445,30 @@
   },
   {
     "default": {
+      "value": "auto"
+    },
+    "description": "On a rollup: what a refresh computes again. `series`: the series that got, lost, or changed rows, in the buckets in which they did. `time`: all series, in all buckets from the oldest to the newest row of each new file. `auto`: like `series`, but all series of a bucket in which at least a quarter of them changed. The rollup is the same either way.",
+    "kind": "auto, series, or time",
+    "levels": ["table"],
+    "name": "rollup-refresh-by",
+    "property": "timelake.rollup-refresh-by",
+    "since": "unreleased",
+    "sql": "timelake.rollup_refresh_by"
+  },
+  {
+    "default": {
+      "value": "false"
+    },
+    "description": "On a rollup: a refresh reads the stored rows of what it computes, and writes only those that differ. Worth it if many readings arrive more than once, since a refresh then often gives what is there already.",
+    "kind": "boolean",
+    "levels": ["table"],
+    "name": "rollup-skip-equal-rows",
+    "property": "timelake.rollup-skip-equal-rows",
+    "since": "unreleased",
+    "sql": "timelake.rollup_skip_equal_rows"
+  },
+  {
+    "default": {
       "value": "dictionary"
     },
     "description": "How data files encode float columns. `dictionary`: a dictionary of each column chunk's values, falling back to byte-stream-split once it outgrows its page. Sensor readings repeat values: a third of the size on the IIoT benchmark and up to twice as fast to scan on TSBS DevOps; random doubles cost 5% more space and 6% more scan time. `byte-stream-split`: byte-stream-split only. Applies to files written from then on.",
