@@ -129,7 +129,8 @@ So a refresh without a limit of time or values reads each part of a file about o
 - **A step can be up to four times as long as usual to end with a file.** Otherwise, each step that has some of the file
   reads nearly all of it. Not with a limit of time or values, which the step has to keep.
 - **The ranges of series** leave no series out, since the first one has no start, and the last one has no end. Without
-  a last-value index, or with a floating-point column first in the key, queries are cut by time as before.
+  a last-value index, with a floating-point column first in the key, or for a rollup that lacks the key's first column,
+  queries are cut by time as before, and read a file as often as before.
 - **The narrowest rollup first, with a limit of time, isn't built.** With runs of 5 s, it read 3% less at first and 18%
   less after a day of appends, and with runs of 20 s no less. But the widest rollups would wait until all others are done.
 
