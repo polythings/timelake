@@ -92,7 +92,7 @@ def watch(pid: int, seen: dict[str, int]) -> None:
                     names.append(os.readlink(file))
         except OSError:
             return
-        spilled = [name for name in names if name.startswith(TEMPORARY)]
+        spilled = [name for name in names if name.startswith(TEMPORARY) and "/.tmp" in name]
         seen["open"] = max(seen.get("open", 0), len(names))
         seen["spilled"] = max(seen.get("spilled", 0), len(spilled))
         time.sleep(0.01)

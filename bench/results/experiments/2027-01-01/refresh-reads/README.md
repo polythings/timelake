@@ -53,4 +53,6 @@ nothing: the script looked for a name that the files don't have.
 
 **To repeat it:** with two release builds of `timelake`, Go, and RustFS on port 9000 (see `reads.py.txt` for its keys),
 `WORK=FOLDER bash run.sh.txt before=BEFORE after=AFTER --cases day,hour,avg --variants plain,memory,time --runs 3`.
-`wide` needs about 20 GB of disk.
+`wide` needs about 20 GB of disk. For the temporary files: `--check 0 --cases day,avg --variants plain,memory,little` with
+both builds, `--check 0 --cases wide --variants plain --scenarios first,merged,late` with both, and with `after=AFTER` alone
+`--check 0 --cases wide --variants memory,little --scenarios first,merged,late`, whose last line has the 30 files.
