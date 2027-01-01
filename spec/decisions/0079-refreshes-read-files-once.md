@@ -112,7 +112,9 @@ partitions, and `wide` has 50,000 series with a reading a minute for 2 days. `av
 | `wide`, late rows | 15,906 → 11,756 | 4,732 → 2,204 (1,402) | 15,426 → 11,436 | 27.5 → 22.3 | 5,196 → 5,191 | 99 → 103 |
 
 `hour` is like `day`. With a limit of 256 MB, the first refresh of `day` took 52.5 s before and 15.9 s
-after. That of `wide` takes 134 s, and was stopped after 18 minutes before. No query wrote a temporary file.
+after. That of `wide` takes 134 s, and was stopped after 18 minutes before. Runs of their own counted temporary files: no
+query wrote one without a limit, or with 1 GB. With 256 MB, the late rows of `wide` had 30 open at most after (not measured
+before), and the other cases none.
 
 **Raw results, scripts, and how to repeat it:**
 [`bench/results/experiments/2027-01-01/refresh-reads/`](../../bench/results/experiments/2027-01-01/refresh-reads/README.md).
@@ -163,5 +165,5 @@ of data.
 - Files that aren't sorted by series first: then ranges of series skip nothing.
 - Steps that read a partition again in practice, since maintenance has little time a run. Steps could then also be
   cut by series, which the saved progress can't say yet.
-- Queries that run out of open files or write much to the disk (#785). Here, none wrote a temporary file, and a process had
-  134 open files at most, and 123 before.
+- Queries that run out of open files or write much to the disk (#785). Here, a process had 134 open files at
+  most, and 123 before.

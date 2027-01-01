@@ -34,7 +34,8 @@ each build, every bucket of every rollup is compared with the raw rows.
 **What the columns are:** `read MB` and `GET` count all data files of the table and its rollups, and `Distinct` how many
 different bytes those were. The seconds are those of the whole commands, added up if there were several, and the peak of
 memory is the highest of them. `open files` is the most that the process had open at once, sampled every 10 ms, and
-`spilled` the same for temporary files of queries. There were none.
+`spilled` the same for temporary files of queries. In all files but `temporary-files.jsonl`, `spilled` is always 0 and says
+nothing: the script looked for a name that the files don't have.
 
 **Files**
 
@@ -45,8 +46,10 @@ memory is the highest of them. `open files` is the most that the process had ope
   rollup that waited longest, as it stayed.
 - `low-memory.jsonl`: a limit of 256 MB. "Before" had not finished the first refresh of `wide` after 18 minutes, and was
   stopped.
+- `temporary-files.jsonl`: runs of their own that count temporary files, without `hour` and without limits of time. Only the
+  late rows of `wide` with 256 MB had some, 30 at most. With that case, and with 1 GB, only "after" was measured.
 - The machine has 32 Graviton cores. The store was RustFS on its local disk, and nothing else ran during `runs.jsonl`. Other jobs ran
-  during the other two, so their times are only rough.
+  during the others, so their times are only rough.
 
 **To repeat it:** with two release builds of `timelake`, Go, and RustFS on port 9000 (see `reads.py.txt` for its keys),
 `WORK=FOLDER bash run.sh.txt before=BEFORE after=AFTER --cases day,hour,avg --variants plain,memory,time --runs 3`.
