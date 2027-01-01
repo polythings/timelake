@@ -510,6 +510,27 @@ async fn a_creation_without_rows_holds_up_nobody() {
     check_buckets_of_hours(&store).await;
 }
 
+/// A rollup was finished long ago, and then the raw table goes back, so that it is computed again in steps. That isn't
+/// left to the statement that created it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_creation_holds_up_nobody_after_a_rollback() {
+    let store = raw().await;
+    let sql = create_rollup("r_hour", "1 hour") + " WITH (rollup_create_timeout = 'off')";
+    run(&store, &sql).await.unwrap();
+    let before = table(&store, "r").await.current_snapshot().unwrap().parent_snapshot_id().unwrap();
+    table(&store, "r").await.rollback(before).await.unwrap();
+    crate::flush().await;
+    let commits = table(&store, "r_hour").await.metadata().snapshots().count();
+    let raw = in_steps(&store).table("iot.r").await.unwrap();
+    let (_, report) = raw.maintain(MaintainOptions::default()).await.unwrap();
+    crate::flush().await;
+    let rollup = table(&store, "r_hour").await;
+    assert!(rollup.metadata().snapshots().count() > commits + 1, "it takes steps");
+    assert!(report.rollups_unfinished.is_empty(), "{:?}", report.rollups_unfinished);
+    assert!(!has_first_to_end(&rollup) && run_of(&rollup).is_none());
+    check_buckets_of_hours(&store).await;
+}
+
 /// Many processes begin with the same statement: one of them computes the rollup, and none fails.
 #[tokio::test(flavor = "multi_thread")]
 async fn processes_that_create_the_same_rollup_compute_it_once() {

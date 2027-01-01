@@ -1097,7 +1097,7 @@ impl RefreshOf<'_> {
             let mut record = step.buckets.reflects.record();
             record.insert(summary::ROLLUP_FIELD_IDS.into(), ids.clone());
             let in_parts = step.buckets.progress != Progress::default();
-            let marked = with_source(&rollup, &raw, (sequence, in_parts), creation).await?;
+            let marked = with_source(&rollup, &raw, (sequence, in_parts), (creation, step.buckets.reflects)).await?;
             if !Reflects::same_progress(&rollup, &marked) {
                 return Ok(End::Lost { steps: n });
             }
@@ -1209,16 +1209,17 @@ impl Pace {
 ///
 /// If it will have rows of a later version than the one it reflects (`later`), it has to say so for good: a program that commits without
 /// the note about them loses that. If it goes on with the first computation in place of the statement that began it, it
-/// says that, too: others needn't wait for that one any more.
+/// says that, too: others needn't wait for that one any more. So it does if the rollup will reflect nothing (`next`) after a
+/// rollback, or a statement that ended long ago would seem to be at it.
 async fn with_source(
     rollup: &Table,
     raw: &Table,
     (sequence, later): (i64, bool),
-    creation: Creation<'_>,
+    (creation, next): (Creation<'_>, Reflects),
 ) -> Result<Table> {
     let ended = |rollup: &Table| {
         let other = create::run_of(rollup).filter(|run| !matches!(creation, Creation::Own(own) if own == *run));
-        let ended = other.filter(|_| create::has_first_to_end(rollup));
+        let ended = other.filter(|_| create::has_first_to_end(rollup) || next == Reflects::Nothing);
         ended.map(|_| property::ROLLUP_CREATING.to_string()).into_iter().collect::<Vec<_>>()
     };
     let changes = |rollup: &Table| {
