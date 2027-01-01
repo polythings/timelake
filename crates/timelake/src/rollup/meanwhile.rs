@@ -391,13 +391,15 @@ async fn last(
 /// reading of a dropped day is lost.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_commit_during_maintenance_is_not_missed() {
-    // The drop, the compaction, and the expiry. The engine also has one for each rollup.
+    // The drop, the compaction, and the expiry. The engine also has one for each rollup, and one more for those with small
+    // files of an earlier month, which depends on the day.
+    const MORE: usize = 3 + WIDTHS.len();
     for (shared, commits) in [(false, 3 + WIDTHS.len()), (true, 3)] {
         for indexed in [false, true] {
             // Each of them before each commit, once: the tests below have all of it.
             let picked = |commit, other| (commit + other) % 2 == usize::from(indexed);
-            let most = last((1..=commits + 3).map(Before::Commit), (shared, indexed), picked).await;
-            assert!((commits..commits + 3).contains(&most), "{most} commits, shared: {shared}");
+            let most = last((1..=commits + MORE).map(Before::Commit), (shared, indexed), picked).await;
+            assert!((commits..commits + MORE).contains(&most), "{most} commits, shared: {shared}");
         }
     }
 }

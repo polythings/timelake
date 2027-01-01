@@ -18,7 +18,7 @@ use timelake_format::batch_ids::NextRecord;
 use timelake_format::columns::TableColumns;
 use timelake_format::commit::MAX_ATTEMPTS;
 use timelake_format::layout::{expired_files_prefix, metadata_uri};
-pub use timelake_format::maintain::{Appended, MaintainOptions, MaintainReport, MaintainSteps};
+pub use timelake_format::maintain::{Appended, MaintainOptions, MaintainReport, MaintainSteps, UnfinishedRollup};
 use timelake_format::maintain::{
     CompactionPlan, ExpiredFiles, FirstError, InUse, MAX_FAILED_LISTS, MAX_MERGE_INPUTS, MAX_PLANS, METADATA_READS,
     Missing, PRUNED_AT_ONCE, PlanFile, Pruning, Replaced, RetentionPlan, RunLists, SnapshotTime,
@@ -33,7 +33,7 @@ use crate::commit::{BaseFile, Change, Next, batch_ids, commit, find, look, publi
 use crate::error::{Error, Result};
 use crate::rollup::{
     FirstRecord, RollupRefresh, begin_record, lacking, record_of_changes, refresh_all, rolled_back, rolled_back_with,
-    rows_rollups_lack,
+    rows_rollups_lack, unfinished,
 };
 use crate::storage::{ParquetFile, Uploads};
 use crate::summary;
@@ -71,7 +71,19 @@ impl Table {
         let (table, times_put_in_order) = times::repair(&newest).await?;
         let batch_id_files_lost = if opts.expire { batch_ids::replace_lost(&table).await? } else { 0 };
         let report = MaintainReport { batch_id_files_lost, times_put_in_order, ..MaintainReport::default() };
-        table.run(opts, started, report).await
+        match table.run(opts, started, report).await {
+            Ok((table, mut report)) => {
+                report.rollups_unfinished = unfinished(&table).await;
+                report.duration = started.elapsed();
+                Ok((table, report))
+            }
+            Err(Error::RollupNotRefreshed { message, mut report, cause }) => {
+                report.rollups_unfinished = unfinished(&table).await;
+                report.duration = started.elapsed();
+                Err(Error::RollupNotRefreshed { message, report, cause })
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Like [`Table::maintain`], on this version, for one that was just committed: without a look at files that nothing

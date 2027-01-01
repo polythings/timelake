@@ -1,5 +1,7 @@
 # Experiments of 2026-12-31: distributions in rollups, again (#125, #632)
 
+Another one of that day: [what a stopped `CREATE MATERIALIZED ROLLUP` costs](rollup-creation/README.md) (#777).
+
 The same as on [2026-12-26](../2026-12-26/distributions.md), after refreshes had changed (only the series that changed, in
 steps, wider rollups from narrower ones), and more. The decision is in
 [record 44](../../../../spec/decisions/0044-distribution-bins.md).

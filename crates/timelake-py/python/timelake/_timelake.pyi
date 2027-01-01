@@ -149,7 +149,8 @@ class Lake:
         """Runs SQL and returns the result. Unqualified table names resolve in ``namespace``.
 
         Besides queries, it runs ``CREATE``, ``DROP`` and ``REFRESH MATERIALIZED ROLLUP``, which return one row
-        with the rollup, the rows it took, and the rows of the raw table it left out.
+        with the ``rollup``, the ``rows`` it took, the ``rows_skipped`` of the raw table that it left out, and
+        ``more_to_refresh``: whether it still lacks buckets, as after ``CREATE … WITH NO DATA``.
 
         Raises:
             RuntimeError: The query failed to plan or run.
@@ -306,7 +307,8 @@ class Table:
         meanwhile are left to it, and the run goes on with the rest.
 
         With a limit, the refresh of rollups stops between two steps, and ``more_to_refresh`` is true if more is left to
-        do. The next run goes on there.
+        do. The next run goes on there. ``rollups_unfinished`` names the rollups whose creation isn't finished, as after
+        ``CREATE MATERIALIZED ROLLUP … WITH NO DATA``.
 
         Args:
             compact: Merge small or unsorted files.

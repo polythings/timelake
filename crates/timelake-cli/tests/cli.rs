@@ -189,6 +189,30 @@ fn a_refresh_goes_on_with_the_next_run() {
     assert!(err.contains("--max-refresh-time"), "{err}");
 }
 
+/// A rollup that is only defined is named until maintenance has filled it.
+#[test]
+fn rollups_without_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let warehouse = dir.path().join("warehouse");
+    let csv = dir.path().join("readings.csv");
+    std::fs::write(&csv, "time,device,value\n2026-01-01T00:00:00Z,1,1.5\n2026-01-02T00:00:00Z,1,2.5\n").unwrap();
+    let csv = csv.to_str().unwrap();
+    timelake(&warehouse, &["import", "iot.readings", csv, "--time-column", "time", "--series-key", "device"]);
+    let create = "CREATE MATERIALIZED ROLLUP IF NOT EXISTS iot.daily AS \
+                  SELECT device, time_bucket(INTERVAL '1 day', time) AS day, max(value) AS peak \
+                  FROM iot.readings GROUP BY device, day WITH NO DATA";
+    let (out, _) = timelake(&warehouse, &["sql", "--format", "csv", create]);
+    assert_eq!(out, "rollup,rows,rows_skipped,more_to_refresh\niot.daily,0,0,true\n");
+    let (out, _) = timelake(&warehouse, &["info", "iot.readings"]);
+    assert!(out.contains("rollup iot.daily: it doesn't have all of its buckets yet"), "{out}");
+    let (out, _) = timelake(&warehouse, &["maintain", "iot.readings", "--no-rollups"]);
+    assert!(out.contains("rollup iot.daily isn't finished: it doesn't have all of its buckets yet"), "{out}");
+    let (out, _) = timelake(&warehouse, &["maintain", "iot.readings", "--max-refresh-time", "1m"]);
+    assert!(out.contains("refreshed 1 rollups (2 rows)") && !out.contains("isn't finished"), "{out}");
+    let (out, _) = timelake(&warehouse, &["sql", "--format", "csv", create]);
+    assert_eq!(out, "rollup,rows,rows_skipped,more_to_refresh\niot.daily,0,0,false\n");
+}
+
 #[test]
 fn rollups_from_sql() {
     let dir = tempfile::tempdir().unwrap();
@@ -206,7 +230,10 @@ fn rollups_from_sql() {
                   FROM iot.readings GROUP BY device, day; \
                   SELECT device, peak FROM iot.daily ORDER BY device, day";
     let (out, _) = timelake(&warehouse, &["sql", "--format", "csv", create]);
-    assert_eq!(out, "rollup,rows,rows_skipped\niot.daily,3,0\ndevice,peak\n1,2.5\n2,10.0\n2,11.0\n");
+    assert_eq!(
+        out,
+        "rollup,rows,rows_skipped,more_to_refresh\niot.daily,3,0,false\ndevice,peak\n1,2.5\n2,10.0\n2,11.0\n"
+    );
 
     write("2026-01-01T12:00:00Z,1,9.0\n");
     timelake(&warehouse, &["append", "iot.readings", csv_path]);

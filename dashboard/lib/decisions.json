@@ -687,5 +687,18 @@
     "summary": "**The limit of 64 open reads stays.** The answers come about 30% sooner: the sum in 0.77 s instead of 1.09, the export in 0.58 instead of 0.81. The 5 s in record 47 were real, but they were the time until the command had ended, not until the answer. The process waited for name look-ups that got lost, for connections that nobody needed any more. Whoever runs the command line for each query, as a script does, saves that time too.",
     "specs": [22],
     "issues": [671, 708, 713]
+  },
+  {
+    "number": 78,
+    "slug": "0078-creations-that-stop",
+    "title": "A rollup is listed before it is computed",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-31",
+    "confidence": "high",
+    "rawData": "all",
+    "summary": "The raw table lists a rollup before its first bucket is computed. Whatever stops the creation after that, the next maintenance goes on after the last step, queries use what is done, and retention keeps what is needed. `WITH NO DATA` leaves all of the computing to maintenance, whose runs can be limited by time or by values. `REFRESH` and the same `CREATE … IF NOT EXISTS` go on, too, and they also add a rollup that isn't in the list. Maintenance doesn't, since it can't tell a stopped `CREATE` from a stopped `DROP`: it names the rollup.",
+    "specs": [27],
+    "issues": [777, 679, 782]
   }
 ]

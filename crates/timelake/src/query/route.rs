@@ -42,8 +42,8 @@ use crate::TableName;
 use crate::lake::Lake;
 use crate::ranges::{FAR, Ranges, both, ceil, complement, floor, merge, subtract};
 use crate::rollup::{
-    Definition, Reflects, RollupFunction, changed, cut_buckets, layout, partitions, problem, rows_until, segments,
-    since_refresh,
+    Definition, Reflects, RollupFunction, changed, cut_buckets, layout, no_bucket_yet, partitions, problem, rows_until,
+    segments, since_refresh,
 };
 use crate::table::{LiveEntry, Table};
 
@@ -166,6 +166,11 @@ async fn candidate(
 ) -> Option<Result<Candidate, (TableName, String)>> {
     let rollup = lake.table_recent(name, interval, PLANNING_REUSE).await.ok()?;
     let def = Definition::of(&rollup).ok().filter(|def| def.source == *raw.name())?;
+    if !files.is_empty()
+        && let Some(problem) = no_bucket_yet(raw, &rollup)
+    {
+        return Some(Err((name.clone(), problem)));
+    }
     Reflects::of(&rollup)?;
     if let Some(problem) = problem(raw, (&rollup, &def)) {
         return Some(Err((name.clone(), problem)));

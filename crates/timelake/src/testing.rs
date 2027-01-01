@@ -1098,20 +1098,28 @@ thread_local! {
     static DAYS_BACK: Cell<i64> = const { Cell::new(0) };
 }
 
-/// While this is there, [`today`] is the same day of a bucket of seven days whenever the test runs.
-pub(crate) struct SameWeekday;
+/// While this is there, [`today`] is another day than the real one. Only for a test that asks for the day on one thread.
+pub(crate) struct AnotherToday;
 
-impl SameWeekday {
-    /// `today` is `day` days after the start of a bucket of seven, and the real one at least a week later, so that no
-    /// partition of the test is the one of the real day. Only for a test on one thread.
-    pub(crate) fn new(day: i64) -> Self {
+impl AnotherToday {
+    /// The same day of a bucket of seven days whenever the test runs: `day` days after its start, and at least a week
+    /// before the real one, so that no partition of the test is the one of the real day.
+    pub(crate) fn of_a_week(day: i64) -> Self {
         DAYS_BACK.set(0);
         DAYS_BACK.set(7 + (today() / DAY - day).rem_euclid(7));
         Self
     }
+
+    /// 2026-12-30, for what depends on where both weeks and months begin. Not for a retention, which goes by the real day.
+    pub(crate) fn fixed() -> Self {
+        const DAY_OF_TEST: i64 = 20_817;
+        DAYS_BACK.set(0);
+        DAYS_BACK.set(today() / DAY - DAY_OF_TEST);
+        Self
+    }
 }
 
-impl Drop for SameWeekday {
+impl Drop for AnotherToday {
     fn drop(&mut self) {
         DAYS_BACK.set(0);
     }

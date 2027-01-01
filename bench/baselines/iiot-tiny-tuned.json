@@ -1,6 +1,6 @@
 {
-  "run": "20261226T081437Z-iiot-tiny-s3",
-  "commit": "5f33df337e4cde626996b5fe3b704752834b5102",
+  "run": "20270101T021046Z-iiot-tiny-s3",
+  "commit": "18d94241c9ade3118f7303e77dab2310091d5d17",
   "params": {
     "days": 2,
     "tags": 500,
@@ -10,132 +10,132 @@
   "counts": {
     "ingested/latest-area": {
       "requests": 5,
-      "bytes": 102824,
+      "bytes": 102888,
       "repeated requests": 0
     },
     "ingested/recent-machines": {
       "requests": 3,
-      "bytes": 514854,
+      "bytes": 514918,
       "repeated requests": 0
     },
     "ingested/trend-30d": {
       "requests": 25,
-      "bytes": 14177857,
+      "bytes": 14177919,
       "repeated requests": 0
     },
     "ingested/alarm-window": {
       "requests": 7,
-      "bytes": 974440,
+      "bytes": 974504,
       "repeated requests": 0
     },
     "ingested/shift-report": {
       "requests": 15,
-      "bytes": 5410583,
+      "bytes": 5410646,
       "repeated requests": 0
     },
     "ingested/daily-stats": {
       "requests": 31,
-      "bytes": 17285410,
+      "bytes": 17285475,
       "repeated requests": 0
     },
     "ingested/time-above-limit": {
       "requests": 29,
-      "bytes": 13756905,
+      "bytes": 13756960,
       "repeated requests": 0
     },
     "ingested/time-weighted-avg": {
       "requests": 17,
-      "bytes": 5564539,
+      "bytes": 5564598,
       "repeated requests": 0
     },
     "ingested/uptime": {
       "requests": 29,
-      "bytes": 15244175,
+      "bytes": 15244237,
       "repeated requests": 0
     },
     "ingested/energy": {
       "requests": 29,
-      "bytes": 13756905,
+      "bytes": 13756960,
       "repeated requests": 0
     },
     "ingested/gaps": {
       "requests": 26,
-      "bytes": 13739678,
+      "bytes": 13739733,
       "repeated requests": 0
     },
     "ingest": {
-      "requests": 4799,
+      "requests": 4797,
       "GET requests": 712,
-      "HEAD requests": 1012,
+      "HEAD requests": 1010,
       "LIST requests": 416,
       "POST requests": 15,
       "PUT requests": 2644,
       "objects": 1565,
-      "stored bytes": 90904576
+      "stored bytes": 90908298
     },
     "maintain": {
-      "requests": 100,
+      "requests": 104,
       "GET requests": 34,
-      "HEAD requests": 23,
+      "HEAD requests": 27,
       "LIST requests": 13,
       "POST requests": 3,
       "PUT requests": 27,
       "objects": 1568,
-      "stored bytes": 104062110
+      "stored bytes": 104064432
     },
     "maintained/latest-area": {
       "requests": 5,
-      "bytes": 93514,
+      "bytes": 93642,
       "repeated requests": 0
     },
     "maintained/recent-machines": {
       "requests": 3,
-      "bytes": 1125372,
+      "bytes": 1125500,
       "repeated requests": 0
     },
     "maintained/trend-30d": {
       "requests": 5,
-      "bytes": 1069576,
+      "bytes": 1069704,
       "repeated requests": 0
     },
     "maintained/alarm-window": {
       "requests": 7,
-      "bytes": 2191696,
+      "bytes": 2191824,
       "repeated requests": 0
     },
     "maintained/shift-report": {
       "requests": 12,
-      "bytes": 5283168,
+      "bytes": 5283296,
       "repeated requests": 0
     },
     "maintained/daily-stats": {
       "requests": 8,
-      "bytes": 1086803,
+      "bytes": 1086931,
       "repeated requests": 0
     },
     "maintained/time-above-limit": {
       "requests": 19,
-      "bytes": 12599714,
+      "bytes": 12599735,
       "repeated requests": 0
     },
     "maintained/time-weighted-avg": {
       "requests": 8,
-      "bytes": 1086803,
+      "bytes": 1086931,
       "repeated requests": 0
     },
     "maintained/uptime": {
       "requests": 13,
-      "bytes": 6434174,
+      "bytes": 6434302,
       "repeated requests": 0
     },
     "maintained/energy": {
       "requests": 8,
-      "bytes": 1086803,
+      "bytes": 1086931,
       "repeated requests": 0
     },
     "maintained/gaps": {
       "requests": 5,
-      "bytes": 1069576,
+      "bytes": 1069704,
       "repeated requests": 0
     }
   }

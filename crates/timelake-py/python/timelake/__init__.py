@@ -45,6 +45,7 @@ from timelake._types import (
     ScanStats,
     SnapshotInfo,
     TableInfo,
+    UnfinishedRollup,
     UpgradeReport,
 )
 
@@ -76,6 +77,7 @@ __all__ = [
     "SnapshotInfo",
     "Table",
     "TableInfo",
+    "UnfinishedRollup",
     "UpgradeReport",
     "__version__",
     "flush",

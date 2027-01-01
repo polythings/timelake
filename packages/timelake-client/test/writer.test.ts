@@ -275,6 +275,7 @@ test("appends compact small files inline, and maintain compacts the rest", async
     rollupRowsBySeries: true,
     rowsLost: true,
     moreToRefresh: true,
+    rollupsUnfinished: true,
     rollupRowsSkipped: true,
     indexBuilt: true,
     indexBytesRead: true,

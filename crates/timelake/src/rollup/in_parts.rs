@@ -16,7 +16,8 @@ use super::*;
 use crate::query::Session;
 use crate::storage::Storage;
 use crate::testing::{
-    FaultyStore, Held, Op, answer, append_without_index, batch, faulty_lake, no_maintenance, opts, reopen, schema,
+    AnotherToday, FaultyStore, Held, Op, answer, append_without_index, batch, faulty_lake, no_maintenance, opts,
+    reopen, schema,
 };
 use crate::{AppendOptions, MaintainOptions, MaintainReport, TableOptions};
 
@@ -91,6 +92,8 @@ async fn a_load_is_refreshed_in_parts_from_the_newest_on() {
 /// more than the limit is computed when its rollup's turn comes, and nothing else then.
 #[tokio::test(flavor = "multi_thread")]
 async fn each_rollup_gets_a_turn() {
+    // How many values the hours have is estimated by their files, which have a month each.
+    let _today = AnotherToday::fixed();
     let store = loaded().await;
     let run = async || {
         let report = maintain_with(&store, part(4 * OF_A_DAY)).await.unwrap();
@@ -231,6 +234,8 @@ async fn with_a_large_bucket(store: &Arc<FaultyStore>) {
 /// has more queries. It is one commit as before. If one bucket doesn't fit, both fail.
 #[tokio::test(flavor = "multi_thread")]
 async fn less_memory_makes_no_more_commits() {
+    // In one month, or the small files of the older one are compacted, which is one more commit.
+    let _today = AnotherToday::fixed();
     let store = loaded().await;
     with_many_series(&store).await;
     with_a_large_bucket(&store).await;
@@ -262,6 +267,8 @@ async fn less_memory_makes_no_more_commits() {
 /// If a step fails, the ones before it are in the report, and count towards the limit of all rollups together.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_steps_before_one_that_fails_count() {
+    // How many values the hours have is estimated by their files, which have a month each.
+    let _today = AnotherToday::fixed();
     let store = loaded().await;
     with_a_large_bucket(&store).await;
     let storage = Storage::from_store(store.clone(), "memory://test").refresh_in(3).refresh_within(64 << 10);

@@ -244,6 +244,10 @@ pub struct MaintainReport {
     pub rows_lost: u64,
     /// A rollup still lacks rows that a later run gives it: this one stopped at `max_values` or `max_refresh_time`.
     pub more_to_refresh: bool,
+    /// The rollups of the table that don't have all of their buckets yet, since the first computation of them hasn't ended.
+    /// If the table is a rollup itself and its raw table doesn't list it, this one. Only a run by itself looks for them,
+    /// not the maintenance after an append.
+    pub rollups_unfinished: Vec<UnfinishedRollup>,
     /// Rows rollups will never have, counted for each rollup: retention dropped them, or the rest of their bucket,
     /// before a refresh saw them. Counted by file, so rows that they do have count too once compaction merged both.
     pub rollup_rows_skipped: u64,
@@ -276,6 +280,15 @@ pub struct MaintainReport {
     pub duration: Duration,
 }
 
+/// A rollup whose creation hasn't ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct UnfinishedRollup {
+    /// Its name.
+    pub rollup: String,
+    /// What it lacks, and how to go on.
+    pub reason: String,
+}
+
 fn seconds<S: Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
     s.serialize_f64(d.as_secs_f64())
 }
@@ -296,6 +309,7 @@ impl MaintainReport {
             && self.rollup_rows_skipped == 0
             && self.rows_lost == 0
             && !self.more_to_refresh
+            && self.rollups_unfinished.is_empty()
             && !self.index_built
     }
 

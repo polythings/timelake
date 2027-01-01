@@ -14,6 +14,7 @@ mod by_series;
 mod changed;
 mod columns;
 mod compare;
+mod create;
 #[cfg(test)]
 mod deleted_rows;
 #[cfg(test)]
@@ -77,10 +78,12 @@ use crate::write::file_partition;
 use crate::{format_duration, parse_duration, property, summary};
 
 use changed::since;
-use changed::{WhatChanged, first_changes, outdated};
+use changed::{WhatChanged, deleted_since, first_changes, outdated};
 pub(crate) use changed::{record_of_changes, since_refresh};
 use columns::CREATE_AGAIN;
 pub(crate) use columns::field_ids;
+use create::is_being_created;
+pub(crate) use create::{New, create, go_on, no_bucket_yet, refresh_listed, unfinished, waits_for};
 use limit::Costs;
 pub(crate) use limit::Share;
 pub(crate) use plan::Part;
@@ -217,7 +220,7 @@ pub(crate) async fn info(table: &Table) -> Result<Option<RollupInfo>> {
     let (kept_before, problem) = match table.lake().load(&def.source).await {
         Ok(raw) => {
             let problem = match refreshable(&def, &raw, table) {
-                Ok(_) => problem(&raw, (table, &def)),
+                Ok(_) => problem(&raw, (table, &def)).or_else(|| create::unlisted(&raw, table)),
                 Err(e) => Some(e.to_string()),
             };
             (kept_before(&raw, def.width), problem)
@@ -602,7 +605,14 @@ pub(crate) struct Refresh {
 }
 
 impl Refresh {
-    /// Adds what a step committed.
+    /// Adds what a step wrote and committed.
+    fn wrote(&mut self, step: write::Written) {
+        self.rows += step.rows;
+        self.by_series += step.by_series;
+        self.replaced |= step.replaced;
+        self.committed(step.committed);
+    }
+
     fn committed(&mut self, next: Option<(Table, Appended)>) {
         let Some((table, mut appended)) = next else { return };
         if let Some((_, earlier)) = self.committed.take() {
@@ -625,6 +635,13 @@ impl Refresh {
             self.recorded = Some(newer.after(self.recorded.take()));
         }
     }
+
+    /// Both of them, and [`Refresh::more`] of the later one.
+    fn then(mut self, next: Self) -> Self {
+        self.more = false;
+        self.add(next);
+        self
+    }
 }
 
 /// The rollup that a listed name of `raw` stands for, as `loaded`. `None` if there is no such table any more, or if it
@@ -646,6 +663,11 @@ fn listed(raw: &Table, loaded: Result<Table>) -> Result<Option<(Table, Definitio
     let Some(rollup) = rollup_of(raw, loaded)? else { return Ok(None) };
     let def = Definition::of(&rollup)?;
     Ok(Some((rollup, def)))
+}
+
+/// Whether `raw` lists rollup `name`.
+fn is_listed(raw: &Table, name: &TableName) -> bool {
+    names(raw).any(|listed| listed == *name)
 }
 
 /// The names of the rollups of `raw`.
@@ -776,6 +798,7 @@ pub(crate) async fn refresh_all(raw: &Table, opts: &MaintainOptions, expired: &[
             search: Some(&search),
             limits,
             rows_at_once: ROWS_AT_ONCE,
+            creation: Creation::Others,
         };
         let ended = of.run(given, &mut of_it).await;
         // Also the steps before one that failed.
@@ -847,7 +870,7 @@ fn due(raw: &Table, name: &TableName, turns: Option<&Turns>) -> bool {
     let Some((_, rollup)) = raw.lake().known(name) else { return true };
     let current = raw.current_snapshot().map(|s| s.sequence_number());
     let reflects = Reflects::of(&rollup).and_then(Reflects::sequence);
-    if reflects.is_some_and(|r| current.is_some_and(|c| r >= c)) || !is_due(&rollup) {
+    if reflects.is_some_and(|r| current.is_some_and(|c| r >= c)) || !is_due(&rollup) || is_being_created(&rollup) {
         return false;
     }
     let since = due_at_ms(&rollup).unwrap_or(i64::MAX);
@@ -881,8 +904,39 @@ pub(crate) async fn refresh(
     limits: Limits,
 ) -> Result<Refresh> {
     let mut done = Refresh::default();
-    RefreshOf { lake, name, mode, search, limits, rows_at_once: ROWS_AT_ONCE }.run(raw, &mut done).await?;
+    let creation = Creation::TakenOver;
+    RefreshOf { lake, name, mode, search, limits, rows_at_once: ROWS_AT_ONCE, creation }.run(raw, &mut done).await?;
     Ok(done)
+}
+
+/// What a refresh does about the statement that creates the rollup, while that computes it ([`property::ROLLUP_CREATING`]).
+#[derive(Clone, Copy, Debug)]
+enum Creation<'a> {
+    /// It is that statement, with this name of its run. It ends if another run has gone on with the rollup.
+    Own(&'a str),
+    /// It leaves the rollup to it.
+    Others,
+    /// It goes on in its place.
+    TakenOver,
+}
+
+impl Creation<'_> {
+    /// Whether the refresh leaves `rollup` to a statement that is creating it now.
+    fn leaves(self, rollup: &Table) -> bool {
+        let to_others = match self {
+            Self::Own(run) => create::run_of(rollup).is_some_and(|other| other != run),
+            Self::Others => true,
+            Self::TakenOver => false,
+        };
+        to_others && is_being_created(rollup)
+    }
+
+    /// The same. If this refresh is a statement that creates it, `done` says then that the rollup lacks buckets.
+    fn ends_at(self, rollup: &Table, done: &mut Refresh) -> bool {
+        let leaves = self.leaves(rollup);
+        done.more |= leaves && matches!(self, Self::Own(_));
+        leaves
+    }
 }
 
 /// A refresh of rollup `name`.
@@ -896,6 +950,7 @@ struct RefreshOf<'a> {
     limits: Limits,
     /// How many rows are sorted and written at once, about.
     rows_at_once: usize,
+    creation: Creation<'a>,
 }
 
 impl RefreshOf<'_> {
@@ -965,8 +1020,11 @@ impl RefreshOf<'_> {
         (after, has_steps): (Option<End>, bool),
         done: &mut Refresh,
     ) -> Result<End> {
-        let Self { lake, name, mode, search, limits, rows_at_once } = self;
+        let Self { lake, name, mode, search, limits, rows_at_once, creation } = self;
         let mut rollup = lake.load(name).await?;
+        if creation.ends_at(&rollup, done) {
+            return Ok(End::Done);
+        }
         if mode == RollupRefresh::Due {
             if matches!(after, Some(End::Lost { .. })) && is_unfinished(&rollup) {
                 // Another process is at it. Two of them would compute each step twice.
@@ -1039,7 +1097,7 @@ impl RefreshOf<'_> {
             let mut record = step.buckets.reflects.record();
             record.insert(summary::ROLLUP_FIELD_IDS.into(), ids.clone());
             let in_parts = step.buckets.progress != Progress::default();
-            let marked = with_source(&rollup, &raw, sequence, in_parts).await?;
+            let marked = with_source(&rollup, &raw, (sequence, in_parts), (creation, step.buckets.reflects)).await?;
             if !Reflects::same_progress(&rollup, &marked) {
                 return Ok(End::Lost { steps: n });
             }
@@ -1050,10 +1108,7 @@ impl RefreshOf<'_> {
                 done.lost += written.rows;
                 return Ok(End::Lost { steps: n });
             }
-            done.rows += written.rows;
-            done.by_series += written.by_series;
-            done.replaced |= written.replaced;
-            done.committed(written.committed);
+            done.wrote(written);
             n += 1;
             if step.is_last {
                 // What it leaves out counts once, with the commit that says so.
@@ -1063,6 +1118,9 @@ impl RefreshOf<'_> {
             rollup = lake.load(name).await?;
             if Reflects::of(&rollup) != Some(step.buckets.reflects) || noted(&rollup) != Some(step.buckets.progress) {
                 return Ok(End::Lost { steps: n });
+            }
+            if creation.ends_at(&rollup, done) {
+                return Ok(End::Done);
             }
         }
     }
@@ -1150,8 +1208,20 @@ impl Pace {
 /// Timelake 0.7.0 or older doesn't say yet which table its rows are from.
 ///
 /// If it will have rows of a later version than the one it reflects (`later`), it has to say so for good: a program that commits without
-/// the note about them loses that.
-async fn with_source(rollup: &Table, raw: &Table, sequence: i64, later: bool) -> Result<Table> {
+/// the note about them loses that. If it goes on with the first computation in place of the statement that began it, it
+/// says that, too: others needn't wait for that one any more. So it does if the rollup will reflect nothing (`next`) after a
+/// rollback, or a statement that ended long ago would seem to be at it.
+async fn with_source(
+    rollup: &Table,
+    raw: &Table,
+    (sequence, later): (i64, bool),
+    (creation, next): (Creation<'_>, Reflects),
+) -> Result<Table> {
+    let ended = |rollup: &Table| {
+        let other = create::run_of(rollup).filter(|run| !matches!(creation, Creation::Own(own) if own == *run));
+        let ended = other.filter(|_| create::has_first_to_end(rollup) || next == Reflects::Nothing);
+        ended.map(|_| property::ROLLUP_CREATING.to_string()).into_iter().collect::<Vec<_>>()
+    };
     let changes = |rollup: &Table| {
         let lowered = created_after(rollup).filter(|created| sequence < *created);
         let lowered = lowered.map(|_| (property::ROLLUP_CREATED_AFTER.to_string(), sequence.to_string()));
@@ -1160,10 +1230,10 @@ async fn with_source(rollup: &Table, raw: &Table, sequence: i64, later: bool) ->
         let of_table = source_uuid(rollup).is_none().then(|| of_table(raw));
         lowered.into_iter().chain(of_table).chain(in_parts).collect::<Vec<_>>()
     };
-    if changes(rollup).is_empty() {
+    if changes(rollup).is_empty() && ended(rollup).is_empty() {
         return Ok(rollup.clone());
     }
-    update_properties(rollup, |rollup| Ok((changes(rollup), vec![]))).await
+    update_properties(rollup, |rollup| Ok((changes(rollup), ended(rollup)))).await
 }
 
 /// The property of a rollup that has rows of `raw`, which can be dropped and created again under its name.
@@ -1225,8 +1295,14 @@ async fn to_do(
     }
     let files = raw.files().await?;
     let mut found = Found::new(raw, (rollup, def), search, after)?;
-    let WhatChanged { buckets: outdated, by_series, deleted, mut dropped } =
-        if any { WhatChanged::default() } else { outdated(raw, &files, (rollup, def), &mut found).await? };
+    let WhatChanged { buckets: outdated, by_series, deleted, mut dropped } = if !any {
+        outdated(raw, &files, (rollup, def), &mut found).await?
+    } else if let Some(goal) = goal_of(raw, rollup) {
+        // The buckets that it is through with can have rows that were deleted since, which isn't a drop.
+        WhatChanged { deleted: deleted_since(raw, rollup, &goal).await?, ..WhatChanged::default() }
+    } else {
+        WhatChanged::default()
+    };
     if outdated.is_none() && reflected.is_some() {
         // A bucket whose rows are gone is only taken out if a record says that they were deleted.
         dropped = dropped.max(can_be_dropped(raw, &files, (rollup, def), &deleted).await?);
@@ -1576,7 +1652,12 @@ fn another_source(raw: &Table, rollup: &Table) -> Option<String> {
         return (!same)
             .then(|| format!("{name} was dropped and created again, so the rollup has rows of another table"));
     }
-    let known = rollup.current_snapshot().is_none() || raw.contract().rollups.contains(&rollup.name().to_string());
+    // Ids of snapshots are random, so a table that has the one it was computed from is that one.
+    let has_its_snapshot = || match Reflects::of(rollup) {
+        Some(Reflects::Snapshot { id, .. }) => raw.metadata().snapshot_by_id(id).is_some(),
+        _ => false,
+    };
+    let known = rollup.current_snapshot().is_none() || is_listed(raw, rollup.name()) || has_its_snapshot();
     (!known).then(|| format!("{name} doesn't list it as one of its rollups, so it seems to have rows of another table"))
 }
 
@@ -1909,66 +1990,6 @@ pub(crate) fn layout(t: &DataType) -> Vec<&str> {
         }
         _ => vec![],
     }
-}
-
-/// Rows per row group of a rollup with distributions, about 0.7 MB. One thread reads a row group and merges its states,
-/// which takes most of a query's time: with the default of a million rows, one thread did all of it.
-const DISTRIBUTION_ROW_GROUP: usize = 8 * 1024;
-
-/// Creates rollup `name` of `raw` with `def` (`opts` for the rollup table), computes it, and adds
-/// it to the raw table's rollups. Returns the rows written.
-pub(crate) async fn create(
-    raw: &Table,
-    name: &TableName,
-    def: &Definition,
-    schema: &arrow::datatypes::Schema,
-    opts: crate::TableOptions,
-) -> Result<u64> {
-    let lake = raw.lake();
-    let mut properties = opts.properties.clone();
-    properties.retain(|key, _| key == property::ROLLUP_REFRESH_INTERVAL);
-    let interval = Contract::from_properties(&properties)?.rollup_refresh_interval;
-    check_retention(name, def.width, interval, raw.name(), raw.contract())?;
-    let mut definition = def.properties()?;
-    if def.has_distributions() && !opts.properties.contains_key(property::ROW_GROUP_ROWS) {
-        definition.insert(property::ROW_GROUP_ROWS.into(), DISTRIBUTION_ROW_GROUP.to_string());
-    }
-    // Boxed, or the future of every statement has its size.
-    let begun = Box::pin(begin_record(raw)).await?;
-    let raw = begun.as_ref().map_or(raw, |begun| &begun.table);
-    // The first rollup begins the record. If there are others, and it can't begin, the shared writer's retention adds no
-    // drop to it. One that begins later can lack those that only this rollup shows. So nothing says then that all drops
-    // since now are recorded.
-    if raw.contract().dropped_before.is_some() || raw.contract().rollups.is_empty() {
-        let last = raw.metadata().last_sequence_number();
-        let created_after = raw.current_snapshot().map_or(last, |snapshot| snapshot.sequence_number());
-        definition.insert(property::ROLLUP_CREATED_AFTER.into(), created_after.to_string());
-    }
-    definition.extend([of_table(raw)]);
-    lake.create_table_with(name, schema, opts, definition).await?;
-    // Compute before registering, so appends to the raw table meanwhile don't start a second full
-    // refresh; what they add counts as changed until the next refresh.
-    let rows = refresh(lake, name, Some(raw), RollupRefresh::Always, None, Limits::default()).await?.rows;
-    let raw = lake.load(raw.name()).await?;
-    let registered = update_properties(&raw, |raw| {
-        // Another process can have shortened the retention meanwhile, while the table had no such rollup.
-        check_retention(name, def.width, interval, raw.name(), raw.contract())?;
-        let mut names = raw.contract().rollups.clone();
-        // Without rollups from before this release, none has to look for what an earlier one dropped.
-        let first = names.is_empty() && raw.contract().dropped_before.is_none();
-        if !names.contains(&name.to_string()) {
-            names.push(name.to_string());
-        }
-        let dropped_nothing = first.then(nothing_dropped);
-        let rollups = (property::ROLLUPS.into(), names.join(","));
-        Ok((std::iter::once(rollups).chain(dropped_nothing).chain(first_changes(raw)).collect(), vec![]))
-    })
-    .await;
-    if let Err(Error::Invalid(_)) = registered {
-        lake.drop_table(name).await?;
-    }
-    registered?;
-    Ok(rows)
 }
 
 /// Drops rollup `name`: takes it out of its raw table's rollups, then deletes it. Also one that this release can't
@@ -3315,15 +3336,16 @@ mod tests {
     #[tokio::test]
     async fn a_retention_shortened_during_the_creation_of_a_rollup_is_noticed() {
         let store = before_retention(&WIDTHS, "30d", &[12, 0], &[0]).await;
-        let mut computed = store.hold(Op::Put, "iot/r_month/data/");
+        // Once the raw table lists the rollup, its retention can't get as short.
+        let mut begun = store.hold(Op::Put, "iot/r_month/metadata/v1");
         let created = tokio::spawn({
             let s = Session::new(reopen(&store));
             async move { answer(&s, &create_rollup("r_month", "30 days")).await }
         });
-        computed.arrived().await;
+        begun.arrived().await;
         let t = reopen(&store).table("iot.r").await.unwrap();
         t.set_properties(&[("retention", Some("8d"))]).await.unwrap();
-        computed.release();
+        begun.release();
         let refused = created.await.unwrap().unwrap_err().to_string();
         assert!(refused.contains("a retention of 8d is too short for buckets of 30d"), "{refused}");
         let lake = reopen(&store);
@@ -3331,32 +3353,35 @@ mod tests {
         assert_eq!(lake.table("iot.r").await.unwrap().contract().rollups.len(), 3);
     }
 
-    /// Neither the raw table nor its expiry knows of a rollup that is being created.
+    /// Before the raw table lists the rollup, and afterwards.
     #[tokio::test]
     async fn a_rollback_during_the_creation_of_a_rollup_counts() {
-        let store = before_retention(&[], "3650d", &[2], &[1]).await;
-        let raw = async || reopen(&store).table("iot.r").await.unwrap();
-        let mut computed = store.hold(Op::Put, "iot/r_day/data/");
-        let created = tokio::spawn({
-            let s = Session::new(reopen(&store));
-            async move { answer(&s, &create_rollup("r_day", "1 day")).await }
-        });
-        computed.arrived().await;
-        let t = raw().await;
-        let first = t.metadata().current_snapshot().unwrap().parent_snapshot_id().unwrap();
-        let t = t.rollback(first).await.unwrap();
-        t.append(&[days(&[0], 5, &[1])], no_maintenance()).await.unwrap();
-        let t = raw().await;
-        let t = t.set_properties(&[("snapshot-retention", Some("0s")), ("min-snapshots", Some("1"))]).await.unwrap();
-        let t = t.maintain(MaintainOptions::default()).await.unwrap().0;
-        assert_eq!((t.metadata().snapshots().len(), t.contract().rollups.len()), (1, 0));
-        computed.release();
-        created.await.unwrap().unwrap();
-        assert_eq!(raw().await.contract().rollups.len(), 1);
-        check_answers(&store, "after the creation").await;
-        maintain(&store).await.unwrap();
-        assert_eq!(stored(&store, "r_day").await, complete(&store, "r_day").await);
-        check_answers(&store, "after a refresh").await;
+        for (held, listed) in [("iot/r_day/metadata/v1", 0), ("iot/r_day/data/", 1)] {
+            let store = before_retention(&[], "3650d", &[2], &[1]).await;
+            let raw = async || reopen(&store).table("iot.r").await.unwrap();
+            let mut computed = store.hold(Op::Put, held);
+            let created = tokio::spawn({
+                let s = Session::new(reopen(&store));
+                async move { answer(&s, &create_rollup("r_day", "1 day")).await }
+            });
+            computed.arrived().await;
+            let t = raw().await;
+            let first = t.metadata().current_snapshot().unwrap().parent_snapshot_id().unwrap();
+            let t = t.rollback(first).await.unwrap();
+            t.append(&[days(&[0], 5, &[1])], no_maintenance()).await.unwrap();
+            let t = raw().await;
+            let t =
+                t.set_properties(&[("snapshot-retention", Some("0s")), ("min-snapshots", Some("1"))]).await.unwrap();
+            let t = t.maintain(MaintainOptions::default()).await.unwrap().0;
+            assert_eq!((t.metadata().snapshots().len(), t.contract().rollups.len()), (1, listed));
+            computed.release();
+            created.await.unwrap().unwrap();
+            assert_eq!(raw().await.contract().rollups.len(), 1);
+            check_answers(&store, "after the creation").await;
+            maintain(&store).await.unwrap();
+            assert_eq!(stored(&store, "r_day").await, complete(&store, "r_day").await);
+            check_answers(&store, "after a refresh").await;
+        }
     }
 
     #[test]

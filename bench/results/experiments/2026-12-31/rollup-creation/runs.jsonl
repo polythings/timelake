@@ -1,0 +1,25 @@
+{"what": "build", "build": "before", "sha256": "9597c4ef878d08a9"}
+{"what": "build", "build": "after", "sha256": "8e5abab12b787ead"}
+{"what": "data", "rows": 259200000}
+{"what": "whole", "build": "before", "repeat": 0, "seconds": 2.5, "commits": 9}
+{"what": "whole", "build": "after", "repeat": 0, "seconds": 2.51, "commits": 9}
+{"what": "whole", "build": "before", "repeat": 1, "seconds": 2.52, "commits": 9}
+{"what": "whole", "build": "after", "repeat": 1, "seconds": 2.55, "commits": 9}
+{"what": "whole", "build": "before", "repeat": 2, "seconds": 2.54, "commits": 9}
+{"what": "whole", "build": "after", "repeat": 2, "seconds": 2.55, "commits": 9}
+{"what": "killed", "build": "before", "part": 0.5, "done": 99840000, "after_the_same_statement": ["+------------+------+--------------+", "|", "rollup", "|", "rows", "|", "rows_skipped", "|", "+------------+------+--------------+", "|", "iot.hourly", "|", "0", "|", "0", "|", "+------------+------+--------------+"], "done_after_maintain": 99840000, "maintain": "iot.r: compacted 0 partitions (0 \u2192 0 files, 0 rows, 0 duplicates removed, 0.0 MB read), dropped 0 partitions (0 files, 0 rows), refreshed 0 rollups (0 rows), expired 0 snapshots, deleted 0 objects in 0.00s \u2192 v52", "computed_again": 259200000, "seconds": 2.52}
+{"what": "killed", "build": "after", "part": 0.5, "way": "refresh", "done": 99840000, "computed_again": 159360000, "seconds": 1.75}
+{"what": "killed", "build": "after", "part": 0.5, "way": "maintain", "done": 99840000, "computed_again": 159360000, "seconds": 2.3}
+{"what": "killed", "build": "before", "part": 0.8, "done": 149760000, "after_the_same_statement": ["+------------+------+--------------+", "|", "rollup", "|", "rows", "|", "rows_skipped", "|", "+------------+------+--------------+", "|", "iot.hourly", "|", "0", "|", "0", "|", "+------------+------+--------------+"], "done_after_maintain": 149760000, "maintain": "iot.r: compacted 0 partitions (0 \u2192 0 files, 0 rows, 0 duplicates removed, 0.0 MB read), dropped 0 partitions (0 files, 0 rows), refreshed 0 rollups (0 rows), expired 0 snapshots, deleted 0 objects in 0.00s \u2192 v52", "computed_again": 259200000, "seconds": 3.38}
+{"what": "killed", "build": "after", "part": 0.8, "way": "refresh", "done": 149760000, "computed_again": 109440000, "seconds": 1.51}
+{"what": "killed", "build": "after", "part": 0.8, "way": "maintain", "done": 149760000, "computed_again": 109440000, "seconds": 1.66}
+{"what": "limited", "limit": "2s", "runs": [2.26, 1.98], "seconds": 4.24, "commits": 12}
+{"what": "limited", "limit": "5s", "runs": [3.78], "seconds": 3.78, "commits": 10}
+{"what": "beside appends", "way": "create", "pause": 0, "error": null, "seconds": 5.38, "finished": true, "appends": 92, "slowest": 0.27, "median": 0.05, "commits": 9}
+{"what": "beside appends", "way": "create, and others don't wait", "pause": 0, "error": "Error: commit conflict: iot.hourly: gave up after 10 attempts", "seconds": 10.5, "finished": false, "appends": 42, "slowest": 0.47, "median": 0.24, "commits": 66}
+{"what": "beside appends", "way": "refresh", "pause": 0, "error": null, "seconds": 5.23, "finished": true, "appends": 94, "slowest": 0.27, "median": 0.05, "commits": 10}
+{"what": "beside appends", "way": "maintain", "pause": 0, "error": "iot.r: rollup iot.hourly was not refreshed: commit conflict: iot.hourly: gave up after 10 attempts\nError: 1 tables have rollups that were not refreshed", "seconds": 9.97, "finished": false, "appends": 42, "slowest": 0.44, "median": 0.22, "commits": 65}
+{"what": "beside appends", "way": "create", "pause": 1, "error": null, "seconds": 3.78, "finished": true, "appends": 4, "slowest": 0.07, "median": 0.05, "commits": 9}
+{"what": "beside appends", "way": "create, and others don't wait", "pause": 1, "error": null, "seconds": 10.08, "finished": true, "appends": 9, "slowest": 0.27, "median": 0.23, "commits": 19}
+{"what": "beside appends", "way": "refresh", "pause": 1, "error": null, "seconds": 3.81, "finished": true, "appends": 4, "slowest": 0.07, "median": 0.06, "commits": 10}
+{"what": "beside appends", "way": "maintain", "pause": 1, "error": null, "seconds": 7.52, "finished": true, "appends": 7, "slowest": 0.38, "median": 0.17, "commits": 15}

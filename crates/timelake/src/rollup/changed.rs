@@ -10,7 +10,7 @@ use iceberg::spec::{DataContentType, ManifestFile, ManifestStatus, SnapshotRef};
 use timelake_format::changed_rows::{ChangedRows, OldRows, Since, changed_times, oldest_left};
 use timelake_format::history::Commit;
 
-use super::{Definition, Found, Reflects, RollupFunction, partition_times, partitions};
+use super::{Definition, Found, Goal, Reflects, RollupFunction, partition_times, partitions};
 use crate::changes::Rewrite;
 use crate::error::Result;
 use crate::maintain::is_not_found;
@@ -295,6 +295,23 @@ pub(super) async fn outdated(
     }
     let deleted = merge(deleted.into_iter().filter_map(|time| whole_partitions(raw, &time)).collect());
     Ok(WhatChanged { buckets: times.map(|times| buckets_of(times, def.width)), by_series, deleted, dropped })
+}
+
+/// The partitions in which rows are known to have been deleted or overwritten that were in `raw` at the `goal` of a
+/// refresh of `rollup`, which has buckets with them. For one that counts as computed for nothing else yet.
+pub(super) async fn deleted_since(raw: &Table, rollup: &Table, goal: &Goal) -> Result<Ranges> {
+    let since = since(raw, rollup, Reflects::Snapshot { id: goal.id, sequence: goal.sequence });
+    let mut deleted = vec![];
+    for (id, rows) in &since.snapshots {
+        let Some(snapshot) = raw.metadata().snapshot_by_id(*id) else { continue };
+        let Some(mut files) = FilesOf::commit(raw, snapshot, *rows == OldRows::Removed).await? else { continue };
+        let is_deletion = *rows == OldRows::Removed && !can_be_retention(raw, snapshot, &files).await?;
+        files.without_dropped(if is_deletion { OldRows::Changed } else { *rows });
+        deleted.extend(files.times(OldRows::Changed).into_iter().flatten());
+    }
+    let expired = since.expired.into_iter().flatten();
+    deleted.extend(expired.map(|time| time.start.saturating_mul(1000)..time.end.saturating_mul(1000)));
+    Ok(merge(deleted.iter().filter_map(|time| whole_partitions(raw, time)).collect()))
 }
 
 /// The time of the partitions of `table` that `time` reaches into.

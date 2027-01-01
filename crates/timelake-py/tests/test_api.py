@@ -540,7 +540,8 @@ def test_rollups_from_sql(lake: timelake.Lake, table: timelake.Table) -> None:
         "SELECT device, time_bucket(INTERVAL '1 hour', time) AS hour, avg(value) AS mean, count(*) AS n "
         "FROM iot.readings GROUP BY device, hour"
     )
-    assert created.to_pylist() == [{"rollup": "iot.hourly", "rows": 4, "rows_skipped": 0}], "2 devices × 2 hours"
+    row = {"rollup": "iot.hourly", "rows": 4, "rows_skipped": 0, "more_to_refresh": False}
+    assert created.to_pylist() == [row], "2 devices × 2 hours"
     hourly = lake.sql("SELECT device, hour, mean, n FROM iot.hourly ORDER BY device, hour").to_pylist()
     expected = [(0, 30.5, 60), (0, 90.5, 60), (1, 30.5, 60), (1, 90.5, 60)]
     assert [(r["device"], r["mean"], r["n"]) for r in hourly] == expected
@@ -562,6 +563,26 @@ def test_rollups_from_sql(lake: timelake.Lake, table: timelake.Table) -> None:
     assert (report["rollups_refreshed"], report["rollup_rows"], report["rollup_rows_skipped"]) == (1, 2, 0)
     assert lake.sql("DROP MATERIALIZED ROLLUP iot.hourly").num_rows == 1
     assert lake.tables() == ["iot.readings"]
+
+
+def test_a_rollup_without_data_is_named_until_it_is_filled(lake: timelake.Lake, table: timelake.Table) -> None:
+    table.append(readings())
+    create = (
+        "CREATE MATERIALIZED ROLLUP IF NOT EXISTS iot.hourly AS "
+        "SELECT time_bucket(INTERVAL '1 hour', time) AS hour, count(*) AS n FROM iot.readings GROUP BY hour"
+    )
+    assert lake.sql(f"{create} WITH NO DATA").to_pylist()[0]["more_to_refresh"] is True
+    (unfinished,) = table.maintain(rollups=False)["rollups_unfinished"]
+    assert unfinished["rollup"] == "iot.hourly"
+    assert "left to maintenance" in unfinished["reason"]
+    (warning,) = table.info()["warnings"]
+    assert warning == f"rollup iot.hourly: {unfinished['reason']}"
+    assert table.maintain()["rollups_unfinished"] == []
+    assert lake.sql(create).to_pylist()[0]["more_to_refresh"] is False
+    daily = create.replace("hourly", "daily")
+    lake.sql(f"{daily} WITH NO DATA")
+    with pytest.raises(ValueError, match="another definition"):
+        lake.sql(daily.replace("1 hour", "1 day"))
 
 
 def test_a_rollup_that_cannot_be_refreshed(lake: timelake.Lake, table: timelake.Table) -> None:

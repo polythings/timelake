@@ -25,7 +25,7 @@ use super::*;
 use crate::commit::{Change, commit};
 use crate::storage::Uploads;
 use crate::testing::{
-    FaultyStore, Op, SameWeekday, answer, append_without_index, batch, change_metadata, faulty_lake, made_once,
+    AnotherToday, FaultyStore, Op, answer, append_without_index, batch, change_metadata, faulty_lake, made_once,
     no_maintenance, opts, reopen, schema,
 };
 use crate::{AppendOptions, MaintainOptions, MaintainReport, Session, TableOptions};
@@ -246,7 +246,7 @@ const EDITS: [Edit; 7] = [
 async fn buckets_lose_the_rows_that_another_program_deletes() {
     // How many rows are computed depends on whether the days are in one week or two. Here a week ends between the days 11
     // and 10.
-    let _today = SameWeekday::new(3);
+    let _today = AnotherToday::of_a_week(3);
     assert_eq!(days_ago(10).rem_euclid(7 * DAY), 0);
     for (i, edit) in EDITS.iter().enumerate() {
         let by_time = rows_computed_after(edit, RefreshBy::Time, false).await;
