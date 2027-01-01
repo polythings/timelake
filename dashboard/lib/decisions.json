@@ -700,5 +700,18 @@
     "summary": "The raw table lists a rollup before its first bucket is computed. Whatever stops the creation after that, the next maintenance goes on after the last step, queries use what is done, and retention keeps what is needed. `WITH NO DATA` leaves all of the computing to maintenance, whose runs can be limited by time or by values. `REFRESH` and the same `CREATE … IF NOT EXISTS` go on, too, and they also add a rollup that isn't in the list. Maintenance doesn't, since it can't tell a stopped `CREATE` from a stopped `DROP`: it names the rollup.",
     "specs": [27],
     "issues": [777, 679, 782]
+  },
+  {
+    "number": 80,
+    "slug": "0080-temporary-files-are-closed",
+    "title": "Temporary files of queries are closed between writing and reading",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2027-01-01",
+    "confidence": "high",
+    "rawData": "all",
+    "summary": "Temporary files are our own and are open only while they are written or read, and a query merges 256 of them at once at most. Neither is enough alone: with DataFusion's files all stay open, and without the limit a merge opens as many as it likes, or runs out of memory. Nothing measured got slower beyond noise. One partition took two to four times as long, and two still opened up to 934 files.",
+    "specs": [21, 27],
+    "issues": [785]
   }
 ]

@@ -120,6 +120,7 @@ missing.
 | 71 | [A version is never older than the one before it](0071-times-that-go-back.md) | Accepted | 2026-12-26 | High | In the repository |
 | 77 | [The limit of 64 open reads stays, though most of the 5 s it saved came after the answer](0077-open-reads-again.md) | Accepted | 2026-12-30 | High | In the repository |
 | 78 | [A rollup is listed before it is computed](0078-creations-that-stop.md) | Accepted | 2026-12-31 | High | In the repository |
+| 80 | [Temporary files of queries are closed between writing and reading](0080-temporary-files-are-closed.md) | Accepted | 2027-01-01 | High | In the repository |
 
 <!-- decisions:end -->
 
