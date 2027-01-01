@@ -24,6 +24,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 START = datetime(2026, 9, 7)  # a Monday
+TEMPORARY = os.environ.get("TMPDIR", "/tmp").rstrip("/") + "/"  # where queries write what the memory has no room for
 WIDTHS = {"1m": "1 minute", "5m": "5 minutes", "1h": "1 hour", "1d": "1 day"}
 # The series, the seconds between two readings of one, the days at first, and the partitions.
 CASES = {
@@ -91,7 +92,7 @@ def watch(pid: int, seen: dict[str, int]) -> None:
                     names.append(os.readlink(file))
         except OSError:
             return
-        spilled = [name for name in names if "datafusion-" in name]
+        spilled = [name for name in names if name.startswith(TEMPORARY)]
         seen["open"] = max(seen.get("open", 0), len(names))
         seen["spilled"] = max(seen.get("spilled", 0), len(spilled))
         time.sleep(0.01)
