@@ -17,5 +17,5 @@ it compares the rollup, and queries on the raw table, with the raw rows. Beside 
 - After a kill, the script waits for 5 minutes before `timelake maintain` goes on (`rollup-create-timeout`). That isn't in
   the seconds.
 
-**To repeat it:** `python creation.py.txt BEFORE AFTER FOLDER`, with two release builds of `timelake`, numpy, and PyArrow. The
+**To repeat it:** in this folder, `python creation.py.txt BEFORE AFTER FOLDER`, with two release builds of `timelake`, numpy, and PyArrow. The
 folder needs about 10 GB.

@@ -97,15 +97,16 @@ pub(crate) async fn go_on(raw: &Table, rollup: &Table, def: &Definition, with_da
             raw.name()
         )));
     }
-    add_to_list(raw, rollup, def, Limits::default()).await?;
+    let added = add_to_list(raw, rollup, def, Limits::default()).await?;
     let has_rows = has_rows(raw).await?;
     if !with_data || !has_rows {
-        return Ok(Refresh { more: has_rows, ..Refresh::default() });
+        return Ok(added.then(Refresh { more: has_rows && has_first_to_end(rollup), ..Refresh::default() }));
     }
-    match claim(lake, name, false).await? {
-        Some(run) => fill(lake, name, None, &run, Limits::default()).await,
-        None => Ok(Refresh { more: true, ..Refresh::default() }),
-    }
+    let filled = match claim(lake, name, false).await? {
+        Some(run) => fill(lake, name, None, &run, Limits::default()).await?,
+        None => Refresh { more: true, ..Refresh::default() },
+    };
+    Ok(added.then(filled))
 }
 
 /// Gives the first computation of rollup `name`, if that isn't finished, to a new run, whose name it returns. `None` if
@@ -130,33 +131,41 @@ pub(crate) async fn refresh_listed(lake: &Lake, name: &TableName, limits: Limits
     let rollup = lake.table(name).await?;
     let def = Definition::of(&rollup)?;
     let raw = lake.table(&def.source).await?;
-    if !is_listed(&raw, name) {
-        add_to_list(&lake.load(&def.source).await?, &lake.load(name).await?, &def, limits).await?;
-    }
+    let added = if is_listed(&raw, name) {
+        Refresh::default()
+    } else {
+        add_to_list(&lake.load(&def.source).await?, &lake.load(name).await?, &def, limits).await?
+    };
     if has_first_to_end(&rollup)
         && has_rows(&raw).await?
         && let Some(run) = claim(lake, name, true).await?
     {
-        return fill(lake, name, None, &run, limits).await;
+        return Ok(added.then(fill(lake, name, None, &run, limits).await?));
     }
-    refresh(lake, name, None, RollupRefresh::Always, None, limits).await
+    Ok(added.then(refresh(lake, name, None, RollupRefresh::Always, None, limits).await?))
 }
 
-/// Computes rollup `name` for the first time, as `run`, which has claimed it. If that fails, others needn't wait for it.
+/// Computes rollup `name` for the first time, as `run`, which has claimed it. If that isn't finished then, others needn't
+/// wait for it: after an error, at a limit, or if there are no rows any more.
 async fn fill(lake: &Lake, name: &TableName, raw: Option<&Table>, run: &str, limits: Limits) -> Result<Refresh> {
     let mut done = Refresh::default();
     let (mode, creation) = (RollupRefresh::Always, Creation::Own(run));
     let of = RefreshOf { lake, name, mode, search: None, limits, rows_at_once: ROWS_AT_ONCE, creation };
-    let Err(e) = of.run(raw, &mut done).await else { return Ok(done) };
-    release(lake, name, run).await;
-    Err(e)
+    let ended = of.run(raw, &mut done).await;
+    if ended.is_err() || done.more || done.committed.is_none() {
+        release(lake, name, run).await;
+    }
+    ended.map(|()| done)
 }
 
-/// Says that `run` no longer computes rollup `name`, after an error, so that others needn't wait. If that fails as well,
+/// Says that `run` no longer computes rollup `name`, if that isn't finished, so that others needn't wait. If that fails,
 /// they wait until it counts as stopped.
 async fn release(lake: &Lake, name: &TableName, run: &str) {
     if let Ok(rollup) = lake.load(name).await {
-        let own = |rollup: &Table| run_of(rollup).filter(|r| *r == run).map(|_| property::ROLLUP_CREATING.to_string());
+        let own = |rollup: &Table| {
+            let own = run_of(rollup).filter(|r| *r == run && has_first_to_end(rollup));
+            own.map(|_| property::ROLLUP_CREATING.to_string())
+        };
         let _ = update_properties(&rollup, |rollup| Ok((vec![], own(rollup).into_iter().collect()))).await;
     }
 }
@@ -188,20 +197,22 @@ async fn has_rows(raw: &Table) -> Result<bool> {
 }
 
 /// Adds `rollup` to the list of `raw`, its raw table, unless it is there. An error if it isn't one that `raw` can have.
-async fn add_to_list(raw: &Table, rollup: &Table, def: &Definition, limits: Limits) -> Result<()> {
+/// Returns what had to be computed before that.
+async fn add_to_list(raw: &Table, rollup: &Table, def: &Definition, limits: Limits) -> Result<Refresh> {
     let (lake, name) = (raw.lake(), rollup.name());
     if is_listed(raw, name) {
-        return Ok(());
+        return Ok(Refresh::default());
     }
+    let mut done = Refresh::default();
     let (mut raw, mut rollup) = (raw.clone(), rollup.clone());
     if is_unrecorded(&raw, &rollup) {
         // Rows can be gone that it has buckets of, and nothing would say so to queries once it is in the list.
         refreshable(def, &raw, &rollup)?;
-        refresh(lake, name, None, RollupRefresh::Always, None, limits).await?;
+        done = refresh(lake, name, None, RollupRefresh::Always, None, limits).await?;
         (raw, rollup) = (lake.load(raw.name()).await?, lake.load(name).await?);
     }
     list(&raw, &rollup, def).await?;
-    Ok(())
+    Ok(done)
 }
 
 /// Whether nothing tells what happened to rows that `rollup` has buckets of, since `raw` kept no record without a rollup.

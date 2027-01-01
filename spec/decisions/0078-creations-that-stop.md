@@ -79,7 +79,8 @@ tested, not measured (below).
 **Raw results and the script:**
 [`bench/results/experiments/2026-12-31/rollup-creation/`](../../bench/results/experiments/2026-12-31/rollup-creation/README.md).
 
-**To repeat it:** `python creation.py.txt BEFORE AFTER FOLDER`, with two release builds of the command line.
+**To repeat it:** in that folder, `python creation.py.txt BEFORE AFTER FOLDER`, with two release builds of the command
+line.
 
 ## Decision
 

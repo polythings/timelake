@@ -467,7 +467,8 @@ async fn a_rollup_is_not_computed_with_no_data() {
     run(&store, &create_rollup("r_hour", "1 hour")).await.unwrap();
     unlist(&store).await;
     let statement = format!("{} WITH NO DATA", if_not_exists("r_hour", "1 hour"));
-    run(&store.fork(), &statement).await.unwrap();
+    let done = run(&store.fork(), &statement).await.unwrap();
+    assert!(done.contains("false"), "it lacks nothing: {done}");
 
     // Another program deletes readings, and expires the snapshot that tells of it.
     change_rows(&store, |t, d| d == 2 && of_day(t, 11), &[]).await;
@@ -479,7 +480,33 @@ async fn a_rollup_is_not_computed_with_no_data() {
     assert!(e.contains("REFRESH MATERIALIZED ROLLUP iot.r_hour"), "{e}");
     assert_eq!(table(&store, "r_hour").await.version(), version);
     assert_eq!(named(&store, "r_hour").await.len(), 1);
-    run(&store, "REFRESH MATERIALIZED ROLLUP iot.r_hour").await.unwrap();
+    // Both say how many rows they computed for that.
+    for sql in ["REFRESH MATERIALIZED ROLLUP iot.r_hour", &if_not_exists("r_hour", "1 hour")] {
+        let store = store.fork();
+        let done = run(&store, sql).await.unwrap();
+        assert!(!done.contains("| iot.r_hour | 0 ") && done.contains("false"), "{done}");
+        check_buckets_of_hours(&store).await;
+    }
+}
+
+/// All rows are deleted before the list has the rollup, so the statement has nothing to compute. The next rows needn't
+/// wait for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_creation_without_rows_holds_up_nobody() {
+    let store = raw().await;
+    let version = table(&store, "r").await.version();
+    let mut held = store.hold(Op::Put, &format!("iot/r/metadata/v{}.metadata.json", version + 1));
+    let creates = tokio::spawn({
+        let store = Arc::clone(&store);
+        async move { run(&store, &create_rollup("r_hour", "1 hour")).await }
+    });
+    held.arrived().await;
+    change_rows(&store, |_, _| true, &[]).await;
+    held.release();
+    let done = creates.await.unwrap().unwrap();
+    assert!(done.contains("| iot.r_hour | 0 ") && done.contains("false"), "{done}");
+    assert!(!is_being_created(&table(&store, "r_hour").await));
+    table(&store, "r").await.append(&[days(&[0], 5, &[1])], AppendOptions::default()).await.unwrap();
     check_buckets_of_hours(&store).await;
 }
 

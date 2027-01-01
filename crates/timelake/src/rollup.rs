@@ -635,6 +635,13 @@ impl Refresh {
             self.recorded = Some(newer.after(self.recorded.take()));
         }
     }
+
+    /// Both of them, and [`Refresh::more`] of the later one.
+    fn then(mut self, next: Self) -> Self {
+        self.more = false;
+        self.add(next);
+        self
+    }
 }
 
 /// The rollup that a listed name of `raw` stands for, as `loaded`. `None` if there is no such table any more, or if it
