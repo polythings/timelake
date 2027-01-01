@@ -7,7 +7,8 @@ use futures::StreamExt;
 use timelake_format::maintain::MaintainOptions;
 
 use super::super::deleted_rows::{
-    HOUR, change_rows, check_buckets, created_now, expired_by_timelake, of_day, refresh_only, unused,
+    HOUR, Parent, change_rows, check_buckets, created_now, expired_by_others, expired_by_timelake, of_day,
+    refresh_only, unused,
 };
 use super::super::tests::{
     WIDTHS, before_retention, check_answers, create_rollup, days, days_ago, maintain, maintain_with, stored,
@@ -401,6 +402,30 @@ async fn others_leave_a_rollup_to_a_refresh() {
     check_buckets_of_hours(&store).await;
 }
 
+/// Another run takes the rollup over while a step of the `CREATE` is on its way, and has no step of its own yet. The
+/// `CREATE` ends after that step, and the rollup stays the other one's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_creation_ends_once_another_run_has_taken_over() {
+    let store = raw().await;
+    let mut held = store.hold(Op::Put, "iot/r_hour/metadata/v4");
+    let creates = tokio::spawn({
+        let store = Arc::clone(&store);
+        async move { run(&store, &create_rollup("r_hour", "1 hour")).await }
+    });
+    held.arrived().await;
+    let (lake, name) = (reopen(&store), "iot.r_hour".parse().unwrap());
+    let other = claim(&lake, &name, true).await.unwrap().unwrap();
+    held.release();
+    let done = creates.await.unwrap().unwrap();
+    assert!(done.contains("true"), "{done}");
+    let rollup = table(&store, "r_hour").await;
+    assert_eq!(run_of(&rollup), Some(other.as_str()));
+    assert!(is_being_created(&rollup));
+    check_answers(&store, "taken over").await;
+    fill(&in_steps(&store), &name, None, &other, Limits::default()).await.unwrap();
+    check_buckets_of_hours(&store).await;
+}
+
 async fn check_buckets_of_hours(store: &Arc<FaultyStore>) {
     crate::flush().await;
     assert_eq!(stored(store, "r_hour").await, created_now(store, "r_hour").await);
@@ -416,6 +441,45 @@ async fn others_go_on_at_once_after_an_error() {
     store.heal();
     assert!(!is_being_created(&table(&store, "r_hour").await));
     maintain(&store).await.unwrap();
+    check_buckets_of_hours(&store).await;
+}
+
+/// The same if the raw table can't list the rollup.
+#[tokio::test(flavor = "multi_thread")]
+async fn others_go_on_at_once_if_the_list_failed() {
+    let store = raw().await;
+    // The first version that the statement writes says that the record begins.
+    let version = table(&store, "r").await.version();
+    store.fail(Op::Put, &format!("iot/r/metadata/v{}.metadata.json", version + 1));
+    let failed = run(&store, &create_rollup("r_hour", "1 hour")).await;
+    store.heal();
+    failed.unwrap_err();
+    assert!(!is_being_created(&table(&store, "r_hour").await));
+    let done = run(&store, &if_not_exists("r_hour", "1 hour")).await.unwrap();
+    assert!(done.contains("false"), "{done}");
+    check_buckets_of_hours(&store).await;
+}
+
+/// `WITH NO DATA` computes nothing. If a rollup can't be added to the list without that, it says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollup_is_not_computed_with_no_data() {
+    let store = raw().await;
+    run(&store, &create_rollup("r_hour", "1 hour")).await.unwrap();
+    unlist(&store).await;
+    let statement = format!("{} WITH NO DATA", if_not_exists("r_hour", "1 hour"));
+    run(&store.fork(), &statement).await.unwrap();
+
+    // Another program deletes readings, and expires the snapshot that tells of it.
+    change_rows(&store, |t, d| d == 2 && of_day(t, 11), &[]).await;
+    table(&store, "r").await.append(&[days(&[0], 9, &[1])], no_maintenance()).await.unwrap();
+    crate::flush().await;
+    expired_by_others(&store, Parent::Named).await;
+    let version = table(&store, "r_hour").await.version();
+    let e = run(&store, &statement).await.unwrap_err().to_string();
+    assert!(e.contains("REFRESH MATERIALIZED ROLLUP iot.r_hour"), "{e}");
+    assert_eq!(table(&store, "r_hour").await.version(), version);
+    assert_eq!(named(&store, "r_hour").await.len(), 1);
+    run(&store, "REFRESH MATERIALIZED ROLLUP iot.r_hour").await.unwrap();
     check_buckets_of_hours(&store).await;
 }
 

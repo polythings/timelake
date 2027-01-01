@@ -11,8 +11,8 @@ use super::rewritten::rewrite_with;
 use super::tests::{after_rollback, before_retention, check_answers, create_rollup, days, days_ago, maintain, stored};
 use super::*;
 use crate::testing::{
-    Cut, FaultyStore, Op, answer, batch, change_metadata, each_way, faulty_lake, half_of_the_cores, no_maintenance,
-    opts, reopen, schema,
+    AnotherToday, Cut, FaultyStore, Op, answer, batch, change_metadata, each_way, faulty_lake, half_of_the_cores,
+    no_maintenance, opts, reopen, schema,
 };
 use crate::{MaintainOptions, Session, TableOptions};
 
@@ -218,6 +218,8 @@ async fn a_compaction_during_a_refresh_costs_no_computation() {
 /// rollup has all of it, so the second one commits nothing.
 #[tokio::test]
 async fn a_refresh_looks_again_once_it_is_its_turn() {
+    // In one month, or the small files of the older one are compacted, which is one more commit.
+    let _today = AnotherToday::fixed();
     let (store, _) = behind().await;
     let lake = reopen(&store);
     let refresh = || {

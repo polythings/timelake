@@ -74,10 +74,12 @@ impl Table {
         match table.run(opts, started, report).await {
             Ok((table, mut report)) => {
                 report.rollups_unfinished = unfinished(&table).await;
+                report.duration = started.elapsed();
                 Ok((table, report))
             }
             Err(Error::RollupNotRefreshed { message, mut report, cause }) => {
                 report.rollups_unfinished = unfinished(&table).await;
+                report.duration = started.elapsed();
                 Err(Error::RollupNotRefreshed { message, report, cause })
             }
             Err(e) => Err(e),

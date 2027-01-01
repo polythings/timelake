@@ -15,7 +15,7 @@ use super::tests::{days_ago, maintain_with};
 use super::*;
 use crate::commit::{Change, commit};
 use crate::storage::Uploads;
-use crate::testing::{FaultyStore, Op, answer, faulty_lake, half_of_the_cores, no_maintenance, reopen};
+use crate::testing::{AnotherToday, FaultyStore, Op, answer, faulty_lake, half_of_the_cores, no_maintenance, reopen};
 use crate::{MaintainOptions, OnConflict, Session, TableOptions};
 
 /// Name, bucket, and keys: all of the key, a part of it that can be null, and none.
@@ -600,6 +600,8 @@ async fn a_load_counts_as_a_change_of_its_series() {
 /// it looks again.
 #[tokio::test]
 async fn what_was_compared_holds_after_a_compaction_and_not_after_a_refresh() {
+    // In one month, or its files are in two partitions, and there is nothing to compact.
+    let _today = AnotherToday::fixed();
     for (skip, other_refresh) in [("false", false), ("true", false), ("false", true), ("true", true)] {
         let store = twenty_devices().await;
         set(&store, "rollup-refresh-by", "series").await;

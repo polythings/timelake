@@ -605,7 +605,14 @@ pub(crate) struct Refresh {
 }
 
 impl Refresh {
-    /// Adds what a step committed.
+    /// Adds what a step wrote and committed.
+    fn wrote(&mut self, step: write::Written) {
+        self.rows += step.rows;
+        self.by_series += step.by_series;
+        self.replaced |= step.replaced;
+        self.committed(step.committed);
+    }
+
     fn committed(&mut self, next: Option<(Table, Appended)>) {
         let Some((table, mut appended)) = next else { return };
         if let Some((_, earlier)) = self.committed.take() {
@@ -916,6 +923,13 @@ impl Creation<'_> {
         };
         to_others && is_being_created(rollup)
     }
+
+    /// The same. If this refresh is a statement that creates it, `done` says then that the rollup lacks buckets.
+    fn ends_at(self, rollup: &Table, done: &mut Refresh) -> bool {
+        let leaves = self.leaves(rollup);
+        done.more |= leaves && matches!(self, Self::Own(_));
+        leaves
+    }
 }
 
 /// A refresh of rollup `name`.
@@ -1001,8 +1015,7 @@ impl RefreshOf<'_> {
     ) -> Result<End> {
         let Self { lake, name, mode, search, limits, rows_at_once, creation } = self;
         let mut rollup = lake.load(name).await?;
-        if creation.leaves(&rollup) {
-            done.more = matches!(creation, Creation::Own(_));
+        if creation.ends_at(&rollup, done) {
             return Ok(End::Done);
         }
         if mode == RollupRefresh::Due {
@@ -1088,10 +1101,7 @@ impl RefreshOf<'_> {
                 done.lost += written.rows;
                 return Ok(End::Lost { steps: n });
             }
-            done.rows += written.rows;
-            done.by_series += written.by_series;
-            done.replaced |= written.replaced;
-            done.committed(written.committed);
+            done.wrote(written);
             n += 1;
             if step.is_last {
                 // What it leaves out counts once, with the commit that says so.
@@ -1101,6 +1111,9 @@ impl RefreshOf<'_> {
             rollup = lake.load(name).await?;
             if Reflects::of(&rollup) != Some(step.buckets.reflects) || noted(&rollup) != Some(step.buckets.progress) {
                 return Ok(End::Lost { steps: n });
+            }
+            if creation.ends_at(&rollup, done) {
+                return Ok(End::Done);
             }
         }
     }

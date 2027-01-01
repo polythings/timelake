@@ -50,10 +50,12 @@ Computing a rollup for years of readings can take longer than a process may run.
 
 ```bash
 timelake sql "CREATE MATERIALIZED ROLLUP IF NOT EXISTS iot.readings_1h AS SELECT … WITH (retention = '2y') WITH NO DATA"
-timelake maintain iot.readings --max-refresh-time 5m    # again and again, until it doesn't say "more to refresh"
+timelake maintain iot.readings --max-refresh-time 5m    # again and again, until it says neither "more to refresh" nor "isn't finished"
 ```
 
 Each run takes some [steps](#steps), the newest buckets first, and the next one goes on there. Appends to the raw table do a part of it, too, within [their limit](#after-a-load). Queries on the raw table use the buckets that are done, and read its rows for the others. A query on the rollup table itself only sees what is done.
+
+If it says "isn't finished" without "more to refresh", a `CREATE` or `REFRESH` is computing the rollup, or was stopped a short time ago. Maintenance goes on with it [5 minutes after its last commit](#a-creation-that-was-stopped), and `REFRESH` at once.
 
 If a process can run for as long as it takes, `REFRESH MATERIALIZED ROLLUP` is faster beside a program that appends all the time: the maintenance after the appends leaves the rollup to it. `timelake maintain` and the appends compute the same steps, and the slower one of them throws its work away. With several appends a second, `timelake maintain` can [give up](https://github.com/polythings/timelake/issues/782) with a `commit conflict`. The appends still go on with the rollup.
 
@@ -72,7 +74,7 @@ Until it is finished, the rollup is named with the reason:
 - by `timelake maintain`, as `rollup iot.readings_1h isn't finished: …`, and in Python's report as `rollups_unfinished`,
 - in the warnings of `timelake info` on the raw table and on the rollup.
 
-A `CREATE` that was stopped between its first two commits, or by Timelake 0.7.0 or older, leaves a rollup that the raw table doesn't know of. No query on the raw table uses it, and maintenance of the raw table doesn't refresh or name it. `timelake maintain` for all tables names it, and so does `timelake info` on the rollup. `REFRESH`, or the same `CREATE` with `IF NOT EXISTS`, adds it to the raw table and finishes it. Maintenance doesn't do that on its own, because a `DROP` that was stopped can leave the same.
+A `CREATE` that was stopped between its first two commits, or by Timelake 0.7.0 or older, leaves a rollup that the raw table doesn't know of. No query on the raw table uses it, and maintenance of the raw table doesn't refresh or name it. `timelake maintain` for all tables names it, and so does `timelake info` on the rollup. `REFRESH`, or the same `CREATE` with `IF NOT EXISTS`, adds it to the raw table and finishes it. With `WITH NO DATA`, `CREATE` only adds it, and fails if it would have to compute buckets again for that. Maintenance doesn't do that on its own, because a `DROP` that was stopped can leave the same.
 
 Timelake 0.7.0 and older can read and append to a table with an unfinished rollup, and their queries read the raw rows until it is finished. But an append by them doesn't know of steps, and computes the whole rollup at once. Update all writers before you create a rollup over a long history.
 

@@ -66,7 +66,11 @@ pub(crate) async fn create(raw: &Table, new: New<'_>) -> Result<Refresh> {
             lake.drop_table(name).await?;
             return Err(e);
         }
-        raw => raw?,
+        Err(e) => {
+            release(lake, name, &run).await;
+            return Err(e);
+        }
+        Ok(raw) => raw,
     };
     if with_data {
         return fill(lake, name, Some(&raw), &run, Limits::default()).await;
@@ -85,6 +89,14 @@ pub(crate) async fn go_on(raw: &Table, rollup: &Table, def: &Definition, with_da
         )));
     }
     let lake = raw.lake();
+    if !with_data && !is_listed(raw, name) && is_unrecorded(raw, rollup) {
+        return Err(Error::invalid(format!(
+            "rollup {name} can't be added to the rollups of {} WITH NO DATA: it has buckets, and nothing tells which rows \
+             were deleted or dropped since, so they have to be computed again first. Run REFRESH MATERIALIZED ROLLUP \
+             {name}, or DROP MATERIALIZED ROLLUP {name} and then this statement",
+            raw.name()
+        )));
+    }
     add_to_list(raw, rollup, def, Limits::default()).await?;
     let has_rows = has_rows(raw).await?;
     if !with_data || !has_rows {
@@ -136,12 +148,17 @@ async fn fill(lake: &Lake, name: &TableName, raw: Option<&Table>, run: &str, lim
     let (mode, creation) = (RollupRefresh::Always, Creation::Own(run));
     let of = RefreshOf { lake, name, mode, search: None, limits, rows_at_once: ROWS_AT_ONCE, creation };
     let Err(e) = of.run(raw, &mut done).await else { return Ok(done) };
+    release(lake, name, run).await;
+    Err(e)
+}
+
+/// Says that `run` no longer computes rollup `name`, after an error, so that others needn't wait. If that fails as well,
+/// they wait until it counts as stopped.
+async fn release(lake: &Lake, name: &TableName, run: &str) {
     if let Ok(rollup) = lake.load(name).await {
         let own = |rollup: &Table| run_of(rollup).filter(|r| *r == run).map(|_| property::ROLLUP_CREATING.to_string());
-        // Otherwise, they wait until it counts as stopped.
         let _ = update_properties(&rollup, |rollup| Ok((vec![], own(rollup).into_iter().collect()))).await;
     }
-    Err(e)
 }
 
 /// The run that began to compute `rollup`, or went on with that.
@@ -300,7 +317,11 @@ pub(crate) async fn unfinished(table: &Table) -> Vec<UnfinishedRollup> {
     let named = |rollup: &TableName, reason| UnfinishedRollup { rollup: rollup.to_string(), reason };
     let own = async {
         let source = Definition::source(table).ok()?;
-        let raw = table.lake().load(&source).await.ok()?;
+        let mut raw = table.lake().table(&source).await.ok()?;
+        if !is_listed(&raw, table.name()) {
+            // It can have been listed since this process looked last.
+            raw = table.lake().load(&source).await.ok()?;
+        }
         Some(named(table.name(), unlisted(&raw, table)?))
     };
     let listed = names(table).map(|name| async move {

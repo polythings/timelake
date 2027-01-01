@@ -86,13 +86,15 @@ leaves a rollup like any other that lacks rows: maintenance goes on with it, ret
 lacks, and queries use the buckets that are done.
 - **`WITH NO DATA`** ends after the second commit. Maintenance computes the rollup then, with the limits of its caller, and
   appends do within theirs. The statement's result says in `more_to_refresh` whether the rollup lacks buckets.
-- **One process computes it.** `CREATE`, and `REFRESH` if it goes on with a first computation, put a name of their run into the rollup's property `timelake.rollup-creating`.
-  Maintenance and other `CREATE` statements leave the rollup alone while its first computation isn't finished and its last
-  commit is younger than `timelake.rollup-create-timeout` (5 minutes, `0s` for not at all, `off` for always).
-  `REFRESH` doesn't wait. Another statement that goes on puts its own name there, and the first one ends at its next step
-  if it was alive. Maintenance that goes on removes the name. If the first computation fails with an error, the name goes at once.
-  Once it is finished, the name means nothing, so that nobody needs a commit to remove it. This only saves work:
-  a step is committed on the note that it began with, so two processes can't mix up their buckets.
+- **One process computes it.** `CREATE`, and `REFRESH` if it goes on with a first computation, put a name of their run
+  into the rollup's property `timelake.rollup-creating`. Maintenance and other `CREATE` statements leave the rollup alone
+  while its first computation isn't finished and its last commit is younger than `timelake.rollup-create-timeout`
+  (5 minutes, `0s` for not at all, `off` for always). `REFRESH` doesn't wait. Another statement that goes on puts its own
+  name there, and the first one ends at its next step if it was alive. Maintenance that goes on removes the name. If the
+  statement fails with an error, it tries to take its name out. If that fails, too, as when the store doesn't answer,
+  others wait for the timeout, and with `off` until a `REFRESH`. Once the rollup is finished, the name means nothing, so
+  that nobody needs a commit to remove it. This only saves work: a step is committed on the note that it began with, so
+  two processes can't mix up their buckets.
 - **The same statement again** with `IF NOT EXISTS` goes on with a rollup whose creation isn't finished. It compares the
   definitions first, and fails if they differ. With a finished rollup, it does nothing, whatever its definition.
 - **A rollup that the raw table doesn't list** is left by a `CREATE` that stopped after its first commit, by one of 0.7.0
@@ -101,7 +103,7 @@ lacks, and queries use the buckets that are done.
   a rollup from 0.7.0, by the raw snapshot that it reflects.
   - Without a rollup, the raw table may have kept no record of rows that were deleted or dropped. If anything after the
     snapshot that the rollup reflects is unknown, it is refreshed first, which computes all of it again, and added to
-    the list then.
+    the list then. `CREATE … WITH NO DATA` computes nothing, so it fails then, and says what to do.
 - **What names it:** the maintenance report (`rollups_unfinished`: the rollup and the reason) for the raw table's rollups
   and for the table itself, the warnings of `info`, the error of a `CREATE` without `IF NOT EXISTS`, and
   `unused_rollups` in `EXPLAIN` while it has no bucket.

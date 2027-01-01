@@ -52,7 +52,7 @@ first computation takes about 6 steps.
 | The whole `CREATE`, s (3 runs) | 2.50, 2.52, 2.54 | 2.51, 2.55, 2.55 |
 | Versions of the rollup's table that it makes | 9 | 9 |
 | **Killed after 50% of that time:** rows that are in the rollup | 100 million | 100 million |
-| Rows after the same statement with `IF NOT EXISTS`, and `timelake maintain` | 100 million | all |
+| Rows after `timelake maintain` | 100 million, also after the same statement with `IF NOT EXISTS` | all, once 5 minutes have passed |
 | To finish it: what to run | `DROP` and `CREATE` | `REFRESH`, or only maintenance |
 | To finish it: rows computed | 259 million | 159 million |
 | **Killed after 80%:** rows computed to finish it | 259 million | 109 million |
@@ -72,13 +72,14 @@ run.
 Those that fail lost 10 steps in a row to the appends, whose steps are smaller and so always finished first. The appends went on
 with the rollup.
 
-**All answers were right:** after each run, the rollup and the queries on the raw table had the counts, sums, and maximums
-of the raw rows.
+**All answers were right** once the rollup was finished: it and the queries on the raw table had the counts, sums, and
+maximums of the raw rows. Beside appends, that was after one more `timelake maintain`. The answers in the middle are
+tested, not measured (below).
 
 **Raw results and the script:**
 [`bench/results/experiments/2026-12-31/rollup-creation/`](../../bench/results/experiments/2026-12-31/rollup-creation/README.md).
 
-**To repeat it:** `python creation.py BEFORE AFTER FOLDER`, with two release builds of the command line.
+**To repeat it:** `python creation.py.txt BEFORE AFTER FOLDER`, with two release builds of the command line.
 
 ## Decision
 

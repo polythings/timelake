@@ -182,24 +182,28 @@ def main() -> None:
             lake = copy("beside")
             if before:
                 sql("after", lake, create(end=before))
-            stop, appends = threading.Event(), []
+            stop, appends, failed = threading.Event(), [], []
 
-            def append(lake: Path, stop: threading.Event, appends: list[float], pause: int) -> None:
+            def append(lake: Path, stop: threading.Event, appends: list[float], failed: list[str], pause: int) -> None:
                 one = work / "one.parquet"
-                while not stop.is_set():
-                    minute = len(appends)
-                    pq.write_table(readings(DAYS, range(minute, minute + 1), minute), one)
-                    _, took = run("after", lake, "append", "iot.r", str(one))
-                    appends.append(took)
-                    time.sleep(pause)
+                try:
+                    while not stop.is_set():
+                        minute = len(appends)
+                        pq.write_table(readings(DAYS, range(minute, minute + 1), minute), one)
+                        _, took = run("after", lake, "append", "iot.r", str(one))
+                        appends.append(took)
+                        time.sleep(pause)
+                except (Exception, SystemExit) as e:  # the end of a thread shows nothing of it
+                    failed.append(repr(e))
 
-            writer = threading.Thread(target=append, args=(lake, stop, appends, pause))
+            writer = threading.Thread(target=append, args=(lake, stop, appends, failed, pause))
             writer.start()
             begun = time.monotonic()
             done = subprocess.run(cli("after", lake, *command), capture_output=True, text=True)
             took = time.monotonic() - begun
             stop.set()
             writer.join()
+            assert not failed, failed
             out, _ = run("after", lake, "maintain", "iot.r", "--no-rollups")
             say(
                 what="beside appends",
