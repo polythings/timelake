@@ -36,6 +36,16 @@ class ArrowStreamExportable(Protocol):
         ...
 
 
+class UnfinishedRollup(TypedDict):
+    """A rollup whose creation isn't finished: its raw table doesn't list it, or it lacks buckets.
+
+    ``reason`` says what it lacks, and how to go on.
+    """
+
+    rollup: str
+    reason: str
+
+
 class MaintainReport(TypedDict):
     """What a maintenance run did: the fields of the Rust ``MaintainReport``, as in the TypeScript client.
 
@@ -52,6 +62,7 @@ class MaintainReport(TypedDict):
     count too once compaction has merged both. ``rows_lost`` counts rows computed for nothing, because another
     process finished the same refresh first. ``more_to_refresh`` says that the run reached a limit before all rollups
     had all rows (``inline-maintenance-values``, for maintenance after an append).
+    ``rollups_unfinished`` names the rollups whose creation isn't finished, and why.
     ``objects_waiting`` counts files of expired snapshots that stay for
     running queries until ``expired-file-retention`` has passed; a later run deletes them. ``objects_kept`` counts files
     that were due for deletion but stay because the newest version uses them: listed by an expiry that was cut short or
@@ -82,6 +93,7 @@ class MaintainReport(TypedDict):
     rollup_rows_skipped: int
     rows_lost: int
     more_to_refresh: bool
+    rollups_unfinished: list[UnfinishedRollup]
     index_built: bool
     index_bytes_read: int
     snapshots_expired: int
@@ -284,7 +296,8 @@ class RollupInfo(TypedDict):
     them, or can have. ``problem`` says why no query uses the rollup. The next refresh mends it if another program
     deleted or overwrote rows of the raw table, or that was rolled back. It can't if another program renamed or replaced
     a column that the rollup is made from, or one of its own, or wrote to the rollup so that nothing tells which buckets
-    it has to keep, or if the raw table can't be read.
+    it has to keep, or if the raw table can't be read. If the raw table doesn't list the rollup, since its creation or
+    its removal was stopped, ``problem`` says how to go on.
     """
 
     source: str

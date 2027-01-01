@@ -101,10 +101,13 @@ async fn each_rollup_gets_a_turn() {
         (report.rollups_refreshed, now)
     };
     assert_eq!(run().await, (1, vec![Some(8), None, None]));
-    // Days come from the hours that are done, which have more values here than the few readings.
-    assert_eq!(run().await, (2, vec![Some(10), Some(5), None]));
+    // Days come from the hours that are done, which have more values here than the few readings. How many is estimated by
+    // their files, and those have a month each. So it depends on the day of the month how far this comes.
+    let (refreshed, second) = run().await;
+    assert!(refreshed == 2 && second[0] == Some(10) && matches!(second[1], Some(5 | 6)), "{second:?}");
+    assert_eq!(second[2], None);
     let (refreshed, now) = run().await;
-    assert!(refreshed == 1 && now[..2] == [Some(10), Some(5)] && now[2].is_some_and(|back_to| back_to < 13), "{now:?}");
+    assert!(refreshed == 1 && now[..2] == second[..2] && now[2].is_some_and(|back_to| back_to < 13), "{now:?}");
 }
 
 /// No bucket is computed twice, except for those that got rows meanwhile.
@@ -278,7 +281,8 @@ async fn the_steps_before_one_that_fails_count() {
     check_answers(&store, "a failed step").await;
 
     // The limit is for four days. The version that says that there are steps gets through, and so do two days, but no
-    // commit after them. What is left is less than a day of the hours that the next rollup reads.
+    // commit after them. What is left is less than three days of the hours that the next rollup reads, and less than one in
+    // most of a month: that goes by their files, which have a month each.
     let store = loaded().await;
     let begun = table(&store, "r_hour").await.version();
     store.fail(Op::Put, &format!("iot/r_hour/metadata/v{}.metadata.json", begun + 4));
@@ -289,7 +293,7 @@ async fn the_steps_before_one_that_fails_count() {
     store.heal();
     assert_eq!(done.failed.len(), 1, "{:?}", done.failed);
     assert_eq!(back_to(&store, "r_hour").await, Some(6), "{done:?}");
-    assert!(done.more && done.rows == 6, "{done:?}");
+    assert!(done.more && (6..=12).contains(&done.rows), "{done:?}");
     check_answers(&store, "a failed commit").await;
 }
 

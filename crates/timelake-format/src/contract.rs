@@ -284,6 +284,9 @@ pub struct Contract {
     pub rollup_refresh_by: RefreshBy,
     /// For a rollup: a refresh compares what it computes with what is stored, and writes only the rows that differ.
     pub rollup_skip_equal_rows: bool,
+    /// For a rollup: how long the statement that creates it can go without a commit before others go on with it (`None`:
+    /// they never do).
+    pub rollup_create_timeout: Option<Duration>,
     /// The Timelake reader uses a table version it loaded or checked for this long before
     /// checking for a newer one.
     pub version_check_interval: Duration,
@@ -315,6 +318,7 @@ impl Contract {
     const DEFAULT_HEAD_INLINE_BYTES: u64 = 1 << 20;
     const DEFAULT_HEAD_READ_BYTES: u64 = 4 << 20;
     const DEFAULT_ROLLUP_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+    const DEFAULT_ROLLUP_CREATE_TIMEOUT: Duration = Duration::from_mins(5);
     const DEFAULT_VERSION_CHECK_INTERVAL: Duration = Duration::from_secs(1);
     const DEFAULT_COMMIT_TIMEOUT: Duration = Duration::from_mins(1);
 
@@ -377,6 +381,8 @@ impl Contract {
                 .duration_or_off(property::ROLLUP_REFRESH_INTERVAL, Self::DEFAULT_ROLLUP_REFRESH_INTERVAL)?,
             rollup_refresh_by: p.choice(property::ROLLUP_REFRESH_BY, RefreshBy::Auto)?,
             rollup_skip_equal_rows: p.flag(property::ROLLUP_SKIP_EQUAL_ROWS, false)?,
+            rollup_create_timeout: p
+                .duration_or_off(property::ROLLUP_CREATE_TIMEOUT, Self::DEFAULT_ROLLUP_CREATE_TIMEOUT)?,
             version_check_interval: p
                 .duration(property::VERSION_CHECK_INTERVAL)?
                 .unwrap_or(Self::DEFAULT_VERSION_CHECK_INTERVAL),

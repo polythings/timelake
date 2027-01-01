@@ -6,14 +6,14 @@ status: done
 updated: 2026-12-31
 versions: [0.5.0, 0.7.0, unreleased]
 related: [12, 28, 30, 31]
-issues: [15, 136, 616, 638, 679, 763]
+issues: [15, 136, 616, 638, 679, 763, 777]
 ---
 
 # 27. Materialized rollups
 
 **Done** · updated 2026-12-31 · versions 0.5.0, 0.7.0, unreleased · milestones: [Time-series SQL](milestones/time-series-sql.md), [Millions of series](milestones/millions-of-series.md)
 · related: [spec 12](0012-late-data-and-dedup.md), [spec 28](0028-function-library.md), [spec 30](0030-signal-aggregates.md), [spec 31](0031-m4.md)
-· decision records: [A rollup that another program rewrote is out of use until it is created again](decisions/0021-rollup-out-of-use.md), [New rows can land in objects before they are committed, off by default](decisions/0041-landing-objects.md), [A refresh computes only the series that changed](decisions/0049-refresh-by-series.md), [A long refresh is saved in steps, and its memory is limited by query](decisions/0067-refreshes-in-steps.md)
+· decision records: [A rollup that another program rewrote is out of use until it is created again](decisions/0021-rollup-out-of-use.md), [New rows can land in objects before they are committed, off by default](decisions/0041-landing-objects.md), [A refresh computes only the series that changed](decisions/0049-refresh-by-series.md), [A long refresh is saved in steps, and its memory is limited by query](decisions/0067-refreshes-in-steps.md), [A rollup is listed before it is computed](decisions/0078-creations-that-stop.md)
 
 ## Summary
 
@@ -54,7 +54,8 @@ SELECT device, time_bucket(INTERVAL '1 minute', time) AS bucket,
        avg(value) AS avg_value, min(value) AS min_value, max(value) AS max_value, count(*) AS n
 FROM iot.readings
 GROUP BY device, bucket
-[WITH (retention = '2y', chunk_interval = 'month', refresh_interval = '5m')];
+[WITH (retention = '2y', chunk_interval = 'month', refresh_interval = '5m')]
+[WITH [NO] DATA];
 
 REFRESH MATERIALIZED ROLLUP iot.readings_1m;   -- bring it up to date now
 DROP MATERIALIZED ROLLUP [IF EXISTS] iot.readings_1m;
@@ -78,6 +79,34 @@ since when (both below). The raw table lists its rollups in `timelake.rollups`. 
 its summary the raw table snapshot it reflects: `timelake.rollup-source-snapshot` and `timelake.rollup-source-sequence`
 (that snapshot's sequence number), carried forward by the rollup's own compaction. No format change: older Timelake
 versions read a rollup as a plain table and don't refresh it.
+
+**Creation** (#777, [decision 78](decisions/0078-creations-that-stop.md)). `CREATE` makes the rollup's table, adds it to
+the raw table's list, and then computes it in the steps of a refresh. So from the second commit on, whatever stops it
+leaves a rollup like any other that lacks rows: maintenance goes on with it, retention keeps the partitions that it
+lacks, and queries use the buckets that are done.
+- **`WITH NO DATA`** ends after the second commit. Maintenance computes the rollup then, with the limits of its caller, and
+  appends do within theirs. The statement's result says in `more_to_refresh` whether the rollup lacks buckets.
+- **One process computes it.** `CREATE`, and `REFRESH` if it goes on with a first computation, put a name of their run into the rollup's property `timelake.rollup-creating`.
+  Maintenance and other `CREATE` statements leave the rollup alone while its first computation isn't finished and its last
+  commit is younger than `timelake.rollup-create-timeout` (5 minutes, `0s` for not at all, `off` for always).
+  `REFRESH` doesn't wait. Another statement that goes on puts its own name there, and the first one ends at its next step
+  if it was alive. Maintenance that goes on removes the name. If the first computation fails with an error, the name goes at once.
+  Once it is finished, the name means nothing, so that nobody needs a commit to remove it. This only saves work:
+  a step is committed on the note that it began with, so two processes can't mix up their buckets.
+- **The same statement again** with `IF NOT EXISTS` goes on with a rollup whose creation isn't finished. It compares the
+  definitions first, and fails if they differ. With a finished rollup, it does nothing, whatever its definition.
+- **A rollup that the raw table doesn't list** is left by a `CREATE` that stopped after its first commit, by one of 0.7.0
+  or older that stopped anywhere, and by a `DROP` that stopped halfway. Nothing tells these apart, so maintenance only
+  names it. `REFRESH` and `CREATE … IF NOT EXISTS` add it to the list, if it is one of this raw table: by the table's UUID, or, for
+  a rollup from 0.7.0, by the raw snapshot that it reflects.
+  - Without a rollup, the raw table may have kept no record of rows that were deleted or dropped. If anything after the
+    snapshot that the rollup reflects is unknown, it is refreshed first, which computes all of it again, and added to
+    the list then.
+- **What names it:** the maintenance report (`rollups_unfinished`: the rollup and the reason) for the raw table's rollups
+  and for the table itself, the warnings of `info`, the error of a `CREATE` without `IF NOT EXISTS`, and
+  `unused_rollups` in `EXPLAIN` while it has no bucket.
+- **0.7.0 and older** find a rollup in the list that reflects nothing, or is empty. They don't use it in queries, and
+  their next refresh computes all of it, in one go.
 
 **Refresh.** A refresh computes the series that changed, in the buckets in which they did (#638,
 [why](decisions/0049-refresh-by-series.md)). `crates/timelake/src/changes.rs` holds such changes, and `changes/find.rs`
@@ -534,8 +563,8 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
   - A rollback to a snapshot that an earlier one took out brings that and its ancestors back, so their numbers go from
     the record. For ancestors that have expired this can't be told, and they stay: a rollup that reflects one is
     computed again without need, but for the buckets from before `timelake.dropped-before`.
-  - It is written whether or not the table lists rollups. A rollup being created reflects a snapshot from the start, and
-    is listed when it is complete. With a condition, a rollback and an expiry in between would leave no trace.
+  - It is written whether or not the table lists rollups. One that isn't in the list, since its creation was stopped, can
+    be added later. With a condition, a rollback and an expiry in between would leave no trace.
   - A rollback adds a few bytes. Ranges that meet become one; none is ever dropped, since expiry would need a request
     for each rollup to know what they reflect.
   - Not covered: a rollback and the expiry after it that are both by other programs or older releases.
@@ -661,3 +690,5 @@ against 1.9 s, gaps over 30 days 0.24 s against 1.2 s. The counts come from both
   limit (#679).
 - 2026-12-31: a delete that doesn't say who made it only counts as a retention of 0.7.0 if that could have made it.
   Before, corrections of earlier days were lost with it (#763).
+- 2026-12-31: the raw table lists a rollup before it is computed, so a creation that was stopped is finished by the next
+  refresh, and is named until then. `WITH NO DATA` leaves the computing to maintenance (#777).

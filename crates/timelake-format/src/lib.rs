@@ -205,6 +205,9 @@ pub mod property {
     /// [`crate::summary::ROLLUP_PROGRESS`] then, a program without it has committed, and the rollup can have rows of any
     /// version of the raw table after the one that it reflects.
     pub const ROLLUP_IN_PARTS: &str = "timelake.rollup-in-parts";
+    /// On a rollup: the run of `CREATE` or `REFRESH MATERIALIZED ROLLUP` that computes it for the first time. Others
+    /// leave that to it until it hasn't committed for [`ROLLUP_CREATE_TIMEOUT`].
+    pub const ROLLUP_CREATING: &str = "timelake.rollup-creating";
     /// On a rollup: the UUID of its raw table, which another table with the same name hasn't.
     pub const ROLLUP_SOURCE_UUID: &str = "timelake.rollup-source-uuid";
     /// On a rollup: inline maintenance of the raw table refreshes the rollup once its last refresh
@@ -214,6 +217,8 @@ pub mod property {
     pub const ROLLUP_REFRESH_BY: &str = "timelake.rollup-refresh-by";
     /// Rollups: a refresh doesn't write the rows that are stored already.
     pub const ROLLUP_SKIP_EQUAL_ROWS: &str = "timelake.rollup-skip-equal-rows";
+    /// Rollups: how long the statement that creates it can go without a commit before others take it for stopped, or `off`.
+    pub const ROLLUP_CREATE_TIMEOUT: &str = "timelake.rollup-create-timeout";
     /// How long the Timelake reader uses a table version without checking for a newer one.
     pub const VERSION_CHECK_INTERVAL: &str = "timelake.version-check-interval";
     /// How long a commit keeps trying while other writers commit first.

@@ -138,4 +138,5 @@ export const DECISION_PAGES: Record<string, () => Promise<{ default: MDXContent 
   "0070-rules-around-join-faults": () => import("@spec/decisions/0070-rules-around-join-faults.md"),
   "0071-times-that-go-back": () => import("@spec/decisions/0071-times-that-go-back.md"),
   "0077-open-reads-again": () => import("@spec/decisions/0077-open-reads-again.md"),
+  "0078-creations-that-stop": () => import("@spec/decisions/0078-creations-that-stop.md"),
 }

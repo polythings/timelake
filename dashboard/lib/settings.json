@@ -481,6 +481,18 @@
   },
   {
     "default": {
+      "value": "5m"
+    },
+    "description": "On a rollup: maintenance and `CREATE` statements leave its first computation to the statement that is at it, until that hasn't committed anything for this long. Then it counts as stopped, and they go on. Set it above the time that one step takes. `0s` doesn't wait, `off` leaves a stopped one to `REFRESH`.",
+    "kind": "duration or off",
+    "levels": ["table"],
+    "name": "rollup-create-timeout",
+    "property": "timelake.rollup-create-timeout",
+    "since": "unreleased",
+    "sql": "timelake.rollup_create_timeout"
+  },
+  {
+    "default": {
       "value": "dictionary"
     },
     "description": "How data files encode float columns. `dictionary`: a dictionary of each column chunk's values, falling back to byte-stream-split once it outgrows its page. Sensor readings repeat values: a third of the size on the IIoT benchmark and up to twice as fast to scan on TSBS DevOps; random doubles cost 5% more space and 6% more scan time. `byte-stream-split`: byte-stream-split only. Applies to files written from then on.",
@@ -634,6 +646,18 @@
     "property": "timelake.rollup-in-parts",
     "since": "0.8.0",
     "sql": "timelake.rollup_in_parts"
+  },
+  {
+    "default": {
+      "unset": "none"
+    },
+    "description": "On a rollup: which run of `CREATE` or `REFRESH MATERIALIZED ROLLUP` computes it for the first time. Others leave that to it for as long as `rollup-create-timeout` says. It means nothing once the rollup has all of its buckets.",
+    "kind": "UUID",
+    "levels": [],
+    "name": "rollup-creating",
+    "property": "timelake.rollup-creating",
+    "since": "0.8.0",
+    "sql": "timelake.rollup_creating"
   },
   {
     "default": {

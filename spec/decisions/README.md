@@ -119,6 +119,7 @@ missing.
 | 70 | [Rules of our own around DataFusion's wrong answers to joins](0070-rules-around-join-faults.md) | Accepted | 2026-12-26 | High | Partly |
 | 71 | [A version is never older than the one before it](0071-times-that-go-back.md) | Accepted | 2026-12-26 | High | In the repository |
 | 77 | [The limit of 64 open reads stays, though most of the 5 s it saved came after the answer](0077-open-reads-again.md) | Accepted | 2026-12-30 | High | In the repository |
+| 78 | [A rollup is listed before it is computed](0078-creations-that-stop.md) | Accepted | 2026-12-31 | High | In the repository |
 
 <!-- decisions:end -->
 

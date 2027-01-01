@@ -20,7 +20,8 @@ use crate::{MaintainOptions, Session, TableOptions};
 async fn hourly_in_parts(lake: &Lake, raw: Option<&Table>, rows_at_once: usize) -> Result<Refresh> {
     let limits = Limits::default();
     let (name, mut done) = (hourly(), Refresh::default());
-    let of = RefreshOf { lake, name: &name, mode: RollupRefresh::Always, search: None, limits, rows_at_once };
+    let (mode, creation) = (RollupRefresh::Always, Creation::TakenOver);
+    let of = RefreshOf { lake, name: &name, mode, search: None, limits, rows_at_once, creation };
     of.run(raw, &mut done).await?;
     Ok(done)
 }

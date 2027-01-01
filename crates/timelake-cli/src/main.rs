@@ -441,6 +441,9 @@ fn list(r: &MaintainReport) {
     for file in r.files_unmatched.iter().take(LISTED_FILES) {
         println!("  left {file}");
     }
+    for unfinished in &r.rollups_unfinished {
+        println!("  rollup {} isn't finished: {}", unfinished.rollup, unfinished.reason);
+    }
 }
 
 async fn maintain(lake: &Lake, tables: Vec<String>, opts: MaintainOptions) -> Result<()> {

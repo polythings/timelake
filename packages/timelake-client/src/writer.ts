@@ -120,6 +120,8 @@ export interface MaintainReport {
   rowsLost: number
   /** Always false here, as `rollupsRefreshed`: whether a limit stopped the refresh before all rollups had all rows. */
   moreToRefresh: boolean
+  /** Always empty here, as `rollupsRefreshed`: rollups whose creation hasn't ended, and how to go on. */
+  rollupsUnfinished: { rollup: string; reason: string }[]
   /** Rows that retention dropped and that rollups don't have, counted for each rollup. */
   rollupRowsSkipped: number
   /** Always false here: the engine builds a last-value index for a table without one, the WebAssembly writer doesn't. */

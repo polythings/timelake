@@ -10,6 +10,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Added
 
+- `CREATE MATERIALIZED ROLLUP … WITH NO DATA` only defines a rollup. Maintenance and appends compute it within their
+  limits, such as `timelake maintain --max-refresh-time 5m`, so a rollup over a long history can be created by processes
+  that may only run for minutes ([#777](https://github.com/polythings/timelake/issues/777)). The result of `CREATE`,
+  `REFRESH`, and `DROP MATERIALIZED ROLLUP` has a new column `more_to_refresh`.
 - Distributions: `distribution(value)` keeps which values there were, and `time_weighted_distribution(time, value)` for how
   long each, in one small state ([#632](https://github.com/polythings/timelake/issues/632),
   [#125](https://github.com/polythings/timelake/issues/125)). `distribution_quantile`, `distribution_share`,
@@ -265,6 +269,14 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- A `CREATE MATERIALIZED ROLLUP` that was stopped left a rollup that no query used, that maintenance never finished, and
+  that nothing named ([#777](https://github.com/polythings/timelake/issues/777)). The raw table now lists a rollup before
+  its first bucket is computed, so maintenance goes on where it stopped, and queries use the part that is there.
+  `REFRESH`, or the same statement with `IF NOT EXISTS`, goes on, too, also with one that an earlier version left. With
+  another definition, that is an error. `timelake maintain` (`rollups_unfinished` in Python) and `timelake info` name the
+  rollups that aren't finished. While a `CREATE` is on its way, others leave the rollup to it, until it had no commit for
+  5 minutes (new setting `rollup-create-timeout`). Update all writers first: an append by 0.7 or older computes the whole
+  rollup at once.
 - A rollup can have `m4(time, x)` and the signal aggregates, such as `time_weighted_mean(time, x)`, of a column that isn't
   `DOUBLE` but another number, and answers queries with them. `CREATE MATERIALIZED ROLLUP` refused it.
 - Some joins gave a wrong answer, without an error. 0.7.0 is affected; older versions weren't tested. All four come from

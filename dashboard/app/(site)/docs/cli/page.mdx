@@ -121,7 +121,7 @@ A value that would change is an error that names the file, the row, and the colu
 
 ## sql
 
-Run SQL given as an argument or on stdin. Several statements separated by `;` run in order. Besides queries, it runs `CREATE`, `DROP`, and `REFRESH MATERIALIZED ROLLUP` (see [Rollups](/docs/rollups)).
+Run SQL given as an argument or on stdin. Several statements separated by `;` run in order. Besides queries, it runs `CREATE`, `DROP`, and `REFRESH MATERIALIZED ROLLUP` (see [Rollups](/docs/rollups)). Each of these returns a row with the rollup, the `rows` it took, the `rows_skipped`, and `more_to_refresh`, whether it still lacks buckets.
 
 ```bash
 timelake sql "SELECT count(*) FROM iot.readings"
@@ -163,6 +163,8 @@ timelake maintain iot.readings --no-expire
 | `--no-index` | Leave a table without a [last-value index](/docs/architecture#last-value-index) as it is. |
 | `--max-refresh-time TIME` | Stop refreshing rollups after about this time, such as `5m`, once the [step](/docs/rollups#steps) on its way is done. The next run goes on. |
 | `--max-refresh-values N` | The same after reading about this many values (rows × columns). |
+
+A rollup whose [creation isn’t finished](/docs/rollups#a-creation-that-was-stopped) is named below the table’s line, with the reason and what goes on with it.
 
 A table with a time column and a series key has no last-value index after another engine has committed to it, or has deleted the index with orphan files. `timelake maintain` builds one from the data. For that, it reads the series key and the time of every row, and then the newest rows. Appends don’t do it in their own maintenance. Where another engine commits often and `timelake maintain` runs on a schedule, each run reads those columns of the whole table again: use `--no-index` there, and build the index now and then.
 

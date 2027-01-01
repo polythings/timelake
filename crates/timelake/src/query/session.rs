@@ -2,7 +2,7 @@ use std::fmt;
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
-use arrow::array::{ArrayRef, RecordBatch, StringArray, UInt64Array};
+use arrow::array::{ArrayRef, BooleanArray, RecordBatch, StringArray, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::tree_node::TransformedResult;
 use datafusion::common::{DFSchema, TableReference};
@@ -30,7 +30,7 @@ use super::statement::{self, Options, RollupStatement, Statement, only};
 use crate::error::{Error, Result};
 use crate::lake::Lake;
 use crate::lvi;
-use crate::rollup::{Definition, Limits, Part, Refresh, RollupRefresh};
+use crate::rollup::{Definition, Limits, New, Part, Refresh};
 use crate::{Chunk, TableOptions, parse_duration, property};
 use crate::{DEFAULT_NAMESPACE, Table, TableName};
 use timelake_format::rollup::{FunctionFamily, Weight};
@@ -288,20 +288,25 @@ impl Session {
     }
 
     /// `CREATE`, `DROP` or `REFRESH MATERIALIZED ROLLUP`: one row with the rollup, the rows
-    /// it took, and the rows of the raw table it will never have ([`Refresh`]).
+    /// it took, the rows of the raw table it will never have, and whether it still lacks others ([`Refresh`]).
     async fn execute_rollup(&self, statement: RollupStatement) -> Result<DataFrame> {
-        let (name, Refresh { rows, skipped, .. }) = match statement {
-            RollupStatement::Create { name, query, options, if_not_exists } => {
+        let (name, Refresh { rows, skipped, more, .. }) = match statement {
+            RollupStatement::Create { name, query, options, if_not_exists, with_data } => {
                 let name = self.table_name(&name)?;
-                match self.lake.table(&name).await {
-                    Ok(_) if if_not_exists => (name, Refresh::default()),
-                    Ok(_) => return Err(Error::AlreadyExists(name.to_string())),
-                    Err(Error::NotFound(_)) => {
-                        let rows = self.create_rollup(&name, &query, options).await?;
-                        (name, Refresh { rows, ..Refresh::default() })
-                    }
+                let how = (if_not_exists, with_data);
+                let done = match self.lake.table(&name).await {
+                    Ok(there) => self.create_again(&name, &query, how, &there).await?,
+                    Err(Error::NotFound(_)) => match self.create_rollup(&name, &query, (options, with_data)).await {
+                        // Another process was faster.
+                        Err(Error::AlreadyExists(_)) if if_not_exists => {
+                            let there = self.lake.load(&name).await?;
+                            self.create_again(&name, &query, how, &there).await?
+                        }
+                        done => done?,
+                    },
                     Err(e) => return Err(e),
-                }
+                };
+                (name, done)
             }
             RollupStatement::Drop { name, if_exists } => {
                 let name = self.table_name(&name)?;
@@ -316,7 +321,7 @@ impl Session {
                 let name = self.table_name(&name)?;
                 let memory = self.with_options(|options| session::<u64>(options, property::MEMORY_LIMIT));
                 let limits = Limits { memory: memory.filter(|bytes| *bytes > 0), ..Limits::default() };
-                let done = crate::rollup::refresh(&self.lake, &name, None, RollupRefresh::Always, None, limits).await?;
+                let done = crate::rollup::refresh_listed(&self.lake, &name, limits).await?;
                 (name, done)
             }
         };
@@ -324,6 +329,7 @@ impl Session {
             Field::new("rollup", DataType::Utf8, false),
             Field::new("rows", DataType::UInt64, false),
             Field::new("rows_skipped", DataType::UInt64, false),
+            Field::new("more_to_refresh", DataType::Boolean, false),
         ]));
         let batch = RecordBatch::try_new(
             schema,
@@ -331,13 +337,51 @@ impl Session {
                 Arc::new(StringArray::from(vec![name.to_string()])),
                 Arc::new(UInt64Array::from(vec![rows])),
                 Arc::new(UInt64Array::from(vec![skipped])),
+                Arc::new(BooleanArray::from(vec![more])),
             ],
         )?;
         Ok(self.ctx.read_batch(batch)?)
     }
 
-    /// Creates rollup `name` defined by `query` and computes it. Returns the rows written.
-    async fn create_rollup(&self, name: &TableName, query: &str, options: Options) -> Result<u64> {
+    /// What `CREATE` does if there is a table `there` with the name: nothing or an error, unless it is the rollup, and its
+    /// creation isn't finished.
+    async fn create_again(
+        &self,
+        name: &TableName,
+        query: &str,
+        (if_not_exists, with_data): (bool, bool),
+        there: &Table,
+    ) -> Result<Refresh> {
+        let waits_for = crate::rollup::waits_for(there).await;
+        if !if_not_exists {
+            let why = waits_for.ok().flatten().map(|why| format!(", and its creation isn't finished: {why}"));
+            return Err(Error::AlreadyExists(format!("{name}{}", why.unwrap_or_default())));
+        }
+        if waits_for?.is_none() {
+            return Ok(Refresh::default());
+        }
+        let (raw, def, _) = self.definition(name, query).await?;
+        crate::rollup::go_on(&raw, there, &def, with_data).await
+    }
+
+    /// Creates rollup `name` defined by `query`, and computes it if it is to have data.
+    async fn create_rollup(
+        &self,
+        name: &TableName,
+        query: &str,
+        (options, with_data): (Options, bool),
+    ) -> Result<Refresh> {
+        let (raw, def, order) = self.definition(name, query).await?;
+        let session = refresh_session(&raw, name, None).await?;
+        let order: Vec<&str> = order.iter().map(String::as_str).collect();
+        let frame = rollup_frame(session.context(), &raw, &def, &Part::whole(Some(0..0)))?.select_columns(&order)?;
+        let schema = frame.schema().as_arrow().clone();
+        let opts = rollup_options(&def, options)?;
+        crate::rollup::create(&raw, New { name, def: &def, schema: &schema, opts, with_data }).await
+    }
+
+    /// The raw table and the rollup `name` that `query` defines, with its columns in the query's order.
+    async fn definition(&self, name: &TableName, query: &str) -> Result<(Table, Definition, Vec<String>)> {
         // Plan the definition as written: not routed to another rollup, and each function on its own.
         let mut config = self.ctx.copied_config();
         config.options_mut().set("timelake.rollup_routing", "false")?;
@@ -347,12 +391,7 @@ impl Session {
             return Err(Error::invalid(format!("rollup {name}: AS must be followed by one SELECT")));
         };
         let plan = planner.plan_sql(select).await?.into_optimized_plan()?;
-        let (raw, def, order) = definition_of(&plan, name)?;
-        let session = refresh_session(&raw, name, None).await?;
-        let order: Vec<&str> = order.iter().map(String::as_str).collect();
-        let frame = rollup_frame(session.context(), &raw, &def, &Part::whole(Some(0..0)))?.select_columns(&order)?;
-        let schema = frame.schema().as_arrow().clone();
-        crate::rollup::create(&raw, name, &def, &schema, rollup_options(&def, options)?).await
+        definition_of(&plan, name)
     }
 
     /// A table of the lake, in the session's default namespace when `name` has none.

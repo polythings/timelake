@@ -19,14 +19,14 @@ WITH (retention = '2y');
 
 ```console
 $ timelake sql "CREATE MATERIALIZED ROLLUP iot.readings_1h AS SELECT …"
-+-----------------+------+
-| rollup          | rows |
-+-----------------+------+
-| iot.readings_1h | 216  |
-+-----------------+------+
++-----------------+------+--------------+-----------------+
+| rollup          | rows | rows_skipped | more_to_refresh |
++-----------------+------+--------------+-----------------+
+| iot.readings_1h | 216  | 0            | false           |
++-----------------+------+--------------+-----------------+
 ```
 
-The statement creates the table, computes it from the data already in `iot.readings`, and records it on the raw table (setting `rollups`). `IF NOT EXISTS` makes it do nothing when a table of that name exists.
+The statement creates the table, records it on the raw table (setting `rollups`), and computes it from the data already in `iot.readings`. `more_to_refresh` is `true` if the rollup still lacks buckets afterwards. With `IF NOT EXISTS`, the statement does nothing if there is a table of that name, unless it is a rollup whose [creation was stopped](#a-creation-that-was-stopped): then it goes on with that.
 
 The query must have this shape:
 
@@ -43,6 +43,38 @@ Outputs the query doesn't name get names like `bucket`, `avg_temp`, `count`, and
 - `chunk_interval`: partition size, `hour`, `day`, or `month`. Default: day for buckets under an hour, else month.
 - `refresh_interval`: how often inline maintenance refreshes it (see below). Default `1m`; `off` for never.
 - Any other setting is set on the rollup table, e.g. `min_snapshots = 3`.
+
+### Over a long history
+
+Computing a rollup for years of readings can take longer than a process may run. `WITH NO DATA` at the end of the statement only defines the rollup, and leaves the computing to maintenance:
+
+```bash
+timelake sql "CREATE MATERIALIZED ROLLUP IF NOT EXISTS iot.readings_1h AS SELECT … WITH (retention = '2y') WITH NO DATA"
+timelake maintain iot.readings --max-refresh-time 5m    # again and again, until it doesn't say "more to refresh"
+```
+
+Each run takes some [steps](#steps), the newest buckets first, and the next one goes on there. Appends to the raw table do a part of it, too, within [their limit](#after-a-load). Queries on the raw table use the buckets that are done, and read its rows for the others. A query on the rollup table itself only sees what is done.
+
+If a process can run for as long as it takes, `REFRESH MATERIALIZED ROLLUP` is faster beside a program that appends all the time: the maintenance after the appends leaves the rollup to it. `timelake maintain` and the appends compute the same steps, and the slower one of them throws its work away. With several appends a second, `timelake maintain` can [give up](https://github.com/polythings/timelake/issues/782) with a `commit conflict`. The appends still go on with the rollup.
+
+### A creation that was stopped
+
+If `CREATE` is stopped, by a time limit, a crash, or an error, the rollup keeps the steps that were done, and the raw table's retention keeps the partitions that it still needs. These go on with it:
+
+- **`timelake maintain`** (`Table.maintain()`) and the maintenance after appends.
+- **`REFRESH MATERIALIZED ROLLUP`**, which computes all that is left.
+- **The same `CREATE` with `IF NOT EXISTS`.** If its query defines another rollup, it fails and says so: drop the old one first. The options in `WITH` stay as they were the first time. Without `IF NOT EXISTS`, it fails because the rollup exists, and says that its creation isn't finished.
+
+While a `CREATE` is on its way, maintenance and other `CREATE` statements leave the rollup to it, so that they don't compute the same buckets at the same time. The same goes for a `REFRESH` that goes on with one. Nothing tells them that a process has crashed, so they wait until the rollup had no commit for 5 minutes. The setting `rollup-create-timeout` of the rollup changes that, for example `WITH (rollup_create_timeout = '30m')` if one step takes longer, or `'0s'` to never wait. If two of them do compute the same step, the slower one throws its work away, and the result is right. Beside a program that appends many times a second, the statement can fail then, because the maintenance after the appends is always faster with its small steps. `REFRESH` takes the rollup over at once.
+
+Until it is finished, the rollup is named with the reason:
+
+- by `timelake maintain`, as `rollup iot.readings_1h isn't finished: …`, and in Python's report as `rollups_unfinished`,
+- in the warnings of `timelake info` on the raw table and on the rollup.
+
+A `CREATE` that was stopped between its first two commits, or by Timelake 0.7.0 or older, leaves a rollup that the raw table doesn't know of. No query on the raw table uses it, and maintenance of the raw table doesn't refresh or name it. `timelake maintain` for all tables names it, and so does `timelake info` on the rollup. `REFRESH`, or the same `CREATE` with `IF NOT EXISTS`, adds it to the raw table and finishes it. Maintenance doesn't do that on its own, because a `DROP` that was stopped can leave the same.
+
+Timelake 0.7.0 and older can read and append to a table with an unfinished rollup, and their queries read the raw rows until it is finished. But an append by them doesn't know of steps, and computes the whole rollup at once. Update all writers before you create a rollup over a long history.
 
 ## Query a rollup
 

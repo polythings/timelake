@@ -731,6 +731,17 @@ pub static SETTINGS: &[Setting] = &[
                       is there already.",
     },
     Setting {
+        name: "rollup-create-timeout",
+        kind: Kind::DurationOrOff,
+        default: DefaultValue::Value("5m"),
+        levels: &[Level::Table],
+        since: "unreleased",
+        description: "On a rollup: maintenance and `CREATE` statements leave its first computation to the statement \
+                      that is at it, until that hasn't committed anything for this long. Then it counts as stopped, \
+                      and they go on. Set it above the time that one step takes. `0s` doesn't wait, `off` leaves a \
+                      stopped one to `REFRESH`.",
+    },
+    Setting {
         name: "float-encoding",
         kind: Kind::one_of::<FloatEncoding>(),
         default: DefaultValue::Value("dictionary"),
@@ -858,6 +869,16 @@ pub static SETTINGS: &[Setting] = &[
         since: "0.8.0",
         description: "On a rollup: `true` once a refresh has taken more than one step. Its snapshots say then how far \
                       that has come. If one doesn't, a release without that has committed.",
+    },
+    Setting {
+        name: "rollup-creating",
+        kind: Kind::Uuid,
+        default: DefaultValue::Unset("none"),
+        levels: &[],
+        since: "0.8.0",
+        description: "On a rollup: which run of `CREATE` or `REFRESH MATERIALIZED ROLLUP` computes it for the first time. \
+                      Others leave that to it for as long as `rollup-create-timeout` says. It means nothing once the rollup has \
+                      all of its buckets.",
     },
     Setting {
         name: "rollup-source-uuid",
@@ -1000,6 +1021,8 @@ mod tests {
             property::ROLLUP_REFRESH_INTERVAL,
             property::ROLLUP_REFRESH_BY,
             property::ROLLUP_SKIP_EQUAL_ROWS,
+            property::ROLLUP_CREATE_TIMEOUT,
+            property::ROLLUP_CREATING,
             property::VERSION_CHECK_INTERVAL,
             property::COMMIT_TIMEOUT,
             property::DATA_PAGE_ROWS,
@@ -1012,7 +1035,7 @@ mod tests {
         ] {
             assert_eq!(find(key).map(Setting::property).as_deref(), Some(key));
         }
-        assert_eq!(SETTINGS.len(), 58, "a new setting needs a property constant and an entry above");
+        assert_eq!(SETTINGS.len(), 60, "a new setting needs a property constant and an entry above");
     }
 
     /// A stated default is what the contract uses when the property is unset.

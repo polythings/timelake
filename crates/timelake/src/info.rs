@@ -113,7 +113,8 @@ pub struct RollupInfo {
     pub kept_before_ms: Option<i64>,
     /// Why no query uses the rollup. No refresh mends it if a column that it is made from, or one of its own, isn't the
     /// one it was, if another program wrote to it last and nothing tells which buckets it has to keep, or if the raw
-    /// table can't be read. If rows of the raw table are gone since the last refresh, the next one mends it.
+    /// table can't be read. If rows of the raw table are gone since the last refresh, the next one mends it. So does
+    /// `REFRESH` if the raw table doesn't list the rollup, since its creation or its removal was stopped.
     pub problem: Option<String>,
 }
 
@@ -177,8 +178,15 @@ impl Table {
     pub async fn info(&self) -> Result<TableInfo> {
         // Maintenance builds none that queries wouldn't read.
         let index = async { Ok(self.contract().index_counts() && lacks_index(self).await?) };
-        let (files, manifests, rollup, no_index) =
-            futures::try_join!(self.files(), self.manifests(), crate::rollup::info(self), index)?;
+        let unfinished = async { Ok(crate::rollup::unfinished(self).await) };
+        // One whose raw table can't be read has a `problem`.
+        let itself = async { Ok(crate::rollup::waits_for(self).await.ok().flatten()) };
+        let rollup = crate::rollup::info(self);
+        let (files, manifests, rollup, no_index, unfinished, itself) =
+            futures::try_join!(self.files(), self.manifests(), rollup, index, unfinished, itself)?;
+        // If no query uses it, `problem` says so.
+        let listed = unfinished.into_iter().filter(|of| of.rollup != self.name().to_string());
+        let is_used = rollup.as_ref().is_some_and(|rollup| rollup.problem.is_none());
         let contract = self.contract();
         let mut partitions: BTreeMap<Option<i32>, PartitionInfo> = BTreeMap::new();
         for f in files.iter() {
@@ -233,6 +241,8 @@ impl Table {
                 .into_iter()
                 .filter(|(applies, _)| *applies)
                 .map(|(_, warning)| warning.to_string())
+                .chain(itself.filter(|_| is_used).map(|why| format!("rollup {}: {why}", self.name())))
+                .chain(listed.map(|of| format!("rollup {}: {}", of.rollup, of.reason)))
                 .chain(ahead(metadata.last_updated_ms(), chrono::Utc::now().timestamp_millis()))
                 .collect(),
         })
