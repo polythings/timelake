@@ -1,0 +1,301 @@
+"""What refreshing the rollups of a table reads from the store. Made-up fans.
+
+python reads.py.txt WORK NAME=BUILD [NAME=BUILD ...] [--cases day,hour,wide] [--scenarios first,day,merged,late] …
+
+Each BUILD is a `timelake` program. proxy.go.txt has to run between the programs and the store (--proxy): it counts, for
+each table, the bytes that were read, and how many different ones those are. Every command is a process of its own.
+"""
+
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+import subprocess
+import threading
+import time
+import urllib.request
+from collections.abc import Callable
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+START = datetime(2026, 9, 7)  # a Monday
+WIDTHS = {"1m": "1 minute", "5m": "5 minutes", "1h": "1 hour", "1d": "1 day"}
+# The series, the seconds between two readings of one, the days at first, and the partitions.
+CASES = {
+    "day": (2000, 10, 4, "day"),
+    "hour": (2000, 10, 4, "hour"),
+    "wide": (50000, 60, 2, "day"),
+    "small": (200, 10, 3, "day"),
+    # Without count(load), no wider rollup can take the average from a narrower one.
+    "avg": (2000, 10, 4, "day"),
+}
+p = argparse.ArgumentParser()
+p.add_argument("work", type=Path)
+p.add_argument("builds", nargs="+")
+p.add_argument("--cases", default="day,hour,wide")
+p.add_argument("--scenarios", default="first,day,merged,late")
+p.add_argument(
+    "--variants",
+    default="plain",
+    help="plain, memory (1 GB), little (256 MB), time (--max-refresh-time 5s until it is done)",
+)
+p.add_argument("--runs", type=int, default=1)
+p.add_argument("--place", default="s3://timelake-test")
+p.add_argument("--proxy", default="http://127.0.0.1:9100")
+p.add_argument("--check", type=int, default=1)
+p.add_argument("--limit", default="5s")
+a = p.parse_args()
+builds = {name: str(Path(path).resolve()) for name, path in (b.split("=") for b in a.builds)}
+first_build = next(iter(builds))
+a.work.mkdir(parents=True, exist_ok=True)
+LOCAL = {
+    "aws_endpoint": a.proxy,
+    "aws_allow_http": "true",
+    "aws_region": "us-east-1",
+    "aws_access_key_id": "testkey",
+    "aws_secret_access_key": "testsecret",
+}
+options = [x for k, v in (LOCAL if a.proxy else {}).items() for x in ("-o", f"{k}={v}")]
+
+
+# The most files that a refresh had open at once.
+files: dict[str, int] = {}
+
+
+def say(**line: object) -> None:
+    print(json.dumps(line), flush=True)
+
+
+def proxy(what: str) -> dict:
+    if not a.proxy:
+        return {}
+    request = urllib.request.Request(f"{a.proxy}/-/{what}", method="POST" if what == "reset" else "GET")
+    with urllib.request.urlopen(request) as answer:
+        body = answer.read()
+    return json.loads(body) if body else {}
+
+
+def watch(pid: int, seen: dict[str, int]) -> None:
+    """Counts the open files of a process, and those that hold what didn't fit into the memory, every 10 ms."""
+    folder = Path(f"/proc/{pid}/fd")
+    while True:
+        names = []
+        try:
+            for file in folder.iterdir():
+                with contextlib.suppress(FileNotFoundError):
+                    names.append(os.readlink(file))
+        except OSError:
+            return
+        spilled = [name for name in names if "datafusion-" in name]
+        seen["open"] = max(seen.get("open", 0), len(names))
+        seen["spilled"] = max(seen.get("spilled", 0), len(spilled))
+        time.sleep(0.01)
+
+
+def run(build: str, lake: str, *args: str, more: tuple[str, ...] = ()) -> tuple[str, float, int]:
+    """What the command printed, how long it took, and its peak of memory in MB."""
+    begun = time.monotonic()
+    with open(a.work / "out", "w+b") as out:
+        process = subprocess.Popen([builds[build], "--warehouse", lake, *options, *more, *args], stdout=out, stderr=out)
+        if args[0] == "maintain":
+            threading.Thread(target=watch, args=(process.pid, files), daemon=True).start()
+        _, status, used = os.wait4(process.pid, 0)
+        took = time.monotonic() - begun
+        out.seek(0)
+        text = out.read().decode()
+    if status:
+        raise SystemExit(f"{build} {args}: {text}")
+    return text, took, used.ru_maxrss // 1024
+
+
+def sql(build: str, lake: str, query: str) -> list[dict]:
+    out, _, _ = run(build, lake, "sql", "--format", "json", query)
+    return [json.loads(line) for line in out.splitlines() if line.startswith("{")]
+
+
+def table(times: np.ndarray, fans: np.ndarray, seed: int) -> pa.Table:
+    """Eighths, so that sums don't depend on the order of adding, and random ones, so that they take room in the files."""
+    rng, n = np.random.default_rng(seed), len(times)
+    speed, load = rng.integers(0, 2**32, n) / 8, rng.integers(0, 2**32, n) / 8
+    return pa.table({"time": times, "fan": fans.astype(np.int32), "speed": speed, "load": load})
+
+
+def readings(series: int, every: int, start: datetime, hours: int, seed: int) -> pa.Table:
+    ticks = np.datetime64(start, "us") + np.arange(hours * 3600 // every) * np.timedelta64(every, "s")
+    return table(np.repeat(ticks, series), np.tile(np.arange(series), len(ticks)), seed)
+
+
+def late(series: int, every: int, start: datetime) -> pa.Table:
+    """One reading in 100 of two days, from any series."""
+    rng, ticks = np.random.default_rng(5), 2 * 86400 // every
+    seconds = (rng.integers(0, ticks, series * ticks // 100) * every).astype("timedelta64[s]")
+    times = np.datetime64(start, "us") + seconds + np.timedelta64(1, "us")
+    return table(times, rng.integers(0, series, len(times)), 6)
+
+
+def write(name: str, rows: Callable[[], pa.Table]) -> str:
+    """In a process of its own: one that is started later counts the memory of this one as its own peak."""
+    path = a.work / f"{name}.parquet"
+    child = os.fork()
+    if not child:
+        try:
+            pq.write_table(rows(), path, compression="lz4")
+            os._exit(0)
+        finally:
+            os._exit(1)
+    if os.waitpid(child, 0)[1]:
+        raise SystemExit(f"no {path}")
+    return str(path)
+
+
+def snapshot(lake: str, name: str) -> str:
+    out, _, _ = run(first_build, lake, "info", f"iot.{name}", "--json")
+    return str(json.loads(out)["current_snapshot"])
+
+
+def create(build: str, lake: str) -> None:
+    matching = "" if "/avg-" in lake else "count(load) AS loads, "
+    for name, width in WIDTHS.items():
+        sql(
+            build,
+            lake,
+            f"CREATE MATERIALIZED ROLLUP iot.r_{name} AS SELECT fan, time_bucket(INTERVAL '{width}', time) AS bucket, "
+            f"count(*) AS n, {matching}sum(speed) AS total, min(speed) AS low, max(speed) AS high, avg(load) AS load, "
+            "last_value(speed ORDER BY time) AS newest FROM iot.r GROUP BY fan, bucket "
+            "WITH (refresh_interval = 'off', snapshot_retention = '30d', min_snapshots = '10000') WITH NO DATA",
+        )
+
+
+def check(build: str, lake: str, since: datetime) -> bool:
+    """Whether each bucket since then is that of the raw rows: the averages but for rounding, and the rest exactly."""
+    right = True
+    for name, width in WIDTHS.items():
+        # A limit that is never reached keeps the optimizer from taking a rollup.
+        [row] = sql(
+            build,
+            lake,
+            f"SET timelake.rollup_routing = false; SET timelake.max_time_buckets = 0; WITH want AS (SELECT fan, "
+            f"time_bucket(INTERVAL '{width}', time) AS b, count(*) AS n, sum(speed) AS total, min(speed) AS low, "
+            f"max(speed) AS high, avg(load) AS load, last_value(speed ORDER BY time) AS newest FROM iot.r "
+            f"WHERE time >= TIMESTAMP '{since}' GROUP BY fan, b), "
+            f"has AS (SELECT * FROM iot.r_{name} WHERE bucket >= TIMESTAMP '{since}') "
+            "SELECT count(*) AS all, count(*) FILTER (WHERE w.n = h.n AND w.total = h.total AND "
+            "w.low = h.low AND w.high = h.high AND w.newest = h.newest AND abs(w.load - h.load) < 1e-3) AS same "
+            "FROM want w FULL JOIN has h ON w.fan = h.fan AND w.b = h.bucket",
+        )
+        if row["all"] != row["same"]:
+            say(what="WRONG", build=build, rollup=name, **row)
+            right = False
+    return right
+
+
+def refresh(build: str, lake: str, variant: str) -> dict:
+    """Maintenance that only refreshes the rollups."""
+    only = ["maintain", "iot.r", "--no-compact", "--no-retention", "--no-expire", "--no-index"]
+    memory = {"memory": 1_000_000_000, "little": 256_000_000}.get(variant)
+    more = ("-o", f"timelake_refresh_memory_bytes={memory}") if memory else ()
+    limit = ["--max-refresh-time", a.limit] if variant == "time" else []
+    proxy("reset")
+    files.clear()
+    seconds, peak, runs = 0.0, 0, 0
+    while True:
+        out, took, mb = run(build, lake, *only, *limit, more=more)
+        seconds, peak, runs = seconds + took, max(peak, mb), runs + 1
+        if "more to refresh" not in out or runs == 200:
+            break
+    tables = proxy("stats")
+    line = {"s": round(seconds, 2), "peak MB": peak, "processes": runs}
+    line |= {"open files": files.get("open", 0), "spilled": files.get("spilled", 0)}
+    for name, of in tables.items():
+        if name.endswith("/data"):
+            of = {k: round(v / 1e6, 1) if k in ("Read", "Written", "Distinct") else v for k, v in of.items()}
+            line[name.removesuffix("/data")] = {k: of[k] for k in ("Gets", "Read", "Distinct", "Puts", "Written")}
+    line["GET"] = sum(t["Gets"] for t in tables.values())
+    line["PUT"] = sum(t["Puts"] for t in tables.values())
+    line["read MB"] = round(sum(t["Read"] for t in tables.values()) / 1e6, 1)
+    return line
+
+
+def measure(lake: str, case: str, scenario: str, since: datetime, before: dict[str, str] | None) -> None:
+    """Refreshes with each build in turns, each time from the rollups of `before`, or from new ones."""
+    for number in range(a.runs):
+        order = list(builds)[number % len(builds) :] + list(builds)[: number % len(builds)]
+        for variant in a.variants.split(","):
+            for build in order:
+                if before is None:
+                    for name in WIDTHS:
+                        sql(build, lake, f"DROP MATERIALIZED ROLLUP IF EXISTS iot.r_{name}")
+                    create(build, lake)
+                else:
+                    for name, id_ in before.items():
+                        if snapshot(lake, name) != id_:
+                            run(build, lake, "rollback", f"iot.{name}", id_)
+                line = refresh(build, lake, variant)
+                right = check(build, lake, since) if a.check and number == 0 else None
+                say(case=case, scenario=scenario, variant=variant, build=build, run=number, **line, right=right)
+
+
+def main() -> None:
+    for build, path in builds.items():
+        say(build=build, sha256=hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16])
+    for case in a.cases.split(","):
+        series, every, days, chunk = CASES[case]
+        lake = f"{a.place}/{a.work.name}/{case}-{int(time.time())}"
+        loads = [
+            write(f"{case}-{d}", lambda d=d: readings(series, every, START + timedelta(days=d), 24, d))
+            for d in range(days)
+        ]
+        run(
+            first_build,
+            lake,
+            "import",
+            "iot.r",
+            *loads,
+            "--time-column",
+            "time",
+            "--series-key",
+            "fan",
+            "--chunk",
+            chunk,
+        )
+        quiet = ("--set", "auto-maintain=false", "--set", "snapshot-retention=30d")
+        run(first_build, lake, "alter", "iot.r", *quiet)
+        run(first_build, lake, "maintain", "iot.r", "--no-rollups")
+        info = json.loads(run(first_build, lake, "info", "iot.r", "--json")[0])
+        say(case=case, rows=series * 86400 // every * days, files=info["files"], MB=round(info["bytes"] / 1e6))
+        scenarios = a.scenarios.split(",")
+        since = START
+        if "first" in scenarios:
+            measure(lake, case, "first", since, None)
+        else:
+            create(first_build, lake)
+            refresh(first_build, lake, "plain")
+        # A day that came in 24 appends.
+        since, end = START + timedelta(days=days - 1), START + timedelta(days=days)
+        before = {f"r_{name}": snapshot(lake, f"r_{name}") for name in WIDTHS}
+        for hour in range(24):
+            file = write("hour", lambda hour=hour: readings(series, every, end + timedelta(hours=hour), 1, 100 + hour))
+            run(first_build, lake, "append", "iot.r", file, "--no-maintain")
+        if "day" in scenarios:
+            measure(lake, case, "a day of appends", since, before)
+        run(first_build, lake, "maintain", "iot.r", "--no-rollups")
+        if "merged" in scenarios:
+            measure(lake, case, "a day of appends, merged", since, before)
+        if "late" in scenarios:
+            for name, id_ in before.items():
+                if snapshot(lake, name) != id_:
+                    run(first_build, lake, "rollback", f"iot.{name}", id_)
+            refresh(first_build, lake, "plain")
+            before = {f"r_{name}": snapshot(lake, f"r_{name}") for name in WIDTHS}
+            # One reading in 100 of the last two days comes again, a microsecond later: a new row for any series.
+            file = write("late", lambda: late(series, every, end - timedelta(days=1)))
+            run(first_build, lake, "append", "iot.r", file, "--no-maintain")
+            measure(lake, case, "late rows", since, before)
+
+
+main()

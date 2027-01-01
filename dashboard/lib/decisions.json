@@ -700,5 +700,18 @@
     "summary": "The raw table lists a rollup before its first bucket is computed. Whatever stops the creation after that, the next maintenance goes on after the last step, queries use what is done, and retention keeps what is needed. `WITH NO DATA` leaves all of the computing to maintenance, whose runs can be limited by time or by values. `REFRESH` and the same `CREATE … IF NOT EXISTS` go on, too, and they also add a rollup that isn't in the list. Maintenance doesn't, since it can't tell a stopped `CREATE` from a stopped `DROP`: it names the rollup.",
     "specs": [27],
     "issues": [777, 679, 782]
+  },
+  {
+    "number": 79,
+    "slug": "0079-refreshes-read-files-once",
+    "title": "A refresh reads each file once",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2027-01-01",
+    "confidence": "high",
+    "rawData": "all",
+    "summary": "A query of a refresh is sized by the buckets that it gives: about a million, or as many as fit a quarter of the memory limit. Steps and queries end where no file with many rows has some on both sides. If a partition has more buckets than a query may give, each query takes a range of its series instead of a part of its time, since files are sorted by series. So a refresh without a limit of time or values reads each part of a file about once, whatever its memory limit is.",
+    "specs": [27],
+    "issues": [679, 782, 785]
   }
 ]
