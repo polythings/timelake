@@ -172,13 +172,13 @@ Late data is handled the same way: a reading for last week makes its bucket coun
 
 ### Steps
 
-A refresh commits its buckets in steps, the newest first. One step reads about 50 million rows of the table, and one bucket at least (storage option [`timelake_refresh_rows`](/docs/storage)). A refresh that has no more to read is one commit, such as the usual one after an append.
+A refresh commits its buckets in steps, the newest first. One step reads about 50 million rows of the table, and one bucket at least (storage option [`timelake_refresh_rows`](/docs/storage)). It ends where no file of the table has rows on both sides, so that no file is read for two steps. If one file, or the files of one partition, have more rows than a step, it takes all of them, up to four times as many as usual. A refresh that has no more to read is one commit, such as the usual one after an append.
 
-- **Memory** doesn't depend on how much there is to do, since a step computes its buckets with one query after the other. The storage option `timelake_refresh_memory_bytes`, or `memory-limit` in the session that runs `REFRESH`, is a limit for these queries. They read less at a time to fit, and write to the disk what still doesn't. If a single bucket of all series needs more than the limit, the refresh fails with an error that names both settings.
+- **Memory** doesn't depend on how much there is to do, since a step computes its buckets with one query after the other. The storage option `timelake_refresh_memory_bytes`, or `memory-limit` in the session that runs `REFRESH`, is a limit for these queries. Each gives about a million buckets, or fewer to fit, and what still doesn't fit is written to the disk. A partition with more buckets than that is computed for some of its series at a time. Its files are sorted by series, so each part of them is read once. That needs the table's [last-value index](/docs/architecture#last-value-index), which tells the series, and no floating-point column first in the series key. Without it, each query is for a part of the time and reads nearly the whole file, and the refresh fails if a single bucket of all series needs more than the limit, with an error that names both settings.
 - **What the limit doesn't cover:** the [caches](/docs/storage) for blocks and metadata (256 MB each by default), the buffers for reading and writing files, of which there are more with more cores, and the program itself. Leave room for them: with a limit of 2 GB, a refresh of 86 million rows on 32 cores took 2.8 GB at its peak. On a small machine, make the caches smaller as well.
 - **A refresh that was stopped goes on** after its last step, also if new, late, or deleted rows came meanwhile. What came later is computed after the rest.
 - **Queries are right all the time.** They use the buckets that are done, and read the raw table's rows for the others.
-- **You can end one early.** `timelake maintain --max-refresh-time 5m` and `--max-refresh-values N` (Python: `max_refresh_time="5m"`, `max_refresh_values=N`) stop refreshing between two steps, and say if there is more to do: `more to refresh, run again`, or `more_to_refresh` in Python. This suits a scheduled job that may only run for some minutes. The step that is on its way is finished first, and one step is taken in any case.
+- **You can end one early.** `timelake maintain --max-refresh-time 5m` and `--max-refresh-values N` (Python: `max_refresh_time="5m"`, `max_refresh_values=N`) stop refreshing between two steps, and say if there is more to do: `more to refresh, run again`, or `more_to_refresh` in Python. This suits a scheduled job that may only run for some minutes. The step that is on its way is finished first, and one step is taken in any case. Give it enough time for a whole partition of the table: a step that is shorter reads the partition's files, and the next one reads them again.
 - **Two processes** that refresh the same rollup do the same step, and the one that finishes later threw its work away. The report counts it as `rows_lost`.
 
 A refresh is one commit if the table has files without time bounds, and the first time after Timelake 0.7.0 or older refreshed the rollup.
@@ -335,7 +335,9 @@ bucket's last reading to the next bucket's first counts too.
 
 Define every rollup on the raw table. When a table has several, each is computed from a narrower one where that one is
 up to date: a daily rollup next to a minute rollup reads the minute rollup's buckets instead of every reading, and the
-narrowest rollups are refreshed first. That also holds while a writer appends: all rollups of a run are computed from the
+narrowest rollups are refreshed first. The narrower one has to have all that the wider one needs: for `avg(x)`, that is
+`count(x)` beside it. `count(*)` is only enough if the column can't be null. Otherwise, each rollup reads every reading
+again. That also holds while a writer appends: all rollups of a run are computed from the
 version of the table that the run started with, and the next run adds the rows that came in between. On the industrial
 benchmark (30 days, 1,000 tags), creating a daily rollup took 5.2 s from the raw readings and 1.8 s with a 1-minute
 rollup in place.

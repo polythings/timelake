@@ -31,11 +31,14 @@ mod limit;
 #[cfg(test)]
 pub(crate) mod meanwhile;
 mod plan;
+#[cfg(test)]
+mod reads;
 mod refilled;
 #[cfg(test)]
 mod refresh_costs;
 #[cfg(test)]
 mod rewritten;
+mod series;
 #[cfg(test)]
 mod series_histories;
 mod steps;
@@ -88,15 +91,20 @@ use limit::Costs;
 pub(crate) use limit::Share;
 pub(crate) use plan::Part;
 use refilled::{Rows, kept_since, labels};
+use series::Queries;
 use steps::{Due, Size, Steps, Todo};
 
-/// How many rows a refresh sorts and writes at once, about.
+/// How many rows a query of a refresh gives, about, and how many are sorted and written at once. With twice as many, a
+/// refresh of 144 million buckets took 4% less time and 21% more memory, and with half as many 16% more time.
 const ROWS_AT_ONCE: usize = 1 << 20;
 /// The same for a rollup with distributions, of which one takes up to 3 KB in memory. A million 10-minute buckets take 2.1
 /// GB instead of 3.5, and a fifth longer.
 const DISTRIBUTIONS_AT_ONCE: usize = 1 << 17;
-/// About how many rows one query of a refresh reads at most. A step can have several.
-const ROWS_OF_A_QUERY: u64 = 5_000_000;
+/// About how many rows the first step of a refresh with a deadline reads, before it can tell how fast it is.
+const FIRST_ROWS: u64 = 5_000_000;
+/// A step that has less than a file reads up to this many times as much as it should, if it has all of the file then.
+/// Otherwise, each step that has some of it reads nearly all.
+const LONGER_STEP: u64 = 4;
 /// After a query needed too much memory, the next ones are shorter. After this many that fitted, they get longer again.
 const LONGER_AFTER: u32 = 8;
 /// If an append can't refresh all rollups, the one that has waited longest gets one part of this many of the limit.
@@ -126,6 +134,11 @@ pub(crate) struct Definition {
 impl Definition {
     fn has_distributions(&self) -> bool {
         self.aggregates.iter().any(|a| matches!(a.function, RollupFunction::Distribution(_)))
+    }
+
+    /// How many rows a refresh sorts and writes at once, if that is `most` for any rollup.
+    fn rows_at_once(&self, most: usize) -> usize {
+        if self.has_distributions() { most.min(DISTRIBUTIONS_AT_ONCE) } else { most }
     }
 
     /// The raw table of `rollup`.
@@ -1065,17 +1078,13 @@ impl RefreshOf<'_> {
         let most = lake.storage().refresh_rows().filter(|_| in_steps);
         let (goal, newest) = (todo.goal.sequence, todo.newest);
         let mut steps = Steps::of(todo);
-        let mut costs = Costs::of(&raw, &raw.files().await?);
+        let has_limit = share.is_some() || limits.until.is_some();
+        let fits = |most| groups_of_query(memory, def.keys.len() + def.aggregates.len(), most);
+        let groups = fits(u64::try_from(def.rows_at_once(rows_at_once)).unwrap_or(u64::MAX));
+        let (costs, queries) = costs_of(&session, (&raw, &def), &steps, (groups, most, share)).await?;
         let values = most.map(|rows| rows.saturating_mul(costs.columns()));
-        let query = rows_of_query(memory, def.keys.len() + def.aggregates.len()).saturating_mul(costs.columns());
-        let one_step = values.unwrap_or(u64::MAX).min(share.map_or(u64::MAX, |share| share.values)).min(query);
-        if let Some((times, all)) = steps.left(&costs)
-            && all > one_step
-            && let Some((source, times)) = crate::query::read_instead(&session, &raw, &def, &times)?
-        {
-            // It has far fewer rows.
-            costs.instead(&source, &source.files().await?, times);
-        }
+        // In the worst case, each of its rows has a bucket of its own.
+        let first = fits(FIRST_ROWS).saturating_mul(costs.columns());
         let work = Work::new(&raw, &def, session, rows_at_once, memory);
         let (mut n, mut pace) = (0, Pace::new(limits.until.filter(|_| in_steps)));
         loop {
@@ -1088,9 +1097,9 @@ impl RefreshOf<'_> {
                 values: share.values.saturating_sub(done.values),
                 one_at_least: share.one_at_least && n == 0,
             });
-            let Some(step) =
-                steps.next(&costs, Size { values: values.into_iter().chain(pace.left(query)).min(), query, share })?
-            else {
+            let values = values.into_iter().chain(pace.left(first)).min();
+            let longer = values.filter(|_| !has_limit).map_or(0, |values| values.saturating_mul(LONGER_STEP));
+            let Some(step) = steps.next(&costs, Size { values, longer, share }, &queries)? else {
                 done.more = true;
                 return Ok(End::Done);
             };
@@ -1124,6 +1133,27 @@ impl RefreshOf<'_> {
             }
         }
     }
+}
+
+/// What the `steps` of a refresh of `def` read, and how they are cut into queries of `groups` buckets each. A step reads
+/// `most` rows, and all of them the caller's `share`.
+async fn costs_of(
+    session: &Session,
+    (raw, def): (&Table, &Definition),
+    steps: &Steps,
+    (groups, most, share): (u64, Option<u64>, Option<Share>),
+) -> Result<(Costs, Queries)> {
+    let least = most.map_or(groups, |most| most.min(groups));
+    let mut costs = Costs::of(raw, &raw.files().await?, least);
+    let of_one = share.map_or(u64::MAX, |share| share.values).min(least.saturating_mul(costs.columns()));
+    let Some((times, _)) = steps.left(&costs).filter(|(_, values)| *values > of_one) else {
+        return Ok((costs, Queries::without_series(groups)));
+    };
+    if let Some((source, times)) = crate::query::read_instead(session, raw, def, &times)? {
+        // It has far fewer rows.
+        costs.instead(&source, &source.files().await?, times);
+    }
+    Ok((costs, Queries::new(raw, def, groups).await?))
 }
 
 /// The raw table of `rollup` to refresh it from: `raw`, unless that is older than what the rollup has rows of. The
@@ -1163,13 +1193,12 @@ pub(crate) struct Limits {
     pub memory: Option<u64>,
 }
 
-/// How many rows of the raw table one query of a refresh reads, about: fewer than [`ROWS_OF_A_QUERY`] if their buckets,
-/// which have this many `columns`, could take more than a part of `memory`.
-fn rows_of_query(memory: Option<u64>, columns: usize) -> u64 {
+/// How many buckets with this many `columns` one query of a refresh gives, about: `most`, or fewer if they could take
+/// more than a part of `memory`.
+fn groups_of_query(memory: Option<u64>, columns: usize, most: u64) -> u64 {
     let columns = u64::try_from(columns).unwrap_or(u64::MAX).max(1);
-    // In the worst case, each row has a bucket of its own.
     let fits = memory.map(|bytes| (bytes / PARTS_OF_MEMORY / columns.saturating_mul(BYTES_OF_VALUE)).max(1));
-    fits.map_or(ROWS_OF_A_QUERY, |fits| fits.min(ROWS_OF_A_QUERY))
+    fits.map_or(most, |fits| fits.min(most))
 }
 
 /// How many values a refresh reads until a deadline, by how long its steps took.
@@ -1571,7 +1600,7 @@ enum Computed {
 impl<'a> Work<'a> {
     fn new(raw: &'a Table, def: &'a Definition, session: Session, rows_at_once: usize, memory: Option<u64>) -> Self {
         let (longest, fitted) = (AtomicI64::new(i64::MAX), AtomicU32::new(0));
-        let rows_at_once = if def.has_distributions() { rows_at_once.min(DISTRIBUTIONS_AT_ONCE) } else { rows_at_once };
+        let rows_at_once = def.rows_at_once(rows_at_once);
         Self { raw, def, session, rows_at_once, memory, longest, fitted }
     }
 
@@ -2038,11 +2067,11 @@ mod tests {
     use crate::{MaintainOptions, MaintainReport, Session, TableOptions, UpgradeOptions, UpgradeStep};
 
     #[test]
-    fn a_query_reads_what_a_quarter_of_the_memory_has_room_for() {
-        assert_eq!(rows_of_query(None, 4), ROWS_OF_A_QUERY);
-        assert_eq!(rows_of_query(Some(64 << 30), 4), ROWS_OF_A_QUERY);
-        assert_eq!(rows_of_query(Some(64 << 20), 4), (16 << 20) / (4 * BYTES_OF_VALUE));
-        assert_eq!(rows_of_query(Some(1), 4), 1);
+    fn a_query_gives_what_a_quarter_of_the_memory_has_room_for() {
+        assert_eq!(groups_of_query(None, 4, 1000), 1000);
+        assert_eq!(groups_of_query(Some(64 << 30), 4, 1000), 1000);
+        assert_eq!(groups_of_query(Some(64 << 20), 4, 1 << 20), (16 << 20) / (4 * BYTES_OF_VALUE));
+        assert_eq!(groups_of_query(Some(1), 4, 1000), 1);
     }
 
     #[test]
