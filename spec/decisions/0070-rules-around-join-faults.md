@@ -90,7 +90,7 @@ Plain DataFusion, without Timelake, over the same rows as Parquet:
 python bench/results/experiments/2026-12-26/runs/joins/second-set.py.txt rules 0 20000
 ```
 
-A debug build refuses a few of the queries as too deep, 3934 fails with an internal error (#748), and 2219 is right since [record 83](0083-only-true-keys.md).
+A debug build refuses a few of the queries as too deep, 3934 fails with an internal error (#748), and 2219 is wrong until #747 is fixed.
 With a higher `QUERIES`, `test_joins.py` stops at the first query that fails.
 
 ## Decision
@@ -108,8 +108,7 @@ only the filters on a name that several columns have.
 ## How sure we are
 
 High that the rules end these faults: two references, nested loops and DuckDB, agree. The cause is known for each fault, and each rule
-brings down the number that it is for. It isn't said that all queries are right:
-#747 was another fault ([record 83](0083-only-true-keys.md)).
+brings down the number that it is for. It isn't said that all queries are right: #747 is still open.
 
 ## What the measurements can't show
 

@@ -41,6 +41,8 @@ and other columns or take a list apart with `unnest`, and put `DISTINCT`, groupi
 | With the corrected keys | 19,988 | 2 |
 | Queries of record 70 (second set), with the corrected keys | 19,995 | 0 |
 
+The second set includes query 2219, which [record 70](0070-rules-around-join-faults.md) lists as wrong because of #747. It is right now.
+
 Both that are left sort by a column that `WHERE` leaves one value of, on the side that an outer join fills with NULL (#764). Of each 20,000, 11 or 12
 never ended, with and without the change (#796).
 
