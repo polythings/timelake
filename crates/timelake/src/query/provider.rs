@@ -15,7 +15,7 @@ use datafusion::common::{JoinType, NullEquality};
 use datafusion::datasource::DefaultTableSource;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::memory::MemorySourceConfig;
-use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
+use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, FileSource, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::table_schema::TableSchema;
 use datafusion::error::{DataFusionError, Result as DfResult};
@@ -41,13 +41,14 @@ use super::dedup::{
     DedupExec, InOrder, Keep, RANK, Split, SplitBy, apart_in_time, may_lack_times, order_of_groups, overlapping_groups,
     series_values, time_span,
 };
-use super::in_list::{InList, SplitInLists, access_plan, long_in_lists};
+use super::in_list::{InList, SplitInLists, access_plan, in_lists};
 use super::nested::with_nested_casts;
 use super::newest::{Newest, NewestFirstExec};
 use super::query_stats::PlanCounters;
 use super::scan_files::ScanFiles;
 use super::series_order::Order;
-use super::settings::{FILTER_PUSHDOWN, IN_LIST_PRUNING, READ_DEDUP, READ_DEDUP_STRATEGY};
+use super::series_rows::SeriesRows;
+use super::settings::{FILTER_PUSHDOWN, IN_LIST_PRUNING, READ_DEDUP, READ_DEDUP_STRATEGY, SERIES_ROW_LOOKUP};
 use super::stats::{can_match, file_statistics};
 use crate::error::Error;
 use crate::storage::Storage;
@@ -509,7 +510,13 @@ impl<'a> Scan<'a> {
     /// A scan of the table's store by `source` with `options`, which opens files with the footers read for it.
     fn parquet(&self, source: ParquetSource, options: TableParquetOptions) -> FileScanConfigBuilder {
         let source = source.with_table_parquet_options(options).with_parquet_file_reader_factory(self.opened.clone());
-        FileScanConfigBuilder::new(self.url.clone(), Arc::new(source))
+        let source: Arc<dyn FileSource> = if self.looked_up().is_empty() {
+            Arc::new(source)
+        } else {
+            let cached = self.table.lake().storage().cache_stats().is_some();
+            Arc::new(SeriesRows::new(source, Arc::clone(&self.opened), cached, self.table.contract()))
+        };
+        FileScanConfigBuilder::new(self.url.clone(), source)
             .with_expr_adapter(with_nested_casts(&self.table.schema(), None))
     }
 
@@ -546,9 +553,21 @@ impl<'a> Scan<'a> {
         IN_LIST_PRUNING.of(self.state.config().options(), self.table.contract())
     }
 
-    /// The long `IN` lists among `filters` that the scan prunes with itself, if the setting is on.
+    /// The columns of the series key, if the scan looks up the rows of the series (setting `series-row-lookup`).
+    fn looked_up(&self) -> &[String] {
+        let contract = self.table.contract();
+        if SERIES_ROW_LOOKUP.of(self.state.config().options(), contract) { &contract.series_key } else { &[] }
+    }
+
+    /// The `IN` lists among `filters` that the scan prunes with itself: long ones, if the setting is on, and the others
+    /// of the series that it looks up, which DataFusion doesn't see.
     fn in_lists(&self, filters: &[Expr]) -> Vec<InList> {
-        if self.in_list_pruning() { long_in_lists(filters) } else { vec![] }
+        let looked_up = self.looked_up();
+        let mut lists = in_lists(filters, looked_up);
+        if !self.in_list_pruning() {
+            lists.retain(|list| !list.is_long());
+        }
+        lists
     }
 
     /// The predicate adapter that lets runtime filters' long `IN` lists prune, if the setting is on.

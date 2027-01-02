@@ -728,6 +728,19 @@
     "issues": [785]
   },
   {
+    "number": 81,
+    "slug": "0081-rows-of-series-first",
+    "title": "Queries of many series find the rows of these series first",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2027-01-02",
+    "confidence": "medium",
+    "rawData": "some",
+    "summary": "A scan for some values of the series key finds their rows first, and decodes only these rows of the other columns (setting `series-row-lookup`, on by default). It does so if 1,000,000 rows of a file are left after its pages are pruned by series and time, or 50,000 in a file of up to 2 MiB behind the block cache. With 2 to 4 cores, a chart of 100 to 1,000 series from merged files takes about half the time when repeated, and 30 to 37% less the first time. Queries of a few series stay as they were. A rollup in hundreds of small files gains less, and is best merged by maintenance.",
+    "specs": [24, 27],
+    "issues": []
+  },
+  {
     "number": 83,
     "slug": "0083-only-true-keys",
     "title": "Only keys that are true reach the rules that rely on them",

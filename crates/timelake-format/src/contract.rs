@@ -246,6 +246,8 @@ pub struct Contract {
     pub filter_pushdown: AutoBool,
     /// The Timelake reader prunes row groups and pages with `IN` lists of more than 20 values.
     pub in_list_pruning: bool,
+    /// The Timelake reader looks up the rows of the series that a query asks for before it reads other columns.
+    pub series_row_lookup: bool,
     /// `ORDER BY time DESC LIMIT k` reads time partitions newest first and stops early.
     pub newest_first: bool,
     /// How the signal aggregates get readings in time order.
@@ -359,6 +361,7 @@ impl Contract {
             read_dedup_strategy: p.choice(property::READ_DEDUP_STRATEGY, ReadDedupStrategy::Merge)?,
             filter_pushdown: p.choice(property::FILTER_PUSHDOWN, AutoBool::Auto)?,
             in_list_pruning: p.flag(property::IN_LIST_PRUNING, true)?,
+            series_row_lookup: p.flag(property::SERIES_ROW_LOOKUP, true)?,
             newest_first: p.flag(property::NEWEST_FIRST, true)?,
             series_order: p.choice(property::SERIES_ORDER, SeriesOrder::Auto)?,
             window_series_order: p.choice(property::WINDOW_SERIES_ORDER, AutoBool::Auto)?,

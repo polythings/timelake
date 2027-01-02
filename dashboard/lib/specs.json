@@ -304,9 +304,9 @@
     "title": "Pruning with long IN lists",
     "area": "Reading",
     "status": "done",
-    "updated": "2026-10-18",
-    "versions": ["0.7.0"],
-    "summary": "`column IN (…)` filters of more than 20 values skip row groups and pages whose range holds none of the values, which DataFusion's pruning leaves alone. On object storage the same pruning uses a join's runtime filter, so a dashboard over a list of devices reads only their pages.",
+    "updated": "2027-01-02",
+    "versions": ["0.7.0", "unreleased"],
+    "summary": "`column IN (…)` filters of more than 20 values skip row groups and pages whose range holds none of the values, which DataFusion's pruning leaves alone. On object storage the same pruning uses a join's runtime filter, so a dashboard over a list of devices reads only their pages. Where many rows are left in those pages, the scan finds the rows of the series first and reads only these of the other columns.",
     "related": [4, 21],
     "issues": [103, 121],
     "milestones": ["fast-first-queries", "millions-of-series"]
