@@ -176,6 +176,36 @@ impl History {
         history
     }
 
+    /// The history with this number, and then a retention that other commits come before: late readings, and whatever
+    /// 0.7.0 and other programs do with files that the retention doesn't take.
+    fn with_a_slow_drop(seed: u64) -> Self {
+        let mut history = Self::new(seed);
+        let mut random = Random(seed ^ 0x5EED);
+        let days = 1 + random.below(history.days);
+        let planned: BTreeSet<_> = history.files().iter().filter(|f| f.day < days).map(|f| (f.commit, f.day)).collect();
+        let indices = |history: &Self| history.files_with(|f| planned.contains(&(f.commit, f.day)));
+        for _ in 0..=random.below(5) {
+            let step = history.random_step(&mut random);
+            let taken = indices(&history);
+            let is_apart = |step: &Step| match step {
+                Step::Take(gone) | Step::Rewrite(gone, _) | Step::Compact(gone, ..) => {
+                    gone.iter().all(|i| !taken.contains(i))
+                }
+                Step::Drop(_) => false,
+                Step::Append(_) | Step::Refresh | Step::ExpireTo(_) => true,
+            };
+            if let Some(step) = step.filter(is_apart) {
+                history.apply(step);
+            }
+        }
+        let taken = indices(&history);
+        if !taken.is_empty() {
+            history.apply(Step::Drop(taken));
+        }
+        history.append_new(3, &mut random);
+        history
+    }
+
     /// Up to `most` new readings, of one device or both, and of one day or both.
     fn append_new(&mut self, most: usize, random: &mut Random) {
         let (n, days, devices) = (1 + random.below(most), random.below(3), random.below(3));
@@ -322,10 +352,41 @@ impl History {
         !(&(&self.bucket & &self.dropped) - &union(self.files())).is_empty()
     }
 
+    /// Whether a retention can have made snapshot `i`, by what it took out. A retention plans with one version of the
+    /// table: it takes all files of the days that are past the limit. Its commit takes just those, or none if one of them
+    /// has gone. So a version must have existed in which those days had just these files. It can be one that has expired.
+    fn can_be_a_drop(&self, i: usize) -> bool {
+        let gone = &self.snapshots[i].gone;
+        let last = gone.iter().map(|f| f.day).max();
+        let of_those_days = |version: &Snapshot| -> BTreeMap<(usize, usize), usize> {
+            let files = version.files.iter().filter(|f| Some(f.day) <= last);
+            files.map(|f| ((f.commit, f.day), f.sequence)).collect()
+        };
+        let taken: BTreeMap<_, _> = gone.iter().map(|f| ((f.commit, f.day), f.sequence)).collect();
+        if self.snapshots[..i].iter().any(|version| of_those_days(version) == taken) {
+            return true;
+        }
+        // Or one that has expired. The oldest version that is known then has all of the files, since a file never comes
+        // back. It has others beside them, which must have come after the newest: one that is as old, or what it was
+        // merged from, was in each version that had all of them.
+        let oldest = match i {
+            // The version before the commit is known by what it took and what it left.
+            0 => of_those_days(&self.snapshots[0]).into_iter().chain(taken.clone()).collect(),
+            _ => of_those_days(&self.snapshots[0]),
+        };
+        let newest = taken.values().max();
+        let came_later =
+            |(file, sequence): (&(usize, usize), &usize)| taken.contains_key(file) || Some(sequence) > newest;
+        let has_expired = i == 0 || self.snapshots[0].sequence > 0;
+        has_expired && taken.keys().all(|file| oldest.contains_key(file)) && oldest.iter().all(came_later)
+    }
+
     fn is_taken_for_dropped(&self, without: Option<Part>) -> bool {
         // The snapshots since the last refresh tell without any count.
-        self.snapshots.iter().any(|s| s.sequence > self.reflects && s.counts_as_a_drop())
-            || self.is_short() && !self.was_whole(without)
+        let is_drop = |(i, s): (usize, &Snapshot)| {
+            s.sequence > self.reflects && s.counts_as_a_drop() && (s.has_index || self.can_be_a_drop(i))
+        };
+        self.snapshots.iter().enumerate().any(is_drop) || self.is_short() && !self.was_whole(without)
     }
 
     /// Whether the table had as many readings as the rollup counts before a commit, together with those that it has
@@ -401,9 +462,8 @@ fn at(readings: &Readings) -> RecordBatch {
     batch(&readings.iter().map(row).collect::<Vec<_>>())
 }
 
-/// What the engine says after the history `seed`: whether the days were dropped.
-async fn engine(seed: u64) -> bool {
-    let history = History::new(seed);
+/// What the engine says after `history`, which has the number `seed`: whether the days were dropped.
+async fn engine(seed: u64, history: History) -> bool {
     let [Step::Append(first), Step::Refresh, steps @ ..] = &history.steps[..] else { panic!("{:?}", history.steps) };
     // A day's bucket has one of the days, and the model has both in one.
     let rollups = [("r_week", "7 days"), ("r_day", "1 day")];
@@ -436,22 +496,22 @@ async fn engine(seed: u64) -> bool {
     is_taken(&store, &rollups.iter().map(|(name, _)| *name).collect::<Vec<_>>()).await
 }
 
-/// Runs `of_each_kind` of the first `n` histories through the engine.
-async fn compare(n: u64, of_each_kind: usize) {
+/// Runs `of_each_kind` of the first `n` histories that `of` makes through the engine.
+async fn compare(of: fn(u64) -> History, n: u64, of_each_kind: usize) {
     let mut kinds = BTreeMap::<_, Vec<u64>>::new();
     for seed in 0..n {
-        let kind = kinds.entry(History::new(seed).kind()).or_default();
+        let kind = kinds.entry(of(seed).kind()).or_default();
         if kind.len() < of_each_kind {
             kind.push(seed);
         }
     }
     let seeds: Vec<_> = kinds.into_values().flatten().collect();
     assert!(seeds.len() > 60 * of_each_kind, "{}", seeds.len());
-    let runs = seeds.into_iter().map(|seed| async move { (seed, tokio::spawn(engine(seed)).await.unwrap()) });
+    let runs = seeds.into_iter().map(|seed| async move { (seed, tokio::spawn(engine(seed, of(seed))).await.unwrap()) });
     let mut runs = futures::stream::iter(runs).buffer_unordered(half_of_the_cores());
     let mut wrong = vec![];
     while let Some((seed, taken)) = runs.next().await {
-        let history = History::new(seed);
+        let history = of(seed);
         if taken != history.is_taken_for_dropped(None) {
             wrong.push(format!("{seed}: {taken}, {:?}", history.steps));
         }
@@ -466,16 +526,37 @@ fn few_histories_hide_a_drop() {
     assert!(deleted > 4_000 && taken * 4 < deleted, "{taken} of {deleted}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn the_engine_decides_as_the_model() {
-    compare(20_000, 1).await;
+/// A retention is never taken for a delete by another program because of which files it left: that would take the buckets
+/// of the dropped days out of the rollups, and nothing else has these readings any more.
+#[test]
+fn every_drop_counts_as_one_that_a_retention_can_make() {
+    let mut drops = 0;
+    for history in (0..50_000).flat_map(|seed| [History::new(seed), History::with_a_slow_drop(seed)]) {
+        // A commit for each step but refreshes and expiries, and the first snapshot is empty.
+        let commits = history.steps.iter().filter(|step| !matches!(step, Step::Refresh | Step::ExpireTo(_)));
+        let first = history.snapshots[0].sequence;
+        for (sequence, _) in (1..).zip(commits).filter(|(_, step)| matches!(step, Step::Drop(_))) {
+            if sequence > first {
+                assert!(history.can_be_a_drop(sequence - first), "{sequence}: {:?}", history.steps);
+                drops += 1;
+            }
+        }
+    }
+    assert!(drops > 50_000, "{drops}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "takes minutes: for changes of the rule, in the model or in the engine"]
+async fn the_engine_decides_as_the_model() {
+    compare(History::new, 20_000, 1).await;
+    compare(History::with_a_slow_drop, 20_000, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "takes minutes: the weekly checks run it, and so does who changes the rule, here or in the engine"]
 async fn the_engine_decides_as_the_model_in_many_histories() {
-    compare(300_000, 20).await;
+    compare(History::new, 300_000, 20).await;
+    compare(History::with_a_slow_drop, 300_000, 20).await;
     // These numbers are in spec 27.
-    assert_eq!(judge(300_000, None), [66_658, 3, 94_360, 19_668]);
-    assert_eq!(judge(300_000, Some(Part::DropsLeaveLaterFiles))[1], 492);
+    assert_eq!(judge(300_000, None), [66_658, 3, 94_360, 19_601]);
+    assert_eq!(judge(300_000, Some(Part::DropsLeaveLaterFiles))[1], 493);
 }
