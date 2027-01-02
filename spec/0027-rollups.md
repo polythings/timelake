@@ -13,7 +13,7 @@ issues: [15, 136, 616, 638, 679, 763, 777]
 
 **Done** · updated 2027-01-01 · versions 0.5.0, 0.7.0, unreleased · milestones: [Time-series SQL](milestones/time-series-sql.md), [Millions of series](milestones/millions-of-series.md)
 · related: [spec 12](0012-late-data-and-dedup.md), [spec 28](0028-function-library.md), [spec 30](0030-signal-aggregates.md), [spec 31](0031-m4.md)
-· decision records: [A rollup that another program rewrote is out of use until it is created again](decisions/0021-rollup-out-of-use.md), [New rows can land in objects before they are committed, off by default](decisions/0041-landing-objects.md), [A refresh computes only the series that changed](decisions/0049-refresh-by-series.md), [A long refresh is saved in steps, and its memory is limited by query](decisions/0067-refreshes-in-steps.md), [A rollup is listed before it is computed](decisions/0078-creations-that-stop.md), [A refresh reads each file once](decisions/0079-refreshes-read-files-once.md), [Temporary files of queries are closed between writing and reading](decisions/0080-temporary-files-are-closed.md)
+· decision records: [A rollup that another program rewrote is out of use until it is created again](decisions/0021-rollup-out-of-use.md), [New rows can land in objects before they are committed, off by default](decisions/0041-landing-objects.md), [A refresh computes only the series that changed](decisions/0049-refresh-by-series.md), [A long refresh is saved in steps, and its memory is limited by query](decisions/0067-refreshes-in-steps.md), [A rollup is listed before it is computed](decisions/0078-creations-that-stop.md), [A refresh reads each file once](decisions/0079-refreshes-read-files-once.md), [Temporary files of queries are closed between writing and reading](decisions/0080-temporary-files-are-closed.md), [A temporary file is open only for one block, and a process reads 64 at once](decisions/0082-open-files-of-the-process.md)
 
 ## Summary
 
@@ -179,8 +179,9 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
     of its series instead of a part of its time: files are sorted by series, so it skips the rest of them. The ranges
     come from the index, and compare the leading columns of the series key that the rollup has. Floating-point columns
     don't count, since 0.0 and -0.0 are equal in a query, and two series. It has a partition per 64 MB of the limit at most, and writes to the disk
-    what doesn't fit. One that fails for lack of memory is done again in two halves; the next ones are as short, and twice
-    as long after eight that fit. If one bucket of such a range is too much, the refresh fails, and the error names both settings.
+    what doesn't fit. One that fails for lack of memory, or because that disk is full, is done again in two halves; the next
+    ones are as short, and twice as long after eight that fit. If one bucket of such a range is too much, the refresh fails.
+    The error names both settings and what ran out, and the next refresh goes on after the steps that were saved.
     The caches, what is read, and the rows on their way to a file aren't counted.
   - **Which buckets:** those that changed up to a raw snapshot G, the goal, from the newest to the oldest, each computed
     from the newest raw snapshot. Once they are through, the rollup reflects G, and what came later is next. So a goal is
@@ -703,3 +704,5 @@ against 1.9 s, gaps over 30 days 0.24 s against 1.2 s. The counts come from both
 - 2027-01-01: a refresh reads each file once, whatever its memory limit: steps and queries end between files, and the
   series of a partition are taken in ranges
   ([decision 79](decisions/0079-refreshes-read-files-once.md)).
+- 2027-01-02: a refresh whose temporary disk is full tries smaller queries, as one without memory does, and the error says
+  which of them ran out (#792).

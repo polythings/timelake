@@ -1,0 +1,112 @@
+{"case": "scan", "limit MB": 1000, "build": "before", "s": 0.92, "cpu s": 1.14, "MB": 1402, "most": 1024, "left behind": 1570, "failed": "e (ulimit -n) or raise the limit. For a query, a lower timelake.max_open_spill_files also helps\ncaused by\nIO error: Too many open files (os error 24)\n"}
+{"case": "scan", "limit MB": 5000, "build": "before", "s": 1.91, "cpu s": 7.71, "MB": 1946, "most": 18, "left behind": 1570}
+{"case": "sort", "limit MB": 200, "build": "before", "s": 7.15, "cpu s": 11.81, "MB": 242, "most": 203, "left behind": 1584}
+{"case": "groups", "limit MB": 200, "build": "before", "s": 6.01, "cpu s": 16.59, "MB": 312, "most": 267, "left behind": 1581}
+{"case": "scan", "limit MB": 1000, "build": "closed", "s": 3.37, "cpu s": 10.61, "MB": 1966, "most": 39, "left behind": 1569}
+{"case": "scan", "limit MB": 5000, "build": "closed", "s": 2.15, "cpu s": 7.75, "MB": 1875, "most": 23, "left behind": 1569}
+{"case": "sort", "limit MB": 200, "build": "closed", "s": 7.43, "cpu s": 12.22, "MB": 281, "most": 17, "left behind": 1572}
+{"case": "groups", "limit MB": 200, "build": "closed", "s": 6.06, "cpu s": 16.53, "MB": 329, "most": 58, "left behind": 1571}
+{"case": "scan", "limit MB": 1000, "build": "before", "s": 0.9, "cpu s": 1.09, "MB": 1330, "most": 892, "left behind": 1572, "failed": "e (ulimit -n) or raise the limit. For a query, a lower timelake.max_open_spill_files also helps\ncaused by\nIO error: Too many open files (os error 24)\n"}
+{"case": "scan", "limit MB": 5000, "build": "before", "s": 2.1, "cpu s": 7.69, "MB": 1887, "most": 20, "left behind": 1572}
+{"case": "sort", "limit MB": 200, "build": "before", "s": 7.55, "cpu s": 11.83, "MB": 244, "most": 203, "left behind": 1572}
+{"case": "groups", "limit MB": 200, "build": "before", "s": 6.62, "cpu s": 15.89, "MB": 306, "most": 256, "left behind": 1572}
+{"case": "scan", "limit MB": 1000, "build": "closed", "s": 3.43, "cpu s": 10.22, "MB": 1994, "most": 59, "left behind": 1572}
+{"case": "scan", "limit MB": 5000, "build": "closed", "s": 2.46, "cpu s": 7.68, "MB": 1946, "most": 19, "left behind": 1572}
+{"case": "sort", "limit MB": 200, "build": "closed", "s": 8.59, "cpu s": 12.02, "MB": 252, "most": 13, "left behind": 1590}
+{"case": "groups", "limit MB": 200, "build": "closed", "s": 8.1, "cpu s": 16.46, "MB": 290, "most": 17, "left behind": 1596}
+{"case": "scan", "limit MB": 1000, "build": "before", "s": 1.04, "cpu s": 1.14, "MB": 1409, "most": 1003, "left behind": 1600, "failed": "e (ulimit -n) or raise the limit. For a query, a lower timelake.max_open_spill_files also helps\ncaused by\nIO error: Too many open files (os error 24)\n"}
+{"case": "scan", "limit MB": 5000, "build": "before", "s": 2.81, "cpu s": 7.76, "MB": 1980, "most": 17, "left behind": 1597}
+{"case": "sort", "limit MB": 200, "build": "before", "s": 8.57, "cpu s": 11.74, "MB": 253, "most": 202, "left behind": 1592}
+{"case": "groups", "limit MB": 200, "build": "before", "s": 8.73, "cpu s": 16.22, "MB": 339, "most": 256, "left behind": 1597}
+{"case": "scan", "limit MB": 1000, "build": "closed", "s": 4.11, "cpu s": 10.15, "MB": 1964, "most": 38, "left behind": 1597}
+{"case": "scan", "limit MB": 5000, "build": "closed", "s": 3.08, "cpu s": 7.89, "MB": 2060, "most": 19, "left behind": 1600}
+{"case": "sort", "limit MB": 200, "build": "closed", "s": 8.95, "cpu s": 11.98, "MB": 249, "most": 13, "left behind": 1597}
+{"case": "groups", "limit MB": 200, "build": "closed", "s": 7.43, "cpu s": 16.18, "MB": 401, "most": 57, "left behind": 1579}
+{"case": "scan", "limit MB": 1000, "build": "before", "s": 0.91, "cpu s": 1.13, "MB": 1304, "most": 872, "left behind": 1583, "failed": "e (ulimit -n) or raise the limit. For a query, a lower timelake.max_open_spill_files also helps\ncaused by\nIO error: Too many open files (os error 24)\n"}
+{"case": "scan", "limit MB": 5000, "build": "before", "s": 2.46, "cpu s": 7.68, "MB": 1881, "most": 19, "left behind": 1589}
+{"case": "sort", "limit MB": 200, "build": "before", "s": 9.28, "cpu s": 11.74, "MB": 243, "most": 201, "left behind": 1600}
+{"case": "groups", "limit MB": 200, "build": "before", "s": 10.22, "cpu s": 16.36, "MB": 313, "most": 267, "left behind": 1592}
+{"case": "scan", "limit MB": 1000, "build": "closed", "s": 4.26, "cpu s": 10.4, "MB": 1957, "most": 37, "left behind": 1588}
+{"case": "scan", "limit MB": 5000, "build": "closed", "s": 2.98, "cpu s": 7.85, "MB": 1973, "most": 21, "left behind": 1582}
+{"case": "sort", "limit MB": 200, "build": "closed", "s": 8.36, "cpu s": 11.84, "MB": 253, "most": 50, "left behind": 1578}
+{"case": "groups", "limit MB": 200, "build": "closed", "s": 9.01, "cpu s": 16.23, "MB": 411, "most": 44, "left behind": 1610}
+{"case": "scan", "limit MB": 1000, "build": "before", "s": 1.34, "cpu s": 1.14, "MB": 1372, "most": 944, "left behind": 1610, "failed": "e (ulimit -n) or raise the limit. For a query, a lower timelake.max_open_spill_files also helps\ncaused by\nIO error: Too many open files (os error 24)\n"}
+{"case": "scan", "limit MB": 5000, "build": "before", "s": 2.84, "cpu s": 7.83, "MB": 1989, "most": 19, "left behind": 1611}
+{"case": "sort", "limit MB": 200, "build": "before", "s": 9.48, "cpu s": 11.68, "MB": 246, "most": 202, "left behind": 1610}
+{"case": "groups", "limit MB": 200, "build": "before", "s": 10.54, "cpu s": 16.32, "MB": 295, "most": 239, "left behind": 1610}
+{"case": "scan", "limit MB": 1000, "build": "closed", "s": 4.65, "cpu s": 10.18, "MB": 1965, "most": 33, "left behind": 1610}
+{"case": "scan", "limit MB": 5000, "build": "closed", "s": 3.15, "cpu s": 7.73, "MB": 1891, "most": 21, "left behind": 1609}
+{"case": "sort", "limit MB": 200, "build": "closed", "s": 8.56, "cpu s": 11.98, "MB": 226, "most": 13, "left behind": 1611}
+{"case": "groups", "limit MB": 200, "build": "closed", "s": 9.33, "cpu s": 16.61, "MB": 401, "most": 18, "left behind": 1610}
+{"case": "scan", "limit MB": 1000, "build": "before", "s": 1.15, "cpu s": 1.13, "MB": 1330, "most": 952, "left behind": 1610, "failed": "e (ulimit -n) or raise the limit. For a query, a lower timelake.max_open_spill_files also helps\ncaused by\nIO error: Too many open files (os error 24)\n"}
+{"case": "scan", "limit MB": 5000, "build": "before", "s": 3.02, "cpu s": 7.78, "MB": 2010, "most": 25, "left behind": 1611}
+{"case": "sort", "limit MB": 200, "build": "before", "s": 8.56, "cpu s": 11.73, "MB": 253, "most": 202, "left behind": 1603}
+{"case": "groups", "limit MB": 200, "build": "before", "s": 8.29, "cpu s": 16.18, "MB": 309, "most": 239, "left behind": 1601}
+{"case": "scan", "limit MB": 1000, "build": "closed", "s": 3.89, "cpu s": 10.11, "MB": 1994, "most": 64, "left behind": 1600}
+{"case": "scan", "limit MB": 5000, "build": "closed", "s": 2.68, "cpu s": 7.54, "MB": 1852, "most": 17, "left behind": 1599}
+{"case": "sort", "limit MB": 200, "build": "closed", "s": 8.25, "cpu s": 11.92, "MB": 258, "most": 45, "left behind": 1599}
+{"case": "groups", "limit MB": 200, "build": "closed", "s": 7.64, "cpu s": 16.18, "MB": 326, "most": 59, "left behind": 1598}
+{"case": "scan", "limit MB": 1000, "build": "before", "s": 1.09, "cpu s": 1.13, "MB": 1357, "most": 879, "left behind": 1599, "failed": "a lower timelake.max_open_spill_files also helps\ncaused by\nIO error: Too many open files (os error 24) at path \"/work/tmp/timelake-yJuTX8/.tmpp1W4Vk\"\n"}
+{"case": "scan", "limit MB": 5000, "build": "before", "s": 2.47, "cpu s": 7.73, "MB": 1887, "most": 19, "left behind": 1598}
+{"case": "sort", "limit MB": 200, "build": "before", "s": 8.06, "cpu s": 11.86, "MB": 245, "most": 202, "left behind": 1598}
+{"case": "groups", "limit MB": 200, "build": "before", "s": 8.08, "cpu s": 15.78, "MB": 297, "most": 236, "left behind": 1599}
+{"case": "scan", "limit MB": 1000, "build": "closed", "s": 3.71, "cpu s": 10.11, "MB": 1982, "most": 61, "left behind": 1599}
+{"case": "scan", "limit MB": 5000, "build": "closed", "s": 2.24, "cpu s": 7.52, "MB": 1885, "most": 25, "left behind": 1599}
+{"case": "sort", "limit MB": 200, "build": "closed", "s": 7.75, "cpu s": 11.88, "MB": 250, "most": 32, "left behind": 1598}
+{"case": "groups", "limit MB": 200, "build": "closed", "s": 6.73, "cpu s": 15.69, "MB": 334, "most": 62, "left behind": 1598}
+{"case": "scan", "limit MB": 1000, "build": "before", "s": 1.01, "cpu s": 1.13, "MB": 1342, "most": 980, "left behind": 1599, "failed": "e (ulimit -n) or raise the limit. For a query, a lower timelake.max_open_spill_files also helps\ncaused by\nIO error: Too many open files (os error 24)\n"}
+{"case": "scan", "limit MB": 5000, "build": "before", "s": 2.39, "cpu s": 7.66, "MB": 2052, "most": 63, "left behind": 1599}
+{"case": "sort", "limit MB": 200, "build": "before", "s": 7.86, "cpu s": 11.67, "MB": 257, "most": 202, "left behind": 1598}
+{"case": "groups", "limit MB": 200, "build": "before", "s": 7.24, "cpu s": 15.92, "MB": 305, "most": 256, "left behind": 1598}
+{"case": "scan", "limit MB": 1000, "build": "closed", "s": 2.86, "cpu s": 9.92, "MB": 1974, "most": 20, "left behind": 1597}
+{"case": "scan", "limit MB": 5000, "build": "closed", "s": 2.09, "cpu s": 7.49, "MB": 1946, "most": 12, "left behind": 1598}
+{"case": "sort", "limit MB": 200, "build": "closed", "s": 7.71, "cpu s": 11.91, "MB": 238, "most": 44, "left behind": 1598}
+{"case": "groups", "limit MB": 200, "build": "closed", "s": 6.4, "cpu s": 15.96, "MB": 298, "most": 48, "left behind": 1594}
+{"case": "scan", "limit MB": 1000, "build": "before", "s": 0.97, "cpu s": 1.22, "MB": 1411, "most": 967, "left behind": 1595, "failed": "e (ulimit -n) or raise the limit. For a query, a lower timelake.max_open_spill_files also helps\ncaused by\nIO error: Too many open files (os error 24)\n"}
+{"case": "scan", "limit MB": 5000, "build": "before", "s": 2.28, "cpu s": 7.57, "MB": 1875, "most": 20, "left behind": 1594}
+{"case": "sort", "limit MB": 200, "build": "before", "s": 7.65, "cpu s": 11.69, "MB": 245, "most": 202, "left behind": 1588}
+{"case": "groups", "limit MB": 200, "build": "before", "s": 6.11, "cpu s": 15.83, "MB": 301, "most": 256, "left behind": 1588}
+{"case": "scan", "limit MB": 1000, "build": "closed", "s": 3.18, "cpu s": 9.96, "MB": 1951, "most": 50, "left behind": 1588}
+{"case": "scan", "limit MB": 5000, "build": "closed", "s": 1.79, "cpu s": 7.47, "MB": 1927, "most": 19, "left behind": 1588}
+{"case": "sort", "limit MB": 200, "build": "closed", "s": 7.24, "cpu s": 11.81, "MB": 251, "most": 18, "left behind": 1586}
+{"case": "groups", "limit MB": 200, "build": "closed", "s": 6.26, "cpu s": 16.09, "MB": 342, "most": 19, "left behind": 1586}
+{"case": "scan", "limit MB": 1000, "build": "before", "s": 0.95, "cpu s": 1.18, "MB": 1382, "most": 1002, "left behind": 1587, "failed": "e (ulimit -n) or raise the limit. For a query, a lower timelake.max_open_spill_files also helps\ncaused by\nIO error: Too many open files (os error 24)\n"}
+{"case": "scan", "limit MB": 5000, "build": "before", "s": 1.72, "cpu s": 7.52, "MB": 1877, "most": 17, "left behind": 1587}
+{"case": "sort", "limit MB": 200, "build": "before", "s": 7.12, "cpu s": 11.82, "MB": 240, "most": 203, "left behind": 1587}
+{"case": "groups", "limit MB": 200, "build": "before", "s": 5.2, "cpu s": 15.8, "MB": 314, "most": 267, "left behind": 1587}
+{"case": "scan", "limit MB": 1000, "build": "closed", "s": 2.38, "cpu s": 9.97, "MB": 1961, "most": 34, "left behind": 1587}
+{"case": "scan", "limit MB": 5000, "build": "closed", "s": 1.7, "cpu s": 7.52, "MB": 1962, "most": 17, "left behind": 1587}
+{"case": "sort", "limit MB": 200, "build": "closed", "s": 6.8, "cpu s": 11.94, "MB": 233, "most": 32, "left behind": 1588}
+{"case": "groups", "limit MB": 200, "build": "closed", "s": 5.65, "cpu s": 16.15, "MB": 370, "most": 59, "left behind": 1591}
+{"case": "scan", "limit MB": 1000, "build": "before", "s": 0.87, "cpu s": 1.12, "MB": 1380, "most": 978, "left behind": 1592, "failed": "e (ulimit -n) or raise the limit. For a query, a lower timelake.max_open_spill_files also helps\ncaused by\nIO error: Too many open files (os error 24)\n"}
+{"case": "scan", "limit MB": 5000, "build": "before", "s": 1.59, "cpu s": 7.42, "MB": 1881, "most": 17, "left behind": 1592}
+{"case": "sort", "limit MB": 200, "build": "before", "s": 7.27, "cpu s": 11.67, "MB": 248, "most": 203, "left behind": 1592}
+{"case": "groups", "limit MB": 200, "build": "before", "s": 6.29, "cpu s": 15.92, "MB": 310, "most": 267, "left behind": 1589}
+{"case": "scan", "limit MB": 1000, "build": "closed", "s": 3.16, "cpu s": 10.01, "MB": 1987, "most": 61, "left behind": 1588}
+{"case": "scan", "limit MB": 5000, "build": "closed", "s": 2.36, "cpu s": 7.63, "MB": 1948, "most": 21, "left behind": 1588}
+{"case": "sort", "limit MB": 200, "build": "closed", "s": 7.46, "cpu s": 11.88, "MB": 237, "most": 24, "left behind": 1583}
+{"case": "groups", "limit MB": 200, "build": "closed", "s": 5.27, "cpu s": 15.98, "MB": 345, "most": 16, "left behind": 1577}
+{"case": "scan", "limit MB": 1000, "build": "before", "s": 0.72, "cpu s": 1.11, "MB": 1339, "most": 986, "left behind": 1577, "failed": "e (ulimit -n) or raise the limit. For a query, a lower timelake.max_open_spill_files also helps\ncaused by\nIO error: Too many open files (os error 24)\n"}
+{"case": "scan", "limit MB": 5000, "build": "before", "s": 1.59, "cpu s": 7.47, "MB": 1875, "most": 19, "left behind": 1575}
+{"case": "sort", "limit MB": 200, "build": "before", "s": 6.83, "cpu s": 11.49, "MB": 246, "most": 203, "left behind": 1575}
+{"case": "groups", "limit MB": 200, "build": "before", "s": 5.64, "cpu s": 15.39, "MB": 311, "most": 261, "left behind": 1575}
+{"case": "scan", "limit MB": 1000, "build": "closed", "s": 2.68, "cpu s": 9.79, "MB": 1987, "most": 30, "left behind": 1575}
+{"case": "scan", "limit MB": 5000, "build": "closed", "s": 1.96, "cpu s": 7.41, "MB": 1936, "most": 23, "left behind": 1575}
+{"case": "sort", "limit MB": 200, "build": "closed", "s": 6.99, "cpu s": 11.62, "MB": 231, "most": 19, "left behind": 1575}
+{"case": "groups", "limit MB": 200, "build": "closed", "s": 5.75, "cpu s": 15.86, "MB": 336, "most": 29, "left behind": 1578}
+{"case": "scan", "limit MB": 1000, "build": "before", "s": 0.91, "cpu s": 1.12, "MB": 1394, "most": 1022, "left behind": 1579, "failed": "e (ulimit -n) or raise the limit. For a query, a lower timelake.max_open_spill_files also helps\ncaused by\nIO error: Too many open files (os error 24)\n"}
+{"case": "scan", "limit MB": 5000, "build": "before", "s": 2.69, "cpu s": 7.89, "MB": 2134, "most": 406, "left behind": 1579}
+{"case": "sort", "limit MB": 200, "build": "before", "s": 7.1, "cpu s": 11.61, "MB": 242, "most": 202, "left behind": 1576}
+{"case": "groups", "limit MB": 200, "build": "before", "s": 5.6, "cpu s": 15.37, "MB": 308, "most": 267, "left behind": 1576}
+{"case": "scan", "limit MB": 1000, "build": "closed", "s": 2.34, "cpu s": 9.68, "MB": 1955, "most": 17, "left behind": 1577}
+{"case": "scan", "limit MB": 5000, "build": "closed", "s": 1.75, "cpu s": 7.26, "MB": 1841, "most": 24, "left behind": 1577}
+{"case": "sort", "limit MB": 200, "build": "closed", "s": 7.95, "cpu s": 11.74, "MB": 239, "most": 23, "left behind": 1577}
+{"case": "groups", "limit MB": 200, "build": "closed", "s": 7.03, "cpu s": 15.68, "MB": 270, "most": 45, "left behind": 1579}
+{"case": "scan", "limit MB": 1000, "build": "before", "s": 0.95, "cpu s": 1.12, "MB": 1359, "most": 1024, "left behind": 1580, "failed": "e (ulimit -n) or raise the limit. For a query, a lower timelake.max_open_spill_files also helps\ncaused by\nIO error: Too many open files (os error 24)\n"}
+{"case": "scan", "limit MB": 5000, "build": "before", "s": 2.32, "cpu s": 7.46, "MB": 1985, "most": 45, "left behind": 1580}
+{"case": "sort", "limit MB": 200, "build": "before", "s": 7.3, "cpu s": 11.56, "MB": 250, "most": 202, "left behind": 1580}
+{"case": "groups", "limit MB": 200, "build": "before", "s": 5.21, "cpu s": 15.64, "MB": 311, "most": 267, "left behind": 1580}
+{"case": "scan", "limit MB": 1000, "build": "closed", "s": 2.43, "cpu s": 9.65, "MB": 1965, "most": 36, "left behind": 1580}
+{"case": "scan", "limit MB": 5000, "build": "closed", "s": 1.94, "cpu s": 7.6, "MB": 1991, "most": 28, "left behind": 1580}
+{"case": "sort", "limit MB": 200, "build": "closed", "s": 7.18, "cpu s": 11.77, "MB": 280, "most": 27, "left behind": 1580}
+{"case": "groups", "limit MB": 200, "build": "closed", "s": 6.14, "cpu s": 15.89, "MB": 300, "most": 64, "left behind": 1580}
