@@ -194,8 +194,9 @@ impl ExecutionPlan for PaddedExec {
         &self.properties
     }
 
+    /// Not said, though it does: a sort that a step above needs would go below this one, which then doesn't say it is there.
     fn maintains_input_order(&self) -> Vec<bool> {
-        vec![true]
+        vec![false]
     }
 
     fn benefits_from_input_partitioning(&self) -> Vec<bool> {

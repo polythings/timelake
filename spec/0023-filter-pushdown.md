@@ -13,7 +13,7 @@ issues: [75]
 
 **Done** · updated 2027-01-02 · versions 0.7.0, unreleased · milestone: [Fast first queries on object storage](milestones/fast-first-queries.md)
 · related: [spec 21](0021-reader.md), [spec 22](0022-block-cache.md)
-· decision records: [Filters are applied while decoding on local disk, and not on object storage](decisions/0023-filter-pushdown-by-store.md), [Rules of our own around DataFusion's wrong answers to joins](decisions/0070-rules-around-join-faults.md), [Only keys and constants that are true reach the rules that rely on them](decisions/0083-only-true-keys.md)
+· decision records: [Filters are applied while decoding on local disk, and not on object storage](decisions/0023-filter-pushdown-by-store.md), [Rules of our own around DataFusion's wrong answers to joins](decisions/0070-rules-around-join-faults.md), [Only keys that are true reach the rules that rely on them](decisions/0083-only-true-keys.md), [Columns that NULL is put into don't count as constants](decisions/0092-constants-below-outer-joins.md)
 
 ## Summary
 
@@ -40,7 +40,7 @@ for local files only.
   ([decision 83](decisions/0083-only-true-keys.md)).
 - **Columns with one value only** (#764, #795): DataFusion 55 still takes them for constants after an outer join or grouping sets have
   put NULL beside that value, and leaves out sorts by them. `query/null_padding.rs` puts a step below such a join or
-  grouping that hands the rows on without that claim ([decision 83](decisions/0083-only-true-keys.md)).
+  grouping that hands the rows on without that claim ([decision 92](decisions/0092-constants-below-outer-joins.md)).
 - **The order after a join** (#809): DataFusion 55 and 56 say that the rows of a hash join or sort-merge join are sorted by one side, and
   then by the other. Rows that are equal in the first order aren't. `query/null_padding.rs` takes the order from the other side
   ([decision 91](decisions/0091-one-order-after-a-join.md)).

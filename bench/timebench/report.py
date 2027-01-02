@@ -119,6 +119,11 @@ def markdown(run: Run) -> str:
                 "",
                 "Failed: " + ", ".join(f"{q['system']}+{q['reader']} {q['query']} ({q['status']})" for q in failed),
             ]
+            if limit := h.get("timeout_s"):
+                lines += [
+                    "",
+                    f"The limit for a query's first run and its repeats together is {limit:g} s, for every system.",
+                ]
     lines += writes_section(run) + live_section(run) + concurrency_section(run) + cost_section(run)
     if run.end and run.end.get("mismatches"):
         lines += ["", "Row counts differ: " + "; ".join(run.end["mismatches"])]

@@ -48,6 +48,8 @@ AROUND = (
     "SELECT e.id, s.v FROM $ordered ORDER BY e.id, s.v",
     "SELECT s.v, e.id FROM $ordered ORDER BY s.v, e.id",
     "SELECT e.id, s.v, rank() OVER (ORDER BY e.id, s.v) AS n FROM $ordered",
+    "SELECT id, k, string_agg(CAST(v AS varchar), ',' ORDER BY v) AS l FROM d GROUP BY $sets",
+    "SELECT $key, string_agg(CAST(v AS varchar), ',' ORDER BY v DESC) AS l FROM d GROUP BY $key",
 )
 """What stands around a grouping `d`."""
 

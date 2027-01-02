@@ -425,9 +425,23 @@ async fn a_constant_with_null_among_it_is_sorted() {
             "213 233 2-3 -16 -36 --6",
         ),
         (format!("SELECT k, v FROM {constant} GROUP BY GROUPING SETS ((k), (v)) ORDER BY k, v"), "2- -1 -3"),
+        // Aggregates that need their input sorted.
+        (
+            format!("SELECT k, array_agg(v ORDER BY v DESC) AS l FROM {constant} GROUP BY ROLLUP (k) ORDER BY k"),
+            "2[3, 1] -[3, 1]",
+        ),
+        (
+            format!("SELECT k, array_agg(v ORDER BY k, v) AS l FROM {constant} GROUP BY CUBE (k) ORDER BY k"),
+            "2[1, 3] -[1, 3]",
+        ),
     ] {
         assert_eq!(in_order(&ctx, &sql).await, right, "{sql}");
     }
+    // A join that needs both sides sorted by the key, which has one value only on one of them.
+    ctx.sql("SET datafusion.optimizer.prefer_hash_join = false").await.unwrap();
+    let sql = "SELECT a.k, b.v FROM (VALUES (1), (2), (3)) a(k) \
+               LEFT JOIN (SELECT * FROM (VALUES (2, 5), (1, 6), (2, 4)) t(k, v) WHERE k = 2) b ON a.k = b.k ORDER BY b.k, b.v, a.k";
+    assert_eq!(in_order(&ctx, sql).await, "24 25 1- 3-", "{sql}");
 }
 
 /// Rows that are equal in the order of one side of a join each get their matches from the start of the other side, so the

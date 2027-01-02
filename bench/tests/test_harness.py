@@ -148,6 +148,7 @@ def test_a_run_ingests_maintains_and_queries(system: str, config: BenchConfig) -
     header = records[0]
     assert header["workload"] == "tiny"
     assert header["target"] == "local"
+    assert header["timeout_s"] == 600
     assert len(header["commit"]) == 40
     # The commit is the harness's; the hash says which build of Timelake it measured.
     assert ("builds" in header) == (system == "timelake")
@@ -494,6 +495,14 @@ def test_the_freshness_probe_is_fully_translated(reader: str) -> None:
     assert "@" not in apply_dialect(probe.sql, DIALECTS[reader])
 
 
+def test_the_freshness_probe_uses_the_types_iotdb_has() -> None:
+    probe = Tiny().freshness_query()
+    assert probe is not None
+    sql = probe.sql_for("iotdb", Tuning.DEFAULT)
+    assert "AS INT64) AS newest" in sql
+    assert "BIGINT" not in sql
+
+
 def test_lag_counts_from_the_oldest_commit_the_reader_missed() -> None:
     commits = [Commit(10.0, 100), Commit(11.0, 200), Commit(12.0, 300), Commit(20.0, 400)]
     assert lag(commits, 15.0, 300) == 0.0  # saw everything finished before the probe
@@ -592,6 +601,17 @@ def test_tsbs_rows_can_be_late_and_arrive_twice(tmp_path: Path, monkeypatch: pyt
     on_time = [data for arrival in TsbsIot("small", twice=2).stream() for name, data in arrival if name == "readings"]
     assert 0.01 < sum(data.num_rows for data in on_time) / n - 1 < 0.03
     assert 0.12 < late / n < 0.21
+
+
+def test_a_device_has_one_row_at_a_time_where_rows_arrive_twice() -> None:
+    from timebench.workloads.tsbs import one_per_key
+
+    at = [dt.datetime(2026, 1, 1, second=s, tzinfo=dt.timezone.utc) for s in (1, 1, 0, 1, 1)]
+    times = pa.array(at, pa.timestamp("us", tz="UTC"))
+    rows = pa.table(
+        {"time": times, "tags_id": pa.array([1, 2, 1, 1, 3], pa.int32()), "velocity": [5.0, 1.0, 2.0, None, 3.0]}
+    )
+    assert one_per_key(rows)["velocity"].to_pylist() == [1.0, 2.0, None, 3.0]
 
 
 def test_ingest_seconds_leave_out_resetting_the_last_run(
