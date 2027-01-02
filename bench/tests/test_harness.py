@@ -595,6 +595,17 @@ def test_tsbs_rows_can_be_late_and_arrive_twice(tmp_path: Path, monkeypatch: pyt
     assert 0.12 < late / n < 0.21
 
 
+def test_a_device_has_one_row_at_a_time_where_rows_arrive_twice() -> None:
+    from timebench.workloads.tsbs import one_per_key
+
+    at = [dt.datetime(2026, 1, 1, second=s, tzinfo=dt.timezone.utc) for s in (1, 1, 0, 1, 1)]
+    times = pa.array(at, pa.timestamp("us", tz="UTC"))
+    rows = pa.table(
+        {"time": times, "tags_id": pa.array([1, 2, 1, 1, 3], pa.int32()), "velocity": [5.0, 1.0, 2.0, None, 3.0]}
+    )
+    assert one_per_key(rows)["velocity"].to_pylist() == [1.0, 2.0, None, 3.0]
+
+
 def test_ingest_seconds_leave_out_resetting_the_last_run(
     clock: Clock, monkeypatch: pytest.MonkeyPatch, config: BenchConfig
 ) -> None:

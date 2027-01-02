@@ -9,12 +9,14 @@ live_interval = 15          # fresh readers during ingest: how soon a row can be
 concurrency = [1, 4, 16]
 concurrency_seconds = 20
 
+# IoTDB and Cassandra keep one row per device and time, so the data has to have one (params.twice).
 [[run]]
 workload = "tsbs-iot"
 scale = "standard"
 target = "local"
 variant = "iot-databases"
 systems = ["reference", "timelake", "iotdb", "cassandra"]
+params = { twice = 2 }
 
 # 500 tags for 30 days, with the last day live: 190 million rows.
 [[run]]

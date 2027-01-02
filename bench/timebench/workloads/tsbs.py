@@ -82,6 +82,19 @@ def stream_windows(path: str, minutes: int) -> Iterator[Window]:
         yield current, pa.concat_tables(pending)
 
 
+def one_per_key(table: pa.Table) -> pa.Table:
+    """The table with the last row of every device and time.
+
+    TSBS has a few pairs of readings that differ and have both in common (16 of 11.7 million at the scale ``standard``).
+    Where a key has one row, which of the two stays depends on the system, and some put one together from both.
+    """
+    device = table["tags_id"].combine_chunks().to_numpy(zero_copy_only=False)
+    time = pc.cast(table["time"], pa.int64()).to_numpy()
+    order = np.lexsort((np.arange(len(time)), time, device))
+    again = (np.diff(device[order]) == 0) & (np.diff(time[order]) == 0)
+    return table.take(np.sort(order[~np.append(again, False)]))
+
+
 def late_windows(table: pa.Table, minutes: int, late: Late, twice: int, seed: int) -> list[Window]:
     """A table's rows by the window in which they arrive, when some come late, and ``twice`` percent come again."""
     rng = np.random.default_rng(seed)
@@ -198,6 +211,8 @@ class TsbsWorkload(Workload):
         if not (self.late.percent or self.twice):
             return stream_windows(self.path(table), self.window_minutes)
         rows = pq.read_table(self.path(table))
+        if self.twice:
+            rows = one_per_key(rows)
         return iter(late_windows(rows, self.window_minutes, self.late, self.twice, SEED))
 
 

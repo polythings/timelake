@@ -46,7 +46,8 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   (`--param window_minutes=…`; `--param max_windows=N` for a quick check):
   - `tsbs-iot` ([spec 44](../spec/0044-timebench.md)): `small` (50 trucks), `standard` (500 trucks, the published runs), `large` (5,000).
     `--param late=20:6` and `--param twice=2`: 20% of the rows arrive up to 6 hours late, as in `iiot` below, and 2%
-    arrive again within an hour.
+    arrive again within an hour. With `twice`, a device also has one row at a time: TSBS has a few pairs that differ, and
+    systems that replace rows by their key don't agree on which of the two stays.
   - `tsbs-devops`, TSBS's cpu-only use case and its 15 query types: `small` (100 hosts), `standard` (4,000 hosts,
     104M rows, the size published TSBS results use). Its file is in time order, so it streams without being held in
     memory.
