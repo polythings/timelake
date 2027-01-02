@@ -577,12 +577,17 @@ impl Load {
         let named = Named::new(std::slice::from_ref(&batch), table.location(), uuid::Uuid::new_v4())?;
         let props: HashMap<_, _> = named.properties.into_iter().collect();
         for _ in 0..MAX_ROUNDS {
+            let loaded_rows = latest.as_ref().map(RecordBatch::num_rows);
             let latest = self.prepare(table, staged, &loaded, latest.as_ref(), merged).await?;
+            let left_out = latest.as_ref().map(RecordBatch::num_rows) != loaded_rows;
             let files = merged.values().flat_map(|merged| merged.files.iter().cloned()).collect();
             let change = Change::Append { files, latest, batch_ids: vec![batch.clone()] };
             let (base, loaded, respected) = (&*table, &loaded, &*merged);
-            let is_outdated =
-                |newest: Table| async move { self.is_outdated(base, &newest, loaded, respected).await }.boxed();
+            let is_outdated = |newest: Table| {
+                // The index lacks rows that the table's newest ones beat, which can be gone.
+                let lacks = left_out && has_other_changes(base, &newest);
+                async move { Ok(lacks || self.is_outdated(base, &newest, loaded, respected).await?) }.boxed()
+            };
             match commit_unless(base, &change, &props, &is_outdated).await? {
                 Outcome::Committed(committed, info) => {
                     *table = committed;

@@ -31,6 +31,7 @@ use crate::layout::{
     last_value_index_uri, manifest_list_uri, manifest_uri, metadata_prefix, metadata_uri, metadata_version,
 };
 use crate::lvi;
+use crate::maintain::{plan_file, retention_is_outdated, time_field_id};
 use crate::metadata::{NewSnapshot, TimelakeMetadata};
 use crate::rows::merge_latest;
 use crate::store::{Host, Store, uuid_v4};
@@ -125,6 +126,9 @@ pub enum Change<D, E> {
 
 pub use crate::metadata::Operation;
 
+/// Why a retention isn't committed that [`retention_is_outdated`] finds outdated.
+pub const OUTDATED_RETENTION: &str = "rows past the retention arrived after it was planned";
+
 /// What a commit does with the last-value index (the newest row per series).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum IndexAction<'a> {
@@ -135,6 +139,7 @@ pub enum IndexAction<'a> {
     /// Merge the base snapshot's index (if any) with these rows and write the result.
     Extend(&'a RecordBatch),
     /// Keep the rows of the base snapshot's index at or after this time (µs) and write them.
+    /// That is right if no older rows stay ([`retention_is_outdated`]).
     Trim(i64),
     /// Write these rows as the index.
     Set(&'a RecordBatch),
@@ -1010,6 +1015,9 @@ async fn prepare_snapshot<H: Host, S: BuildHasher>(
         base.ingest_state().add_to(summary);
     }
     let action = change.index_action(base_summary.as_ref(), base.contract.time_column.is_some());
+    if let IndexAction::Trim(kept_from) = action {
+        check_retention(host, base, change, kept_from).await?;
+    }
     let index = new_index(host, base, action, snapshot_id, uploads).await?;
     let list_uri = manifest_list_uri(&base.location, snapshot_id, uuid_v4(host));
     let list = write_manifest_list(&manifests, snapshot_id, base.metadata.current_snapshot_id(), sequence_number)?;
@@ -1148,6 +1156,22 @@ async fn write_manifests<H: Host>(
 struct NewIndex {
     location: Option<String>,
     written: Option<RecordBatch>,
+}
+
+/// An error if the retention that `change` is has to be planned again for `base` ([`retention_is_outdated`]).
+async fn check_retention<H: Host>(
+    host: &H,
+    base: &mut TableState,
+    change: &Change<DataFile, Entry>,
+    kept_from: i64,
+) -> WriteResult<()> {
+    let (contract, time_id) = (base.contract.clone(), time_field_id(base));
+    let files = base.live_files(host).await?.iter().map(|e| plan_file(e, time_id));
+    let removed = change.removed().iter().map(|e| e.file.path.as_str());
+    if retention_is_outdated(&contract, kept_from, removed, files) {
+        return Err(WriteError::Conflict(OUTDATED_RETENTION.into()));
+    }
+    Ok(())
 }
 
 /// The last-value index of the new snapshot.

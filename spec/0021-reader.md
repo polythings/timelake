@@ -13,7 +13,7 @@ issues: [17, 32, 36, 56, 62, 285, 286, 291, 541, 785]
 
 **In progress** · updated 2027-01-02 · versions 0.1.0, unreleased · milestone: [v0: a maintenance-free time-series table on S3](milestones/v0.md)
 · related: [spec 1](0001-iceberg-tables.md), [spec 6](0006-last-value-index.md), [spec 12](0012-late-data-and-dedup.md), [spec 22](0022-block-cache.md), [spec 27](0027-rollups.md), [spec 33](0033-duckdb-extension.md)
-· decision records: [DataFusion is the engine inside Timelake, not DuckDB](decisions/0002-datafusion-inside.md), [The threshold for giving up partial aggregation stays](decisions/0028-partial-aggregation-threshold.md), [Files are split among cores only from 10 MiB on](decisions/0030-file-splits-ten-mebibytes.md), [The reader has a table provider of its own, not iceberg-datafusion](decisions/0032-own-table-provider.md), [Temporary files of queries are closed between writing and reading](decisions/0080-temporary-files-are-closed.md), [A temporary file is open only for one block, and a process reads 64 at once](decisions/0082-open-files-of-the-process.md)
+· decision records: [DataFusion is the engine inside Timelake, not DuckDB](decisions/0002-datafusion-inside.md), [The threshold for giving up partial aggregation stays](decisions/0028-partial-aggregation-threshold.md), [Files are split among cores only from 10 MiB on](decisions/0030-file-splits-ten-mebibytes.md), [The reader has a table provider of its own, not iceberg-datafusion](decisions/0032-own-table-provider.md), [Temporary files of queries are closed between writing and reading](decisions/0080-temporary-files-are-closed.md), [A temporary file is open only for one block, and a process reads 64 at once](decisions/0082-open-files-of-the-process.md), [Whether anything has arrived is answered from the last-value index](decisions/0087-what-needs-no-older-rows.md)
 
 ## Summary
 
@@ -74,6 +74,11 @@ What has more than 76 stays a `double`. Only a literal that is compared with a d
 `parse_float_as_decimal` would make every literal a decimal, and then a filter such as `value > 9.5` on a `double`
 column fails on a NaN and takes almost twice as long. The rule can go once DataFusion has a fix
 ([#28053](https://github.com/apache/datafusion/issues/28053)).
+
+**`EXISTS` among the columns:** DataFusion only runs it in a condition, and refuses `SELECT EXISTS (SELECT 1 FROM …)`. A
+rule (`query/exists.rs`) makes it a scalar subquery, `(SELECT max(1) FROM …) IS NOT NULL`, before the optimizer. One that
+refers to the outer query and aggregates or has a limit is still refused: as a join, it would miss the rows that an aggregate
+has for no rows.
 
 **Copies in two partitions:** two copies of a reading have the same time, so in a table that only Timelake 0.8.0 and
 newer write they are in the same partition. They needn't be if a name of the time column has moved (#344), or if another
@@ -227,3 +232,4 @@ Structs, also in lists and maps, get the fields the table has now, a missing one
 - 2026-12-25: decimals are compared with the numbers in a query as they are written (#541).
 - 2027-01-01: temporary files are open only while they are written or read, 256 at once at most (#785).
 - 2027-01-02: they are closed between two blocks as well, with a limit for the whole process, and a full disk is named (#792).
+- 2027-01-02: `EXISTS` can be selected (decision 87).

@@ -273,6 +273,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- A series could be missing from the last-value index until its next row: if its only row came while a retention was under way,
+  and was as old as the rows that were dropped, or if a retention or a rollback took its newest row away while a load with
+  older ones was published. The retention now drops such a row with the others.
 - A query or a refresh under a memory limit no longer runs out of open files where a process may have few, such as 1,024
   in a serverless function. Each temporary file was open until the query ended, and where many data files overlap, twice. Now
   one is open only while a part of it is written or read, and a process reads 64 of them at once at most. If there is still
@@ -1032,6 +1035,13 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
+- Queries about what has arrived read the last-value index instead of data files: whether there is a row since some time
+  (`LIMIT 1`, `EXISTS`), `max(time)`, of all or for each series, which series have rows, and how many (`count(DISTINCT tag)`)
+  (#57). On S3, in a table of 10,000 series with a new file each minute, and 2 cores, they take
+  1 to 6 ms instead of 2 to 27 when repeated, and instead of 1,640 for the newest time of each series. The first one takes 37
+  to 48 ms instead of 63 to 130, or of 2,070. `SELECT EXISTS (…)` works,
+  too: before, only `WHERE EXISTS` did. The new setting `last-value-index-queries` turns off all that SQL reads from the
+  index, also for the newest row of each series.
 - Queries of many series, such as `tag IN (<100 tags>)` over a day, find the rows of these series first and decode only those
   of the other columns. A chart of 1,000 out of 20,000 series from a 1-minute rollup on S3 takes 362 ms instead of 578 with
   2 cores, and 169 instead of 346 when repeated. Queries of a few series stay as they were. The new setting

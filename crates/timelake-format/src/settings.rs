@@ -501,6 +501,16 @@ pub static SETTINGS: &[Setting] = &[
                       once and each result from them, instead of each computing its own.",
     },
     Setting {
+        name: "last-value-index-queries",
+        kind: Kind::Boolean,
+        default: DefaultValue::Value("true"),
+        levels: &[Level::Table, Level::Session],
+        since: "0.8.0",
+        description: "SQL queries whose result only depends on the newest row of each series read the last-value index \
+                      instead of the data files: the newest row of each series, or of all, the newest time, which \
+                      series have rows since some time, how many, and whether there is any. `latest` always reads it.",
+    },
+    Setting {
         name: "newest-first",
         kind: Kind::Boolean,
         default: DefaultValue::Value("true"),
@@ -1032,6 +1042,7 @@ mod tests {
             property::FILTER_PUSHDOWN,
             property::IN_LIST_PRUNING,
             property::SERIES_ROW_LOOKUP,
+            property::LAST_VALUE_INDEX_QUERIES,
             property::NEWEST_FIRST,
             property::SERIES_ORDER,
             property::SHARED_SIGNAL_STATE,
@@ -1077,7 +1088,7 @@ mod tests {
         ] {
             assert_eq!(find(key).map(Setting::property).as_deref(), Some(key));
         }
-        assert_eq!(SETTINGS.len(), 64, "a new setting needs a property constant and an entry above");
+        assert_eq!(SETTINGS.len(), 65, "a new setting needs a property constant and an entry above");
     }
 
     /// A stated default is what the contract uses when the property is unset.

@@ -143,7 +143,7 @@ impl Costs {
         let t = self.lake().table("iot.r").await.unwrap();
         let (uploads, mut removed, mut added) = (Uploads::default(), vec![], vec![]);
         for f in t.files().await.unwrap().iter() {
-            let of = t.clone().without_check().with_files(Arc::new(vec![f.clone()]));
+            let of = t.clone().without_check().with_only(Arc::new(vec![f.clone()]));
             let left = crate::query::all_rows(&of).await.unwrap().into_iter().map(|rows| {
                 let devices = rows.column_by_name("device").unwrap().as_primitive::<Int32Type>();
                 let stays = devices.iter().map(|d| Some(d != Some(device))).collect();

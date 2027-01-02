@@ -207,6 +207,18 @@
     "default": {
       "value": "true"
     },
+    "description": "SQL queries whose result only depends on the newest row of each series read the last-value index instead of the data files: the newest row of each series, or of all, the newest time, which series have rows since some time, how many, and whether there is any. `latest` always reads it.",
+    "kind": "boolean",
+    "levels": ["table", "session"],
+    "name": "last-value-index-queries",
+    "property": "timelake.last-value-index-queries",
+    "since": "0.8.0",
+    "sql": "timelake.last_value_index_queries"
+  },
+  {
+    "default": {
+      "value": "true"
+    },
     "description": "A query sorted by the time column, newest first, with a limit (`ORDER BY time DESC LIMIT k`) reads the newest time partition first and older ones only while they can still hold one of the k newest rows. The same for the k newest buckets of a `GROUP BY time_bucket(…)` sorted by the bucket, newest first.",
     "kind": "boolean",
     "levels": ["table", "session"],

@@ -1,0 +1,51 @@
+"""Random questions about the newest rows in Timelake and in DuckDB, each wrong answer and each error printed.
+
+random_questions.py FIRST COUNT PROCESSES [plain], in the repository's folder, after `uv sync --all-packages`. The questions and
+the tables are those of `bench/tests/test_recent_rows.py`. A seed is a question. `plain`: without the setting, for a build that
+doesn't have it.
+"""
+
+import collections
+import multiprocessing
+import sys
+
+sys.path.insert(0, "bench/tests")
+import test_recent_rows as test
+
+first, count, processes = map(int, sys.argv[1:4])
+if "plain" in sys.argv:
+
+    def readers(lakes, interval="0s"):
+        lake = lakes.open(**{"timelake.version_check_interval": interval})
+        return lake, lake
+
+    test.Lakes.readers = readers
+
+
+def compare(part):
+    """What came of each question: `right`, `wrong`, or an error, and whether only the index was read."""
+    history, seeds = part
+    made, found = test.Comparison(history), []
+    for seed in seeds:
+        sql = made.question(seed)
+        expected = made.expected(sql)
+        (rows, by_index), (by_scan, without) = (made.answer(sql, reader) for reader in (made.reader, made.by_scan))
+        outcomes = ["right" if r == expected else r[:100] if isinstance(r, str) else "wrong" for r in (rows, by_scan)]
+        found.append((history, *outcomes, by_index and not without, bool(expected), seed, sql))
+    made.close()
+    return found
+
+
+if __name__ == "__main__":
+    step = max(1, count // processes)
+    parts = [(h, range(s, min(s + step, first + count))) for h in test.HISTORIES for s in range(first, first + count, step)]
+    with multiprocessing.get_context("spawn").Pool(processes) as pool:
+        found = [one for part in pool.imap_unordered(compare, parts) for one in part]
+    for history in test.HISTORIES:
+        of = [one for one in found if one[0] == history]
+        print(history, len(of), "with the index", dict(collections.Counter(one[1] for one in of)))
+        print("  without", dict(collections.Counter(one[2] for one in of)))
+        print("  from the index now", sum(one[3] for one in of), "with rows", sum(one[4] for one in of))
+    for history, *outcomes, _, _, seed, sql in found:
+        if outcomes != ["right", "right"]:
+            print(history, *outcomes, seed, sql)

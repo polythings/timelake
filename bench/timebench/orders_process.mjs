@@ -79,6 +79,11 @@ const commands = {
   async retain(table) {
     await commands.open(table)
   },
+  /** Merges the table's files. */
+  async compact(table) {
+    writer = new TableWriter(store, root, table)
+    await writer.maintain({ retention: false, expire: false })
+  },
   /** A writer has no such call: one append says that the table has to be loaded again, and the next one does that. */
   async refresh() {
     refreshed = true

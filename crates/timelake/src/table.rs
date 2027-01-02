@@ -332,9 +332,15 @@ impl Table {
         self.version.clone()
     }
 
+    /// This version with its `files`, all of them.
     pub(crate) fn with_files(mut self, files: Arc<Vec<LiveEntry>>) -> Self {
         self.version.files = Some(files);
         self
+    }
+
+    /// This version for reads of `files` only, which are some of its own. Its index has the other ones' rows too.
+    pub(crate) fn with_only(self, files: Arc<Vec<LiveEntry>>) -> Self {
+        self.with_files(files).without_index()
     }
 
     /// This version for a read that gets each row once, the latest write of it, also if the table's settings say that
@@ -594,6 +600,13 @@ impl Table {
     pub(crate) fn index_by_series(&self) -> Option<String> {
         let counts = self.contract().index_counts() && !self.version.index_gone.load(Ordering::Relaxed);
         self.last_value_index().filter(|_| counts)
+    }
+
+    /// Whether that index has every series with rows in the table. Releases up to 0.7.0 left series out: those whose newest
+    /// row was past the retention in a partition that stayed (#281), and those with rows from before an index that an append
+    /// began (#366). So no such release may have changed the table other than by appends that extended an index.
+    pub(crate) fn index_has_every_series(&self) -> bool {
+        self.index_by_series().is_some() && self.summary_value(summary::BY_FIELD_ID_AFTER) == Some("0")
     }
 
     /// Lets queries on this version read the data files, since the file of its last-value index is gone.

@@ -334,7 +334,7 @@ async fn appended_since(table: &Table, newer: &Table) -> Result<Option<Table>> {
     }
     let known = table.current_snapshot().map_or(0, |s| s.sequence_number());
     let files = newer.files().await?.iter().filter(|f| f.sequence_number > known).cloned().collect();
-    Ok(Some(newer.clone().with_files(Arc::new(files))))
+    Ok(Some(newer.clone().with_only(Arc::new(files))))
 }
 
 #[cfg(test)]

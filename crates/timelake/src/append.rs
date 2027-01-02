@@ -265,7 +265,7 @@ impl Table {
         let entries = futures::future::try_join_all(own.map(|manifest| self.lake().manifest(manifest))).await?;
         let added = |entry: &&LiveEntry| entry.status == ManifestStatus::Added && entry.snapshot_id == id;
         let files = entries.iter().flat_map(|entries| entries.iter()).filter(added).cloned().collect();
-        all_rows(&self.clone().without_check().with_files(Arc::new(files))).await
+        all_rows(&self.clone().without_check().with_only(Arc::new(files))).await
     }
 
     /// Writes each partition's rows to Parquet, a few partitions at a time. Every partition's write

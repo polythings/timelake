@@ -1898,7 +1898,7 @@ async fn rows_before(raw: &Table, files: &[LiveEntry], after: i64, until: i64) -
     let mut rows = rows_after(&whole, Some(after));
     if rows_after(&partly, Some(after)) > 0 {
         let partly = partly.into_iter().filter(|f| f.sequence_number > after).collect();
-        rows += crate::query::rows_older_than(&raw.clone().with_files(std::sync::Arc::new(partly)), until).await?;
+        rows += crate::query::rows_older_than(&raw.clone().with_only(std::sync::Arc::new(partly)), until).await?;
     }
     Ok(rows)
 }
