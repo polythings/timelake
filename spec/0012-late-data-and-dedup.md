@@ -3,7 +3,7 @@ number: 12
 title: Late data and dedup on read
 area: Writing
 status: done
-updated: 2026-12-24
+updated: 2027-01-02
 versions: [0.5.0, unreleased]
 related: [4, 19, 27, 30]
 issues: [38, 66, 106]
@@ -11,9 +11,9 @@ issues: [38, 66, 106]
 
 # 12. Late data and dedup on read
 
-**Done** · updated 2026-12-24 · versions 0.5.0, unreleased · milestone: [Exact answers before compaction](milestones/exact-before-compaction.md)
+**Done** · updated 2027-01-02 · versions 0.5.0, unreleased · milestone: [Exact answers before compaction](milestones/exact-before-compaction.md)
 · related: [spec 4](0004-table-contract.md), [spec 19](0019-compaction.md), [spec 27](0027-rollups.md), [spec 30](0030-signal-aggregates.md)
-· decision records: [No hidden column with an id of the series](decisions/0004-no-hidden-series-id.md), [New rows can land in objects before they are committed, off by default](decisions/0041-landing-objects.md)
+· decision records: [No hidden column with an id of the series](decisions/0004-no-hidden-series-id.md), [New rows can land in objects before they are committed, off by default](decisions/0041-landing-objects.md), [Late rows wait beside the file of their day](decisions/0097-late-files-wait.md)
 
 ## Summary
 
@@ -48,7 +48,9 @@ Late data is normal: it lands in its time partition and each commit records the 
 - **Measured (2026-10-16, IIoT 50 machines × 9 days, before maintenance, laptop):** keys-first was slower on every query (1.3–6×; pass 2's anti-join probe costs more than merging the value columns), so merge is the default and keys-first stays a setting.
 - **What made merge cheap:** splitting by the series hash inside the dedup operator (DataFusion otherwise re-sorts each slice), keeping each series whole in one slice so windows and groups by series need no new sort, filtering rows by key filters and a join's runtime filters before the merge, and comparing neighbouring keys column by column instead of row by row. Window queries (`gaps`, `time-above-limit`) then cost the same with and without dedup; scans of every row (`daily-stats`) still cost 2.6×, which cold-partition compaction removes (1.1×), leaving only the newest day to merge.
 
-**Cold partitions compact sooner (built 2026-10-16, setting `compact-cold-after`).** Inline maintenance rewrites a partition into one sorted, duplicate-free file once its time range ended longer ago than the setting (default 1 hour) and it has more than one file. Backfill into a cold partition triggers the same rewrite after `compact-min-files` new files, not after every append. Dedup on read then only touches the current partitions, and DuckDB sees copies for a shorter time.
+**Cold partitions compact sooner (built 2026-10-16, setting `compact-cold-after`).** Inline maintenance rewrites a partition into one sorted, duplicate-free file once its time range ended longer ago than the setting (default 1 hour) and it has more than one file. Dedup on read then only touches the current partitions, and DuckDB sees copies for a shorter time.
+
+**Late files wait in tiers of their own (unreleased, #66, setting `compact-late-percent`).** Until 0.7.0, every second small file in a cold partition rewrote all of it, so with steady late data each commit wrote the whole day before again. Now the files that come later are merged with each other in size tiers, like those of a current partition. All of them go into the partition's largest file when they have 25 percent of its size, or when no file has come to the partition for `compact-cold-after`. The time is that of the commits, not of the rows. A commit whose snapshot has expired counts as long ago. In a partition of more than two target sizes, late files only go into each other, as before. Files not in the order of the key are rewritten at once. Among the appends of several writers, one does it ([spec 20](0020-maintenance.md)). `timelake maintain` still rewrites each partition that has two small files. Options and measurements: [decision 97](decisions/0097-late-files-wait.md).
 
 ## Open questions and issues
 
@@ -63,3 +65,4 @@ Late data is normal: it lands in its time partition and each commit records the 
 - 2026-10-19: specs regrouped one per feature, with milestones on the roadmap.
 - 2026-12-24: files that aren't sorted by the key are merged with `keys-first` too (#291); it lists older copies by row
   number (#305)
+- 2027-01-02: late files of a cold partition wait in tiers of their own (#66)

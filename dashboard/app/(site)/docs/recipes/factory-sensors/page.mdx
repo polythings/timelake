@@ -118,5 +118,5 @@ Queries on `plant.readings` use it on their own if their buckets and aggregates 
 ## What to watch
 
 - **How long to keep the data.** The sample data is from January 2026, and a retention deletes what is older, so the commands above set none. For your own table: `timelake alter plant.readings --set retention=2y`. A rollup has a [retention of its own](/docs/rollups), so the values per minute can stay for longer than the readings.
-- **A gateway that was offline** sends its readings hours later. They are found right away, but each time they arrive for a day that was already compacted, inline maintenance rewrites that day. If that happens every day, set [`compact-cold-after`](/docs/settings#compact-cold-after) to more than the usual delay, for example `timelake alter plant.readings --set compact-cold-after=8h`.
+- **A gateway that was offline** sends its readings hours later. They are found right away. For a day that was already compacted, they stay in small files until they are worth rewriting the day, or no more come for an hour ([late rows](/docs/architecture#compaction)).
 - **Values of several types.** Keep numbers, states, and texts in different tables, or in different columns of which each row fills one.

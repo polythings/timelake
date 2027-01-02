@@ -3,7 +3,7 @@ number: 19
 title: Compaction
 area: Maintenance
 status: done
-updated: 2026-12-24
+updated: 2027-01-02
 versions: [0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased]
 related: [5, 12, 13, 20]
 issues: [12, 49, 52, 61, 66, 68, 69, 70, 77, 135, 291]
@@ -11,9 +11,9 @@ issues: [12, 49, 52, 61, 66, 68, 69, 70, 77, 135, 291]
 
 # 19. Compaction
 
-**Done** · updated 2026-12-24 · versions 0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Exact answers before compaction](milestones/exact-before-compaction.md), [Writes from JavaScript](milestones/javascript-writes.md)
+**Done** · updated 2027-01-02 · versions 0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Exact answers before compaction](milestones/exact-before-compaction.md), [Writes from JavaScript](milestones/javascript-writes.md)
 · related: [spec 5](0005-file-layout.md), [spec 12](0012-late-data-and-dedup.md), [spec 13](0013-wasm-writes.md), [spec 20](0020-maintenance.md)
-· decision records: [Tables are partitioned by day unless told otherwise](decisions/0007-day-partitions.md), [Appends merge files of similar size](decisions/0017-size-tiered-compaction.md), [Compaction merges sorted files as a stream](decisions/0018-streaming-merge.md)
+· decision records: [Tables are partitioned by day unless told otherwise](decisions/0007-day-partitions.md), [Appends merge files of similar size](decisions/0017-size-tiered-compaction.md), [Compaction merges sorted files as a stream](decisions/0018-streaming-merge.md), [Late rows wait beside the file of their day](decisions/0097-late-files-wait.md)
 
 ## Summary
 
@@ -37,7 +37,8 @@ one file.
   reason are merged with each other: those of one commit have no key in common.
 - **Cold partitions (0.5.0, setting `compact-cold-after`):** once newer data is that far (default 1 hour) past a
   partition's end, inline maintenance rewrites it into one sorted, duplicate-free file when it has more than one file.
-  Dedup on read then only touches the current partitions.
+  Dedup on read then only touches the current partitions. Files that come after that wait until they are worth a rewrite
+  (unreleased, setting `compact-late-percent`, [spec 12](0012-late-data-and-dedup.md)).
 - **Not past the retention (unreleased):** files that retention is about to drop, or keeps for a rollup, are left as they
   are ([spec 27](0027-rollups.md)). That is a whole partition, unless other files in it have later rows (#347): those
   are merged with each other, but not across a file that is past the retention.

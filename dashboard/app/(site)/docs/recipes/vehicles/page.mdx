@@ -139,6 +139,6 @@ A filter on one vehicle reads only the parts of the files that have it, since th
 ## What to watch
 
 - **How long to keep the data.** The sample data is from January 2026, and a retention deletes what is older, so the commands above set none. For your own table: `timelake alter fleet.positions --set retention=1y`.
-- **Positions that arrive late.** They can be queried as soon as they are written. If they belong to a day that was already compacted, inline maintenance rewrites the day. With vehicles that are offline for hours each day, set [`compact-cold-after`](/docs/settings#compact-cold-after) above the usual delay: `timelake alter fleet.positions --set compact-cold-after=12h`.
+- **Positions that arrive late.** They can be queried as soon as they are written. If they belong to a day that was already compacted, they stay in small files until they are worth rewriting the day, or no more come for an hour ([late rows](/docs/architecture#compaction)).
 - **Positions sent twice** are one row, if the vehicle and the time are the same.
 - **Personal data.** A vehicle’s positions can say where a person was. Timelake can’t delete the rows of one vehicle yet, only whole partitions by [retention](/docs/settings#retention).

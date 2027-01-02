@@ -869,5 +869,18 @@
     "summary": "Measured, and not built. In the usual run, where the narrower rollups are refreshed first, the wide ones find what they need, so nothing changes. If a wide rollup is refreshed or queried alone, it only helps when no row is late: even 2% late rows are in nearly every minute of the day, so nearly all of the day is read from rows. That case isn't worth a second way to compute buckets, each of which has to be right with deletes, corrections, and rows that come during a refresh.",
     "specs": [27],
     "issues": [808]
+  },
+  {
+    "number": 97,
+    "slug": "0097-late-files-wait",
+    "title": "Late rows wait beside the file of their day",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2027-01-02",
+    "confidence": "medium",
+    "rawData": "all",
+    "summary": "Late files are merged among themselves, and go into the day's file at 25% of its size (`compact-late-percent`), or when the day has got no file for `compact-cold-after`. This writes a tenth of the bytes that a rewrite at each commit does, with no more files than before. A number of files writes more the larger the day is, and leaves the last files for good. Shares of 10% and 25% are equal for late rows, and 25% is better for a load of history. The price is that a query over a whole day is slower while its late rows wait.",
+    "specs": [12, 19, 20],
+    "issues": [66]
   }
 ]

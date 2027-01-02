@@ -278,6 +278,15 @@ impl Turns {
         })
     }
 
+    /// Whether to merge files of a partition because none has come since the commit `last` for `wait_ms`. `None` if that
+    /// commit has expired: then it is long ago, and [`Turns::merge`] says whose turn it is.
+    pub(super) fn quiet(&self, last: i64, wait_ms: i64) -> Option<bool> {
+        let listed = self.commits.iter().find(|c| c.sequence_number == last)?;
+        let due_ms = listed.timestamp_ms.saturating_add(wait_ms);
+        let since = self.passed(|ms| ms >= due_ms, last);
+        Some(since.is_some_and(|since| self.any(since, |_| true)))
+    }
+
     /// The oldest commit whose partitions an append looks at besides its own: what one made due before that is done by
     /// those that write there.
     pub(super) fn recent(&self) -> Option<i64> {

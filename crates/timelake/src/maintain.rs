@@ -1188,6 +1188,43 @@ mod tests {
         }
     }
 
+    /// Late rows for a day that was merged wait in files of their own, while queries count rows that came twice once. The
+    /// day is rewritten for them by `maintain`, or by an append each time with `compact-late-percent = off`.
+    #[tokio::test]
+    async fn late_rows_wait_beside_a_merged_day() {
+        const DAY: i64 = 86_400_000_000;
+        for (setting, files_on_day_one) in [(None, 3), (Some("off"), 1)] {
+            let (lake, _store) = faulty_lake();
+            let mut o = opts();
+            if let Some(v) = setting {
+                o.properties.insert(crate::property::COMPACT_LATE_PERCENT.into(), v.into());
+            }
+            let mut t = lake.create_table("iot.r", &schema(), o).await.unwrap();
+            let day: Vec<_> =
+                (0..20_000).map(|i| (T0 + i, 1, f64::from(i32::try_from(i * i % 9_973).unwrap()))).collect();
+            t = t.append(&[batch(&day)], AppendOptions::default()).await.unwrap().0;
+            t = t.append(&[batch(&[(T0 + 2 * DAY, 1, 2.0)])], AppendOptions::default()).await.unwrap().0;
+            // A new value for a reading that is there, and a reading that isn't.
+            for late in [(T0, 1, -1.0), (T0 + 30_000, 1, -2.0)] {
+                t = t.append(&[batch(&[late])], AppendOptions::default()).await.unwrap().0;
+            }
+            let on_day_one = |files: &[crate::LiveEntry]| {
+                let first = files.iter().map(|f| file_partition(&f.data_file)).min().unwrap();
+                files.iter().filter(|f| file_partition(&f.data_file) == first).count()
+            };
+            assert_eq!(on_day_one(&t.files().await.unwrap()), files_on_day_one, "{setting:?}");
+            for merged in [false, true] {
+                if merged {
+                    t = t.maintain(MaintainOptions::default()).await.unwrap().0;
+                    assert_eq!(on_day_one(&t.files().await.unwrap()), 1, "{setting:?}");
+                }
+                let values = values_of_device_1(&lake).await;
+                assert_eq!(values.len(), 20_002, "{setting:?}, merged: {merged}");
+                assert_eq!(values.iter().filter(|v| **v < 0.0).sum::<f64>(), -3.0, "{setting:?}, merged: {merged}");
+            }
+        }
+    }
+
     /// Tiered compaction merges files of a similar size. When a file of another size lies between
     /// them in commit order and rewrites a key, its newer value must still win.
     #[tokio::test]

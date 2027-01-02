@@ -121,6 +121,9 @@ pub mod property {
     /// Inline maintenance rewrites a partition whole (sorted, duplicates removed) once the table
     /// holds data newer than the partition's end by this much, or `off`.
     pub const COMPACT_COLD_AFTER: &str = "timelake.compact-cold-after";
+    /// Inline maintenance merges late rows into such a partition's file once they have this share of its size, in
+    /// percent, or `off` for each time.
+    pub const COMPACT_LATE_PERCENT: &str = "timelake.compact-late-percent";
     /// The maintenance after one append stops refreshing rollups after this many values (rows × columns) of the table,
     /// and later appends go on, or `off`.
     pub const INLINE_MAINTENANCE_VALUES: &str = "timelake.inline-maintenance-values";

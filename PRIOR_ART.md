@@ -30,6 +30,7 @@ Methods we adopted or plan to, and implemented ourselves.
 | Idea | From | License of the source | Where in Timelake |
 |---|---|---|---|
 | Size-tiered compaction (D19) | [Apache Cassandra](https://cassandra.apache.org) (SizeTieredCompactionStrategy) | Apache-2.0 | `maintain.rs` |
+| Late rows merged among themselves before they go into the older data (#66) | [SlateDB](https://slatedb.io) (segments with a first level of their own, RFC 0024), [Prometheus](https://prometheus.io) (blocks for samples out of order) | Apache-2.0 | `plan.rs`; [spec 12](spec/0012-late-data-and-dedup.md) |
 | Table layout readable with no catalog service (D17) | Iceberg's Hadoop catalog | Apache-2.0 | `lake.rs`; docs Architecture |
 | Stage on a branch, check, then publish (backfill, planned) | Iceberg branches (write-audit-publish) | Apache-2.0 | [spec 15](spec/0015-backfill.md) |
 | `quality` column (good / uncertain / bad) | OPC UA | Specification |  |

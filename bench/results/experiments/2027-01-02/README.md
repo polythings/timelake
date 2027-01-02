@@ -10,3 +10,4 @@
 - [What it costs to sort a join by both sides](join-order/README.md) ([decision 91](../../../../spec/decisions/0091-one-order-after-a-join.md))
 - [Buckets from narrower buckets and rows](mixed-buckets/README.md) ([decision 93](../../../../spec/decisions/0093-no-mixed-buckets.md))
 - [Apache IoTDB and Apache Cassandra beside Timelake](iot-databases/README.md)
+- [When late rows go into the file of their day](late-files/README.md) (#66, [decision 97](../../../../spec/decisions/0097-late-files-wait.md))

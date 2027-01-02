@@ -121,6 +121,18 @@
   },
   {
     "default": {
+      "value": "25"
+    },
+    "description": "How inline maintenance merges rows that arrive for a partition after `compact-cold-after`. Their files are merged with each other in size tiers. They go into the partition's largest file once they have this share of its size, in percent, or no file has come for `compact-cold-after`. `off` rewrites the partition each time it has two small files.",
+    "kind": "count or off",
+    "levels": ["table"],
+    "name": "compact-late-percent",
+    "property": "timelake.compact-late-percent",
+    "since": "0.8.0",
+    "sql": "timelake.compact_late_percent"
+  },
+  {
+    "default": {
       "value": "15000000"
     },
     "description": "The maintenance after one append stops refreshing rollups once it has read about this many values of the table, which are rows times its columns, for all rollups together. The next appends go on, without waiting for the refresh interval. Only a single bucket that has more is computed at once. So an append after a load of history doesn't wait until all its buckets are computed. Until they are, queries read the table's rows for them. `off` refreshes all at once.",

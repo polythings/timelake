@@ -1,0 +1,78 @@
+//! Replays batches (Arrow IPC, a file a commit) into a new table, and says what maintenance cost and how reads are after it.
+//! late DATA LAKE NAME [MODE,MODE] [setting=value …]. Modes: rollup; outside (maintenance by itself every 6 commits);
+//! history (every other series first, the rest afterwards into closed days).
+use std::{collections::HashMap, fs, time::Instant};
+use timelake::arrow::{array::*, compute::*, ipc::reader::FileReader, util::display::array_value_to_string};
+use timelake::{AppendOptions, Lake, MaintainOptions, Session, TableOptions};
+fn text(b: &[RecordBatch]) -> String {
+    let b = &b.iter().find(|b| b.num_rows() > 0).unwrap();
+    (0..b.num_columns()).map(|c| array_value_to_string(b.column(c), 0).unwrap()).collect::<Vec<_>>().join("/")
+}
+#[tokio::main]
+async fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let (data, lake, name, modes) = (&args[1], &args[2], &args[3], args[4].split(',').collect::<Vec<_>>());
+    let mut properties: HashMap<String, String> = args[5..].iter().map(|p| p.split_once('=').unwrap()).map(|(k, v)| (format!("timelake.{k}"), v.into())).collect();
+    let outside = modes.contains(&"outside");
+    if outside { properties.insert("timelake.auto-maintain".into(), "false".into()); }
+    let mut files: Vec<_> = fs::read_dir(data).unwrap().map(|f| f.unwrap().path()).collect();
+    files.sort();
+    let mut batches: Vec<Vec<RecordBatch>> = files.iter().map(|f| FileReader::try_new(fs::File::open(f).unwrap(), None).unwrap().map(Result::unwrap).collect()).collect();
+    if modes.contains(&"history") {
+        let half = |odd: bool| batches.iter().map(|c| c.iter().map(|b| {
+            let tags = cast(b.column_by_name("tag").unwrap(), &timelake::arrow::datatypes::DataType::Utf8).unwrap();
+            let keep: BooleanArray = tags.as_string::<i32>().iter().map(|t| Some((t.unwrap().bytes().map(u32::from).sum::<u32>() % 2 == 1) == odd)).collect();
+            filter_record_batch(b, &keep).unwrap()
+        }).collect::<Vec<_>>()).collect::<Vec<_>>();
+        batches = half(false).into_iter().chain(half(true)).collect();
+    }
+    if let Ok(stop) = std::env::var("STOP") { batches.truncate(stop.parse().unwrap()); }
+    let _ = fs::remove_dir_all(lake);
+    fs::create_dir_all(lake).unwrap();
+    let lake = Lake::open(lake, HashMap::new()).unwrap();
+    let options = TableOptions { time_column: Some("time".into()), series_key: vec!["tag".into()], dedup: Some(true), properties, ..Default::default() };
+    let mut table = lake.create_table("b.readings", &batches[0][0].schema(), options).await.unwrap();
+    if modes.contains(&"rollup") {
+        Session::new(lake.clone()).sql("CREATE MATERIALIZED ROLLUP b.r_1m AS SELECT time_bucket(INTERVAL '1 minute', time) AS bucket, tag, avg(value), max(value), count(*) AS n FROM b.readings GROUP BY 1, 2 WITH (refresh_interval = '0s')").await.unwrap().collect().await.unwrap();
+        table = lake.table("b.readings").await.unwrap();
+    }
+    let (begin, mut merging, mut bytes, mut merges, mut written, mut times, mut most) = (Instant::now(), 0.0, 0u64, 0, 0u64, vec![], 0);
+    for (i, batch) in batches.iter().enumerate() {
+        let start = Instant::now();
+        let (next, done) = table.append(batch, AppendOptions::default()).await.unwrap();
+        written += done.bytes;
+        table = next;
+        let m = if outside && i % 6 == 5 { let (next, m) = table.maintain(MaintainOptions::default()).await.unwrap(); table = next; Some(m) } else { done.maintenance.map(|m| m.unwrap()) };
+        let took = start.elapsed().as_secs_f64();
+        times.push(took);
+        if let Some(m) = m { if m.rows_rewritten > 0 { merges += 1; bytes += m.bytes_rewritten; merging += took; } }
+        most = most.max(table.files().await.unwrap().len());
+    }
+    let load = begin.elapsed().as_secs_f64();
+    times.sort_by(f64::total_cmp);
+    let count = table.files().await.unwrap().len();
+    let s = Session::new(lake.clone());
+    let days = text(&s.sql("SELECT date_trunc('day', min(time)), date_trunc('day', max(time)) FROM b.readings").await.unwrap().collect().await.unwrap());
+    let (old, new) = days.split_once('/').unwrap();
+    let all = "SELECT count(*), sum(CAST(value AS DECIMAL(30, 6))) FROM b.readings";
+    let check = text(&s.sql(all).await.unwrap().collect().await.unwrap());
+    let mut reads = vec![];
+    for day in [old, new] {
+        for sql in [
+            format!("SELECT tag, avg(value), max(value), count(quality) FROM b.readings WHERE time >= TIMESTAMP '{day}' AND time < TIMESTAMP '{day}' + INTERVAL '1 day' GROUP BY tag"),
+            format!("SELECT time, value FROM b.readings WHERE tag = 'M00007.pressure' AND time >= TIMESTAMP '{day}' + INTERVAL '4 hours' AND time < TIMESTAMP '{day}' + INTERVAL '5 hours'"),
+        ] {
+            let mut t = vec![];
+            for _ in 0..9 { let b = Instant::now(); s.sql(&sql).await.unwrap().collect().await.unwrap(); t.push(b.elapsed().as_secs_f64() * 1e3); }
+            t.sort_by(f64::total_cmp);
+            reads.push(format!("{:.1}", t[4]));
+        }
+    }
+    let rollup = if modes.contains(&"rollup") { text(&s.sql("SELECT sum(n), count(*) FROM b.r_1m").await.unwrap().collect().await.unwrap()) } else { String::new() };
+    let t = Instant::now();
+    table.maintain(MaintainOptions::default()).await.unwrap();
+    let full = t.elapsed().as_secs_f64();
+    let after = text(&Session::new(lake).sql(all).await.unwrap().collect().await.unwrap());
+    println!("| {name} | {} | {load:.1} | {merging:.1} | {:.0} | {:.0} | {merges} | {:.0} | {:.0} | {count} / {most} | {} | {full:.2} | {} | {check} {rollup} |",
+        args[4], times[times.len() / 2] * 1e3, times[times.len() * 95 / 100] * 1e3, written as f64 / 1e6, bytes as f64 / 1e6, reads.join(" / "), if check == after { "same" } else { "DIFFERS" });
+}
