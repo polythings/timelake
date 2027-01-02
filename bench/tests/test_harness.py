@@ -148,6 +148,7 @@ def test_a_run_ingests_maintains_and_queries(system: str, config: BenchConfig) -
     header = records[0]
     assert header["workload"] == "tiny"
     assert header["target"] == "local"
+    assert header["timeout_s"] == 600
     assert len(header["commit"]) == 40
     # The commit is the harness's; the hash says which build of Timelake it measured.
     assert ("builds" in header) == (system == "timelake")
@@ -494,6 +495,14 @@ def test_the_freshness_probe_is_fully_translated(reader: str) -> None:
     assert "@" not in apply_dialect(probe.sql, DIALECTS[reader])
 
 
+def test_the_freshness_probe_uses_the_types_iotdb_has() -> None:
+    probe = Tiny().freshness_query()
+    assert probe is not None
+    sql = probe.sql_for("iotdb", Tuning.DEFAULT)
+    assert "AS INT64) AS newest" in sql
+    assert "BIGINT" not in sql
+
+
 def test_lag_counts_from_the_oldest_commit_the_reader_missed() -> None:
     commits = [Commit(10.0, 100), Commit(11.0, 200), Commit(12.0, 300), Commit(20.0, 400)]
     assert lag(commits, 15.0, 300) == 0.0  # saw everything finished before the probe
@@ -560,6 +569,49 @@ def test_tsbs_arrivals_hold_each_window_of_every_table(tmp_path: Path, monkeypat
         [("diagnostics", [2])],
         [("readings", [3]), ("diagnostics", [3])],
     ]
+
+
+def test_tsbs_rows_can_be_late_and_arrive_twice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import pyarrow.parquet as pq
+
+    from timebench.workloads.tsbs import TsbsIot
+
+    start, n = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc), 10_000
+    times = pa.array([start + dt.timedelta(seconds=10 * i) for i in range(n)], pa.timestamp("us", tz="UTC"))
+    table = pa.table({"time": times, "tags_id": pa.array(range(n), pa.int32())})
+    for name in ("readings", "diagnostics"):
+        pq.write_table(table, tmp_path / f"{name}.parquet")
+    monkeypatch.setattr(TsbsIot, "data_dir", tmp_path)
+
+    workload = TsbsIot("small", late="20:6", twice=2)
+    assert workload.params() == {"window_minutes": 5, "seed": 123, "late": "20:6:uniform", "twice": 2}
+    assert workload.spec("readings").dedup
+    assert not TsbsIot("small").spec("readings").dedup
+    batches = [data for arrival in workload.stream() for name, data in arrival if name == "readings"]
+    newest, late = start, 0
+    for data in batches:
+        seen = data["time"].to_pylist()
+        late += sum(newest - t > dt.timedelta(minutes=70) for t in seen)
+        assert all(newest - t <= dt.timedelta(hours=7, minutes=10) for t in seen)
+        newest = max(newest, *seen)
+    rows = pa.concat_tables(batches)["tags_id"].to_pylist()
+    assert set(rows) == set(range(n)), "every row arrives"
+    assert 0.01 < len(rows) / n - 1 < 0.03
+
+    on_time = [data for arrival in TsbsIot("small", twice=2).stream() for name, data in arrival if name == "readings"]
+    assert 0.01 < sum(data.num_rows for data in on_time) / n - 1 < 0.03
+    assert 0.12 < late / n < 0.21
+
+
+def test_a_device_has_one_row_at_a_time_where_rows_arrive_twice() -> None:
+    from timebench.workloads.tsbs import one_per_key
+
+    at = [dt.datetime(2026, 1, 1, second=s, tzinfo=dt.timezone.utc) for s in (1, 1, 0, 1, 1)]
+    times = pa.array(at, pa.timestamp("us", tz="UTC"))
+    rows = pa.table(
+        {"time": times, "tags_id": pa.array([1, 2, 1, 1, 3], pa.int32()), "velocity": [5.0, 1.0, 2.0, None, 3.0]}
+    )
+    assert one_per_key(rows)["velocity"].to_pylist() == [1.0, 2.0, None, 3.0]
 
 
 def test_ingest_seconds_leave_out_resetting_the_last_run(
@@ -1109,3 +1161,11 @@ def test_the_config_reaches_worker_processes_unchanged(tmp_path: Path) -> None:
     back = BenchConfig.from_env(config.to_env())
     assert dataclasses.replace(back, proxy=PROBE_PROXY) == config
     assert back.proxy.address == PROBE_PROXY.address
+
+
+def test_the_old_runner_asks_no_query_that_is_for_one_reader() -> None:
+    import run
+
+    names = [name for name, _ in run.load_queries("iot_point", "duckdb")]
+    assert "one-truck-latest" in names
+    assert not [name for name in names if "[" in name]

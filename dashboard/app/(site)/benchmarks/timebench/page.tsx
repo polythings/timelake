@@ -176,6 +176,18 @@ const TIMED: { readers: string; where: string; answer: string; before: string }[
     before: "The connection is open",
   },
   {
+    readers: "Cassandra",
+    where: "The server, and the client for what CQL can't do",
+    answer: "An Arrow table",
+    before: "The session is open",
+  },
+  {
+    readers: "IoTDB",
+    where: "The server",
+    answer: "The blocks of columns that the server sends, in the client's memory",
+    before: "The session is open",
+  },
+  {
     readers: "ClickHouse and InfluxDB",
     where: "The server",
     answer: "An Arrow table",
@@ -232,9 +244,9 @@ function WhatIsTimed() {
             Timelake, so the rankings say it beside its time.
           </li>
           <li>
-            <span className="text-foreground">TimescaleDB and QuestDB</span> are timed until their answer is in the
-            client, but not turned into values that a program can use. Python takes about 0.5 ms for 1,000 values. This
-            favours them.
+            <span className="text-foreground">TimescaleDB, QuestDB, and IoTDB</span> are timed until their answer is in
+            the client, but not turned into values that a program can use. Python takes about 0.5 ms for 1,000 values.
+            This favours them.
           </li>
           <li>
             <span className="text-foreground">Database servers</span> are running and warm, while lake systems start

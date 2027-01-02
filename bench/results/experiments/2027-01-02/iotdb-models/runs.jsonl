@@ -1,0 +1,13 @@
+{"model": "table, rows by time", "load_s": 21.583830882998882, "client_cpu_s": 3.2527214949999994, "rows": 12550030}
+{"model": "table", "load_s": 12.66152152200084, "client_cpu_s": 4.6859286110000005, "rows": 12550030, "bytes": 85435515}
+{"model": "tree", "load_s": 9.677873169996019, "client_cpu_s": 4.075680990999999, "rows": 12550030, "bytes": "['42.27 MB', '43.17 MB']"}
+{"model": "table", "read": "newest value of one tag", "first_ms": 198.70646900380962, "median_ms": 22.189745999639854, "rows": 1, "sql": "SELECT last(time), last_by(value, time) FROM readings WHERE tag = 'M00007.pressure'"}
+{"model": "tree", "read": "newest value of one tag", "first_ms": 77.48167899990221, "median_ms": 6.660506496700691, "rows": 1, "sql": "SELECT LAST value FROM root.models.M00007.pressure"}
+{"model": "table", "read": "newest value of every tag", "first_ms": 149.15699000266613, "median_ms": 36.4101640006993, "rows": 500, "sql": "SELECT tag, last(time), last_by(value, time) FROM readings GROUP BY tag"}
+{"model": "tree", "read": "newest value of every tag", "first_ms": 178.77891800162615, "median_ms": 33.36888299963903, "rows": 500, "sql": "SELECT LAST value FROM root.models.**"}
+{"model": "table", "read": "one tag, an hour", "first_ms": 102.01144999882672, "median_ms": 16.164471504453104, "rows": 3600, "sql": "SELECT time, value FROM readings WHERE tag = 'M00007.pressure' AND time >= 2026-01-02T23:00:00 ORDER BY time"}
+{"model": "tree", "read": "one tag, an hour", "first_ms": 50.24332899483852, "median_ms": 6.457984000007855, "rows": 3600, "sql": "SELECT value FROM root.models.M00007.pressure WHERE time >= 2026-01-02T23:00:00"}
+{"model": "table", "read": "one tag, a day", "first_ms": 39.920308998262044, "median_ms": 19.123634501738707, "rows": 86400, "sql": "SELECT time, value FROM readings WHERE tag = 'M00007.pressure' AND time >= 2026-01-02T00:00:00 ORDER BY time"}
+{"model": "tree", "read": "one tag, a day", "first_ms": 16.207176995521877, "median_ms": 13.374669000768336, "rows": 86400, "sql": "SELECT value FROM root.models.M00007.pressure WHERE time >= 2026-01-02T00:00:00"}
+{"model": "table", "read": "one tag, hourly means of all its days", "first_ms": 73.32909300021129, "median_ms": 16.67983449806343, "rows": 48, "sql": "SELECT date_bin(1h, time), avg(value), min(value), max(value) FROM readings WHERE tag = 'M00007.pressure' GROUP BY 1 ORDER BY 1"}
+{"model": "tree", "read": "one tag, hourly means of all its days", "first_ms": 58.319795003626496, "median_ms": 11.583437502849847, "rows": 48, "sql": "SELECT avg(value), min_value(value), max_value(value) FROM root.models.M00007.pressure GROUP BY ([2026-01-01T00:00:00, 2026-01-03T00:00:00), 1h)"}

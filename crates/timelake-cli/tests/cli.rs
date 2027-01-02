@@ -360,6 +360,25 @@ fn fails(warehouse: &Path, args: &[&str]) -> String {
     failing(warehouse, args).1
 }
 
+/// The query fails once its rows are in temporary files, while other threads still write and read some.
+#[test]
+fn a_failed_query_leaves_no_temporary_files() {
+    const QUERY: &str = "SELECT sum(r / (v - 1500000)) FROM (SELECT v, row_number() OVER (ORDER BY v) AS r FROM \
+                         (SELECT (value * 7919) % 3000017 AS v FROM generate_series(1, 3000000)))";
+    let dir = tempfile::tempdir().unwrap();
+    let temporary = dir.path().join("temporary");
+    std::fs::create_dir(&temporary).unwrap();
+    for _ in 0..5 {
+        let mut query = Command::new(env!("CARGO_BIN_EXE_timelake"));
+        query.arg("-w").arg(dir.path().join("warehouse")).args(["sql", "--set", "memory-limit=34000000", QUERY]);
+        let ended = query.env("TMPDIR", &temporary).output().unwrap();
+        let said = String::from_utf8_lossy(&ended.stderr);
+        assert!(!ended.status.success() && said.contains("Divide by zero"), "{said}");
+        let left: Vec<_> = temporary.read_dir().unwrap().map(|entry| entry.unwrap().path()).collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+}
+
 #[test]
 fn a_warehouse_is_in_the_folder_that_was_named() {
     let dir = tempfile::tempdir().unwrap();

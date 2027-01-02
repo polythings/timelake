@@ -291,7 +291,7 @@
     "title": "Filter pushdown",
     "area": "Reading",
     "status": "done",
-    "updated": "2026-12-30",
+    "updated": "2027-01-02",
     "versions": ["0.7.0", "unreleased"],
     "summary": "Late materialization: the reader applies filters while decoding Parquet and decodes the other columns only for rows that pass. It helps on local disk and costs a round trip per row group on object storage, so the default turns it on for local files only.",
     "related": [21, 22],
@@ -343,7 +343,7 @@
     "title": "Materialized rollups",
     "area": "Reading",
     "status": "done",
-    "updated": "2027-01-01",
+    "updated": "2027-01-02",
     "versions": ["0.5.0", "0.7.0", "unreleased"],
     "summary": "A rollup is a Timelake table of aggregates per time bucket, defined in SQL, refreshed incrementally from the raw table's changed buckets, and used automatically by the reader with exact answers. Coarser queries and fewer keys are answered by re-aggregating a rollup, and wider rollups are computed from narrower ones.",
     "related": [12, 28, 30, 31],
@@ -564,11 +564,13 @@
     "title": "Benchmark harness: timebench",
     "area": "Benchmarks",
     "status": "in-progress",
-    "updated": "2026-12-26",
+    "updated": "2027-01-02",
     "versions": [],
     "summary": "One reproducible suite run against Timelake and every alternative with each system's own tooling: TSBS IoT and DevOps plus lake-specific workloads (streaming ingest, late data, maintenance, cost), local and on object storage, every run kept with its commit, and a weekly regression run.",
     "related": [8, 45, 46],
-    "issues": [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 326, 436, 581, 612, 644, 645],
+    "issues": [
+      64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 326, 436, 581, 612, 644, 645, 770, 771
+    ],
     "milestones": ["v0", "benchmarks"]
   },
   {

@@ -123,6 +123,10 @@ missing.
 | 79 | [A refresh reads each file once](0079-refreshes-read-files-once.md) | Accepted | 2027-01-01 | High | In the repository |
 | 80 | [Temporary files of queries are closed between writing and reading](0080-temporary-files-are-closed.md) | Accepted | 2027-01-01 | High | In the repository |
 | 81 | [Queries of many series find the rows of these series first](0081-rows-of-series-first.md) | Accepted | 2027-01-02 | Medium | Partly |
+| 82 | [A temporary file is open only for one block, and a process reads 64 at once](0082-open-files-of-the-process.md) | Accepted | 2027-01-02 | High | In the repository |
+| 83 | [Only keys that are true reach the rules that rely on them](0083-only-true-keys.md) | Accepted | 2027-01-02 | High | Partly |
+| 85 | [The benchmarks use IoTDB's table model](0085-iotdb-table-model.md) | Accepted | 2027-01-02 | High | Partly |
+| 86 | [The benchmarks keep readings in Cassandra in two layouts](0086-cassandra-layouts.md) | Accepted | 2027-01-02 | Medium | In the repository |
 | 87 | [Whether anything has arrived is answered from the last-value index](0087-what-needs-no-older-rows.md) | Accepted | 2027-01-02 | High | In the repository |
 | 88 | [Files that are merged to remove copies are read in parts](0088-large-files-merged-in-parts.md) | Accepted | 2027-01-02 | High | In the repository |
 

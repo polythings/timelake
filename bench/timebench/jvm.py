@@ -35,7 +35,7 @@ class JvmError(RuntimeError):
     """What the writer answered to a command that failed."""
 
 
-NOT_FOR = {"paimon": ("hudi-", "avro-", "parquet-"), "hudi": ("paimon-",)}
+NOT_FOR = {"paimon": ("hudi-", "avro-", "parquet-"), "hudi": ("paimon-",), "cassandra": ("paimon-", "hudi-", "hadoop-")}
 """Jars that a format's writer runs without: Paimon's bundle has its own copy of classes that Hudi needs."""
 
 
