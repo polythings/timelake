@@ -182,6 +182,8 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
     same id. The next file says that the batch is in the table. It comes with the next batch, or within 15 s of the
     last one by default: after one and a half times `max_age`, so that a stream with records all the time gets one file
     for each batch, but after no less than a third and no more than half of `takeover_after`.
+    Each file deletes all but the one before it. Only processes that stood still while others went on can leave more: one
+    late file each, which doesn't count. The next file deletes them, too, so they don't pile up (#827).
   - **A batch is written once, without a time limit.** The table forgets the ids of old batches, so those of an input
     have ascending numbers, too, and the table keeps the last one ([spec 2](0002-commits.md)): it knows a batch with
     that number or a lower one. It needs them in their order, or it would take a batch that comes later for known. So an

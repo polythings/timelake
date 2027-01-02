@@ -515,6 +515,8 @@ struct World {
     begins: Mutex<Option<From>>,
     /// When the stream was last told to keep its records for another time.
     changed: Mutex<Option<Instant>>,
+    /// How many processes have come.
+    came: Mutex<usize>,
 }
 
 /// A clock that is some ms ahead. It shows [`START`] at the beginning of a test, whenever it is made.
@@ -552,6 +554,7 @@ impl World {
             put: Mutex::default(),
             begins: Mutex::default(),
             changed: Mutex::default(),
+            came: Mutex::default(),
         }
     }
 
@@ -573,6 +576,7 @@ impl World {
     }
 
     fn process(&self, harms: &[(usize, Harm)], random: Option<StdRng>, store_fails: f64) -> Running {
+        *self.came.lock().unwrap() += 1;
         // Its clock is up to 8 s from the stream's.
         let ahead = (harms.first().map_or(0, |(at, _)| i64::try_from(at % 400).unwrap()) - 200) * 40;
         let steps = Arc::new(Steps {
@@ -609,7 +613,7 @@ impl World {
 
     /// The newest file of positions. An older one can be of a process that came too late, and says nothing.
     async fn newest(&self) -> Option<serde_json::Value> {
-        let files: Vec<_> = self.objects.list(None).map(|file| file.unwrap().location).collect().await;
+        let files = self.files().await;
         let number = |path: &Path| path.filename()?.strip_prefix('v')?.strip_suffix(".json")?.parse::<u64>().ok();
         let newest = files.into_iter().max_by_key(number)?;
         let file = self.objects.get(&newest).await.ok()?.bytes().await.unwrap();
@@ -729,7 +733,7 @@ impl World {
             let put = self.put.lock().unwrap().clone();
             let never: Vec<_> = left().into_iter().map(|(key, n)| (put[&key][n].clone(), key, n)).collect();
             let gaps = self.table.gaps.lock().unwrap().clone();
-            let files: Vec<_> = self.objects.list(None).map(|file| file.unwrap().location).collect().await;
+            let files = self.files().await;
             for path in files {
                 let file = self.objects.get(&path).await.unwrap().bytes().await.unwrap();
                 println!("{path}: {}", String::from_utf8_lossy(&file));
@@ -827,8 +831,27 @@ impl World {
             let ended = tokio::time::timeout(Duration::from_mins(30), task).await.expect("a stop doesn't end");
             ended.unwrap().unwrap();
         }
-        let files = self.objects.list(None).collect::<Vec<_>>().await;
-        assert!(files.len() <= 4, "{files:?}");
+        // The last two, and one of each other process that stood still and wrote after a newer one had gone on.
+        let (files, came) = (self.files().await, *self.came.lock().unwrap());
+        assert!(files.len() <= came + 1, "{files:?} of {came} processes");
+    }
+
+    /// Looks that the files that late processes have left are gone as soon as the next one reads, so that they don't
+    /// get more with each stop and start.
+    async fn check_the_files(&self) {
+        // Those that were told to stop before can still stand, twice at most.
+        tokio::time::sleep(5 * REMEMBERED).await;
+        let next = self.process(&[], None, 0.0);
+        while !next.status.lock().reads {
+            tokio::time::sleep(SECOND).await;
+        }
+        self.stop(vec![next]).await;
+        let files = self.files().await;
+        assert!(files.len() <= 2, "{files:?}");
+    }
+
+    async fn files(&self) -> Vec<Path> {
+        self.objects.list(None).map(|file| file.unwrap().location).collect().await
     }
 }
 
@@ -1816,14 +1839,16 @@ async fn history(seed: u64, with: With) {
         *process.steps.store_fails.lock().unwrap() = 0.0;
     }
     world.stop(processes).await;
+    world.check_the_files().await;
 }
 
 /// Histories in which a mistake was found: a list without shards that counted, a batch that got the records of
 /// later shards when it was read again, a gap that began too late, shards after a closed one that were never
 /// found, and a gap that nobody told of because its batch was read again. In the last one, a process that
 /// stood still comes with a record that the stream had deleted when the next process read the batch again. The mistake
-/// that 6534 found was the model's: [`a_time_to_begin_at_is_a_place_in_the_stream`].
-const TAUGHT: [u64; 9] = [1017, 6043, 2019, 4046, 5026, 266, 1111, 1547, 6534];
+/// that 6534 found was the model's: [`a_time_to_begin_at_is_a_place_in_the_stream`]. So was that of 52500, where three
+/// processes that stood still write a file each after the last one has stopped.
+const TAUGHT: [u64; 10] = [1017, 6043, 2019, 4046, 5026, 266, 1111, 1547, 6534, 52500];
 
 /// The same for those with changes. In the first one, a process looked at the stream, then at the files, and wrote what
 /// it had seen, though the reader before it had seen something newer. In 10648, only an old list has a shard that
