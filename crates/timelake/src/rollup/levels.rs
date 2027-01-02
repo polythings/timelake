@@ -131,6 +131,43 @@ async fn maintain_while_rows_come(
     (done, read)
 }
 
+async fn seven_levels() -> Arc<FaultyStore> {
+    let store = before_retention(&LEVELS, "3650d", &[1, 0], &[]).await;
+    for (name, _) in LEVELS {
+        // To find the series that changed, it would read the new files of the raw table.
+        let rollup = reopen(&store).table(&format!("iot.{name}")).await.unwrap();
+        rollup.set_properties(&[("rollup-refresh-by", Some("time"))]).await.unwrap();
+    }
+    crate::flush().await;
+    store
+}
+
+/// The narrowest rollup fails once, for a reason that passes. In the next run it still comes first, and the others are
+/// computed from it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_narrow_rollup_that_failed_once_keeps_its_place() {
+    for max_refresh_time in [None, Some(Duration::from_secs(600))] {
+        let limit = MaintainOptions { max_refresh_time, ..Default::default() };
+        let store = seven_levels().await;
+        append(&store, through_the_days(1)).await;
+        store.fail(Op::Put, "iot/r_1m/data/");
+        let failed = maintain_with(&store, MaintainOptions { compact: false, ..limit.clone() }).await;
+        assert!(failed.unwrap_err().to_string().contains("r_1m"));
+        store.heal();
+        crate::flush().await;
+        assert_eq!(order::tried(&reopen(&store).table("iot.r_1m").await.unwrap()).1, 1);
+
+        append(&store, through_the_days(2)).await;
+        let (done, read) = maintain_while_rows_come(&store, 20, limit).await;
+        assert_eq!(done.unwrap().rollups_refreshed, LEVELS.len());
+        assert_eq!(read, Vec::<String>::new(), "only the narrowest one reads the rows, {max_refresh_time:?}");
+        refresh_only(&store).await;
+        for (name, width) in LEVELS {
+            assert_eq!(stored(&store, name).await, buckets_now(&store, width).await, "{name}");
+        }
+    }
+}
+
 /// The widest rollup fails once, or stops after a step, and has waited longest from then on. It is still computed from
 /// the narrower ones, after these got the rows that came meanwhile, and from the same version of the rows as they are.
 #[tokio::test(flavor = "multi_thread")]
@@ -141,13 +178,7 @@ async fn a_wide_rollup_that_stopped_comes_after_the_narrower_ones() {
         } else {
             ("stopped", MaintainOptions { max_values: Some(1_000_000), ..Default::default() })
         };
-        let store = before_retention(&LEVELS, "3650d", &[1, 0], &[]).await;
-        for (name, _) in LEVELS {
-            // To find the series that changed, it would read the new files of the raw table.
-            let rollup = reopen(&store).table(&format!("iot.{name}")).await.unwrap();
-            rollup.set_properties(&[("rollup-refresh-by", Some("time"))]).await.unwrap();
-        }
-        crate::flush().await;
+        let store = seven_levels().await;
         append(&store, through_the_days(1)).await;
         if fails {
             store.fail(Op::Put, "iot/r_1d/data/");

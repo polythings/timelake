@@ -36,8 +36,10 @@ pub(crate) async fn refresh_all(raw: &Table, opts: &MaintainOptions, expired: &[
     let raw = done.recorded.as_ref().map_or(raw, |r| &r.table).clone();
     let search = search_for(&raw, rollups.iter().filter_map(|r| r.def.as_ref()));
     let has_limit = opts.max_values.is_some() || opts.max_refresh_time.is_some();
+    let begun_at = chrono::Utc::now().timestamp_millis();
     let (begun, each) = (Instant::now(), rollups.iter().map(|_| Refresh::default()).collect());
-    let run = Run { raw, has_record, search, has_limit, begun, left: opts.max_values, spent: false, each, done };
+    let run =
+        Run { raw, has_record, search, has_limit, begun, begun_at, left: opts.max_values, spent: false, each, done };
     run.refresh(&rollups, opts.max_refresh_time).await
 }
 
@@ -47,7 +49,7 @@ struct Outdated {
     def: Option<Definition>,
     /// When this process last saw a commit of buckets to it, or a refresh that didn't get that far (ms since the epoch).
     last: i64,
-    /// It has no buckets since a refresh of it failed, was killed, or began somewhere else.
+    /// It has no buckets since two refreshes of it in a row failed, were killed, or are at it.
     failed: bool,
     name: TableName,
     mode: RollupRefresh,
@@ -56,7 +58,7 @@ struct Outdated {
 }
 
 /// The rollups of `raw` that [`refresh_all`] refreshes, narrowest buckets first: a wider rollup is then computed from
-/// an up-to-date narrower one. Those that failed come last, so that they take nothing that others need, and the one that
+/// an up-to-date narrower one. Those that failed twice in a row come last, so that they take nothing that others need, and the one that
 /// was tried last is the last of them: if it kills the process each time, the others still have their turns.
 async fn to_refresh(raw: &Table, opts: &MaintainOptions, expired: &[LiveEntry]) -> Vec<Outdated> {
     let rollups = names(raw).map(|name| async move {
@@ -75,9 +77,9 @@ async fn to_refresh(raw: &Table, opts: &MaintainOptions, expired: &[LiveEntry]) 
         let now = mode != RollupRefresh::Due || due(raw, &name, opts.turns.as_ref());
         let known = raw.lake().known(&name).map(|(_, rollup)| rollup);
         let refreshed = known.as_ref().and_then(|rollup| Some(rollup.current_snapshot()?.timestamp_ms())).unwrap_or(0);
-        let tried = known.as_ref().map_or(0, tried_at);
+        let (tried, times) = known.as_ref().map_or((0, 0), tried);
         let last = refreshed.max(tried);
-        now.then_some(Outdated { def, last, failed: tried > refreshed, name, mode, unsure })
+        now.then_some(Outdated { def, last, failed: tried > refreshed && times > 1, name, mode, unsure })
     });
     let mut rollups: Vec<_> = futures::future::join_all(rollups).await.into_iter().flatten().collect();
     let width = |r: &Outdated| r.def.as_ref().map_or(i64::MAX, |def| def.width);
@@ -86,9 +88,11 @@ async fn to_refresh(raw: &Table, opts: &MaintainOptions, expired: &[LiveEntry]) 
     rollups
 }
 
-/// When a refresh of `rollup` last began a long step, or failed. 0 if none is known to have.
-fn tried_at(rollup: &Table) -> i64 {
-    rollup.metadata().properties().get(property::ROLLUP_TRIED_AT).and_then(|at| at.parse().ok()).unwrap_or(0)
+/// When a refresh of `rollup` last began a long step, or failed, and how many did in a row, without buckets in between. 0
+/// if none is known to have.
+pub(super) fn tried(rollup: &Table) -> (i64, i64) {
+    let noted = |key| rollup.metadata().properties().get(key).and_then(|noted| noted.parse().ok()).unwrap_or(0);
+    (noted(property::ROLLUP_TRIED_AT), noted(property::ROLLUP_TRIES))
 }
 
 /// A run of [`refresh_all`].
@@ -100,6 +104,8 @@ struct Run {
     search: Search,
     has_limit: bool,
     begun: Instant,
+    /// The same in ms since the epoch.
+    begun_at: i64,
     /// What is left of the limit of values.
     left: Option<u64>,
     /// Whether any rollup has read something.
@@ -198,16 +204,17 @@ impl Run {
         }
     }
 
-    /// Writes down that a refresh of `rollup` failed, so that it comes after the others in the next runs, which another
-    /// process can do. If that fails, too, it goes on as before.
+    /// Writes down that a refresh of `rollup` failed, if it didn't when it began. After two in a row, it comes after the
+    /// others in the next runs, which another process can do. If that fails, too, it goes on as before.
     async fn failed(&self, rollup: &Outdated, e: &Error) {
         // If others came first, one of them has refreshed it.
         if self.each.len() == 1 || rollup.def.is_none() || matches!(e, Error::Conflict(_)) {
             return;
         }
-        if let Ok(newest) = self.raw.lake().load(&rollup.name).await {
-            let tried = tried_now();
-            let _ = update_properties(&newest, |_| Ok((vec![tried.clone()], vec![]))).await;
+        if let Ok(newest) = self.raw.lake().load(&rollup.name).await
+            && tried(&newest).0 < self.begun_at
+        {
+            let _ = update_properties(&newest, |newest| Ok((tried_now(newest), vec![]))).await;
         }
     }
 

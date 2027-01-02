@@ -282,7 +282,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - With a limit (`timelake maintain --max-refresh-time`, `--max-refresh-values`, and after each append), the rollup that had
   waited longest was refreshed before the narrower ones that it is computed from, so it read the table's rows instead. A
   wide rollup that failed for lack of memory once failed each time from then on. Now the narrower ones come first, with
-  half of the limit at most, and one that failed, or whose process was killed, comes last, also without a limit
+  half of the limit at most, and one that failed twice in a row, or whose process was killed, comes last, also without a limit
   ([#808](https://github.com/polythings/timelake/issues/808)).
 - A rollup whose refresh had been stopped went on to rows that came during the run, which the narrower rollups didn't
   have yet, so it read the table's rows. All rollups of a run now keep to the version that the run began with

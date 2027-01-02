@@ -55,10 +55,15 @@ rows fails with this limit.
 
 In a run with a limit, the narrowest rollup comes first. Those that are narrower than the one that has waited longest get up to
 half of the limit. Then that one has its turn with all that is left, and a step at least. So it is computed from what the narrower ones
-just got, and no rollup waits forever. A rollup whose refresh failed comes after all others until it has newer buckets, so it
-doesn't take their time.
+just got, and no rollup waits forever. A rollup whose refresh failed twice in a row comes after all others until it has newer
+buckets, so it doesn't take their time.
 
-- **The failure is written into the rollup** (`timelake.rollup-tried-at`), since the next run can be another process. That is one
+- **One failure changes nothing.** It can be an error of the store that passes. If the narrowest rollup came last because of one, the next
+  wider one would read the table's rows in its place, and then it would read them, too. The price is one more run that is lost to a
+  rollup that fails or kills its process each time. Whether the cause was a lack of memory, which a failure would say, isn't looked at:
+  a killed process can't say it.
+- **The failure is written into the rollup** (`timelake.rollup-tried-at`, and how many there were in a row in
+  `timelake.rollup-tries`), since the next run can be another process. That is one
   commit to its properties. A failure only because another process came first isn't written.
 - **So is the beginning of a long step,** since a process that is killed, for its memory or its time, can't write anything after
   that. It is a commit to the properties before the first step of a rollup, if the step has at least a 50th of the rows of a usual
@@ -76,7 +81,7 @@ doesn't take their time.
 
 High that wide rollups come from narrower ones: a test with seven rollups counts which files are read while appends
 come before the first commit to each of them, after a failure (limit of time) and after a refresh that was stopped (limit of values). It fails without either of the two changes. Other tests
-kill a run three times in the middle of the same rollup, with and without a limit, and let two processes refresh one rollup at once. Version 0.7.0 refreshed a table with such a note right. Medium for the numbers,
+let the narrowest of the seven fail once, and count that only it reads the table's files in the next run, kill a run three times in the middle of the same rollup, with and without a limit, and let two processes refresh one rollup at once. Version 0.7.0 refreshed a table with such a note right. Medium for the numbers,
 which are from one state of one table.
 
 ## What the measurements can't show

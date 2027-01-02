@@ -999,7 +999,7 @@ impl RefreshOf<'_> {
             record.insert(summary::ROLLUP_FIELD_IDS.into(), ids.clone());
             let in_parts = step.buckets.progress != Progress::default();
             let is_long = step.values / costs.columns().max(1) >= long;
-            let tried = (self.search.is_some() && n == 0 && !has_steps && is_long).then(tried_now);
+            let tried = self.search.is_some() && n == 0 && !has_steps && is_long;
             let marked = with_source(&rollup, &raw, (sequence, in_parts), (creation, step.buckets.reflects), tried);
             let marked = marked.await?;
             if !Reflects::same_progress(&rollup, &marked) {
@@ -1141,13 +1141,13 @@ impl Pace {
 /// If it will have rows of a later version than the one it reflects (`later`), it has to say so for good: a program that commits without
 /// the note about them loses that. If it goes on with the first computation in place of the statement that began it, it
 /// says that, too: others needn't wait for that one any more. So it does if the rollup will reflect nothing (`next`) after a
-/// rollback, or a statement that ended long ago would seem to be at it. `tried` is what [`tried_now`] gives.
+/// rollback, or a statement that ended long ago would seem to be at it. `tried` is whether it writes down [`tried_now`].
 async fn with_source(
     rollup: &Table,
     raw: &Table,
     (sequence, later): (i64, bool),
     (creation, next): (Creation<'_>, Reflects),
-    tried: Option<(String, String)>,
+    tried: bool,
 ) -> Result<Table> {
     let ended = |rollup: &Table| {
         let other = create::run_of(rollup).filter(|run| !matches!(creation, Creation::Own(own) if own == *run));
@@ -1160,7 +1160,12 @@ async fn with_source(
         let says = rollup.metadata().properties().contains_key(property::ROLLUP_IN_PARTS);
         let in_parts = (later && !says).then(|| (property::ROLLUP_IN_PARTS.to_string(), "true".to_string()));
         let of_table = source_uuid(rollup).is_none().then(|| of_table(raw));
-        lowered.into_iter().chain(of_table).chain(in_parts).chain(tried.clone()).collect::<Vec<_>>()
+        lowered
+            .into_iter()
+            .chain(of_table)
+            .chain(in_parts)
+            .chain(tried.then(|| tried_now(rollup)).into_iter().flatten())
+            .collect::<Vec<_>>()
     };
     if changes(rollup).is_empty() && ended(rollup).is_empty() {
         return Ok(rollup.clone());
@@ -1168,9 +1173,16 @@ async fn with_source(
     update_properties(rollup, |rollup| Ok((changes(rollup), ended(rollup)))).await
 }
 
-/// The property of a rollup that says that a refresh of it begins now, or failed. Any buckets that come later make it void.
-fn tried_now() -> (String, String) {
-    (property::ROLLUP_TRIED_AT.into(), chrono::Utc::now().timestamp_millis().to_string())
+/// The properties of `rollup` that say that a refresh of it begins now, or failed, and how many did in a row. Any buckets
+/// that come later make them void.
+fn tried_now(rollup: &Table) -> Vec<(String, String)> {
+    let (at, tries) = order::tried(rollup);
+    let refreshed = rollup.current_snapshot().map_or(0, |s| s.timestamp_ms());
+    let tries = if at > refreshed { tries.saturating_add(1) } else { 1 };
+    vec![
+        (property::ROLLUP_TRIED_AT.into(), chrono::Utc::now().timestamp_millis().to_string()),
+        (property::ROLLUP_TRIES.into(), tries.to_string()),
+    ]
 }
 
 /// The property of a rollup that has rows of `raw`, which can be dropped and created again under its name.

@@ -220,9 +220,10 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
   narrower get up to half of the limit, and then it has its turn, with all that is left. After it, the others go on from
   where they stopped. If one of them can't have all that it lacks, the ones after it wait, since they would read raw rows
   in its place. The exception is a single bucket with more values than the limit: it is computed when its rollup has
-  its turn, so there is one at most in an append. A rollup whose refresh failed comes after all others until it has newer
-  buckets, also in a run without a limit, and a failure counts as its turn. Its time is in `timelake.rollup-tried-at`,
-  for other processes. A process that is killed can't write that. So a run over several rollups writes it before the first
+  its turn, so there is one at most in an append. A rollup whose refresh failed twice in a row comes after all others
+  until it has newer buckets, also in a run without a limit. After one failure, which can be an error of the store, it keeps
+  its place, since wider ones would read raw rows without it. A failure counts as its turn. Its time and how many there were in
+  a row are in `timelake.rollup-tried-at` and `timelake.rollup-tries`, for other processes. A process that is killed can't write that. So a run over several rollups writes it before the first
   step of each one, if that step has at least a 50th of the rows of a usual step (1 million). Of several that failed,
   the one that was tried last comes last. A step that fails doesn't count towards the limit, so that a rollup that fails each time
   doesn't take the turns of the others: that costs at most the reading of one step for each failing rollup in an append.
@@ -714,5 +715,5 @@ against 1.9 s, gaps over 30 days 0.24 s against 1.2 s. The counts come from both
 - 2027-01-02: a refresh whose temporary disk is full tries smaller queries, as one without memory does, and the error says
   which of them ran out (#792).
 - 2027-01-02: with a limit, the narrower rollups come before the one that has waited longest, and one that failed or
-  was killed comes last. A rollup that goes on with an earlier refresh stays at the version that the run began with
+  was killed twice in a row comes last. A rollup that goes on with an earlier refresh stays at the version that the run began with
   ([decision 89](decisions/0089-narrower-rollups-first.md), #808).

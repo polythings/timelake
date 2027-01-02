@@ -907,8 +907,16 @@ pub static SETTINGS: &[Setting] = &[
         default: DefaultValue::Unset("none"),
         levels: &[],
         since: "unreleased",
-        description: "On a rollup: when maintenance last began a long step of its refresh, or failed. If the rollup has no \
-                      newer buckets, maintenance refreshes the table's other rollups first.",
+        description: "On a rollup: when maintenance last began a long step of its refresh, or failed.",
+    },
+    Setting {
+        name: "rollup-tries",
+        kind: Kind::Count,
+        default: DefaultValue::Unset("none"),
+        levels: &[],
+        since: "unreleased",
+        description: "On a rollup: how many refreshes in a row began a long step, or failed, without new buckets since. \
+                      After two, maintenance refreshes the table's other rollups first.",
     },
     Setting {
         name: "rollup-source-uuid",

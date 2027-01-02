@@ -173,12 +173,12 @@ async fn a_rollup_that_kills_its_run_holds_up_no_other() {
     }
 }
 
-/// Two rollups kill each run that computes them. Neither keeps the other from being tried.
+/// Two rollups kill each run that computes them. From its second time on, neither keeps the other from being tried.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_rollups_that_kill_their_runs_take_turns() {
     let store = loaded().await;
     let mut tried = vec![];
-    for age in [30, 31, 32, 33] {
+    for age in 30..36 {
         table(&store, "r").await.append(&[days(&[age], 5, &[1, 2])], no_maintenance()).await.unwrap();
         crate::flush().await;
         let mut day = store.hold(Op::Put, "iot/r_day/data/");
@@ -191,7 +191,7 @@ async fn two_rollups_that_kill_their_runs_take_turns() {
         store.open_gates();
         crate::flush().await;
     }
-    assert_eq!(tried, ["day", "week", "day", "week"]);
+    assert_eq!(tried, ["day", "day", "week", "week", "day", "week"]);
 }
 
 /// One process fails to refresh days while another one is about to commit them. What the first one writes about that
@@ -209,7 +209,7 @@ async fn a_failure_beside_another_refresh_changes_nothing() {
     store.fail(Op::Put, "iot/r_day/data/");
     assert!(maintain_with(&store, MaintainOptions::default()).await.is_err());
     store.heal();
-    let tried = |rollup: &Table| rollup.metadata().properties()[property::ROLLUP_TRIED_AT].parse::<i64>().unwrap();
+    let tried = |rollup: &Table| order::tried(rollup).0;
     assert!(tried(&table(&store, "r_day").await) > 0);
     commit.release();
     other.await.unwrap().unwrap();
