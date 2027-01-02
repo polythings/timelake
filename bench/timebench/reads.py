@@ -23,11 +23,10 @@ from typing import TYPE_CHECKING, Any, NotRequired, TypedDict, cast
 import numpy as np
 
 from timebench import BENCH, meta
-from timebench.queries import raw_queries
 from timebench.results import CLOCK, INGESTED, MAINTAINED, append_jsonl
 from timebench.systems import systems
 from timebench.worker import command, job_for, measurements
-from timebench.workloads import Query
+from timebench.workloads import suite_queries
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -36,14 +35,15 @@ if TYPE_CHECKING:
     from timebench.systems import System
     from timebench.targets import Place, TableStats, Tuning
     from timebench.worker import ReadResult
-    from timebench.workloads import Workload
+    from timebench.workloads import Query, Workload
 
 RESULTS = BENCH / "results" / "reads"
 MIX: Mapping[str, float] = {"latest": 84, "alarms": 1, "latest-all": 5, "hour": 9, "range": 1}
 """Share of each kind of read, in percent.
 
 ``alarms`` came later. It took its share from ``latest`` and stands beside it, so all other reads of a stream are the
-ones that they were before."""
+ones that they were before. The suites have two more kinds, for ``--mix``: ``day`` and ``days``, one series' raw values
+of a day and of 30 days."""
 ZIPF = 1.1
 """How skewed the choice of series is: the r-th most popular one is asked for in proportion to 1 / r**ZIPF."""
 SERIES = "@SERIES"
@@ -119,7 +119,7 @@ def suite(workload: Workload) -> dict[str, Query]:
     if not workload.reads_suite:
         msg = f"{workload.name} has no reads suite (queries/<suite>_reads)"
         raise SystemExit(msg)
-    return {name: Query(workload.reads_suite, name, sql) for name, sql in raw_queries(workload.reads_suite)}
+    return {query.name: query for query in suite_queries(workload.reads_suite)}
 
 
 def statements(workload: Workload, stream: Stream, reader: str, tuning: Tuning) -> list[dict[str, str]]:

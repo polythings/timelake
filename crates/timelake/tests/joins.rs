@@ -8,6 +8,7 @@ use std::sync::Arc;
 use arrow::array::{Array, Int64Array, RecordBatch};
 use arrow::compute::cast;
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+use arrow::util::display::array_value_to_string;
 use common::{no_maintenance, session, temp_lake};
 use timelake::{Session, TableOptions};
 
@@ -318,4 +319,66 @@ async fn columns_of_one_name_are_told_apart() {
     let plan = ctx.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
     let plan = timelake::datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
     assert!(plan.contains("DynamicFilter"), "{plan}");
+}
+
+/// The values of `rows` in their order, `-` for NULL, and a space between rows.
+async fn in_order(ctx: &Session, sql: &str) -> String {
+    let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+    let row = |batch: &RecordBatch, at: usize| -> String {
+        let value = |column: &Arc<dyn Array>| {
+            if column.is_valid(at) { array_value_to_string(column, at).unwrap() } else { "-".into() }
+        };
+        batch.columns().iter().map(value).collect()
+    };
+    batches.iter().flat_map(|b| (0..b.num_rows()).map(move |at| row(b, at))).collect::<Vec<_>>().join(" ")
+}
+
+/// Grouped by `id` and then by another column too, or with a list taken apart, `id` is in several rows (#747, #793).
+#[tokio::test]
+async fn a_key_in_several_rows_is_no_key() {
+    let (_dir, lake) = temp_lake();
+    let ctx = session(lake);
+    let machines = "(SELECT id, max(v) AS v FROM (VALUES (1, 5), (1, 6), (2, 7)) m(id, v) GROUP BY id) m";
+    let days = "(VALUES (1, 2), (1, 1), (1, 1), (2, 1)) r(id, day)";
+    let per_day = format!("(SELECT m.id, r.day FROM {machines} JOIN {days} ON r.id = m.id GROUP BY m.id, r.day) d");
+    let taken_apart = format!(
+        "(SELECT id, day FROM (SELECT id, unnest([2, 1]) AS day FROM {machines}) u WHERE NOT (id = 2 AND day = 2)) d"
+    );
+    for d in [per_day, taken_apart] {
+        for (sql, right) in [
+            (format!("SELECT DISTINCT id FROM {d} ORDER BY id"), "1 2"),
+            (format!("SELECT count(*) FROM (SELECT DISTINCT id FROM {d})"), "2"),
+            (format!("SELECT id, sum(day) FROM {d} GROUP BY id ORDER BY id"), "13 21"),
+            (format!("SELECT id, count(DISTINCT day) FROM {d} GROUP BY id, day ORDER BY id, day"), "11 11 21"),
+            (format!("SELECT id, day FROM {d} ORDER BY id, day DESC"), "12 11 21"),
+            (format!("SELECT id, day FROM {d} ORDER BY id, day LIMIT 1"), "11"),
+            (format!("SELECT count(*) FROM (VALUES (1), (1), (3)) a(id) JOIN {d} ON a.id = d.id"), "4"),
+            (format!("SELECT count(*) FROM (VALUES (1), (1), (3)) a(id) LEFT JOIN {d} ON a.id = d.id"), "5"),
+            (format!("WITH w AS (SELECT * FROM {d}) SELECT count(*) FROM w a JOIN w b ON a.id = b.id"), "5"),
+            // Rows with the same id count together.
+            (format!("SELECT id, sum(day) OVER (ORDER BY id) AS s FROM {d} ORDER BY id, s"), "13 13 24"),
+        ] {
+            assert_eq!(in_order(&ctx, &sql).await, right, "{sql}");
+        }
+    }
+}
+
+/// What is a key still saves work.
+#[tokio::test]
+async fn a_key_is_still_one() {
+    let (_dir, lake) = temp_lake();
+    let ctx = session(lake);
+    let machines = "(SELECT id, max(v) AS v FROM (VALUES (1, 5), (1, 6), (2, 7)) m(id, v) GROUP BY id) m";
+    let days = "(VALUES (1, 2), (1, 1), (2, 1)) r(id, day)";
+    // `v` follows from `id`, which is a key again once the rows are grouped by both.
+    let d = format!("(SELECT m.id, m.v FROM {machines} JOIN {days} ON r.id = m.id GROUP BY m.id, m.v) d");
+    let groupings = async |sql: String| {
+        let plan = common::plan(&ctx, &sql).await;
+        plan.operators.iter().filter(|name| *name == "AggregateExec").count()
+    };
+    assert_eq!(groupings(format!("SELECT DISTINCT id FROM {d}")).await, groupings(format!("SELECT id FROM {d}")).await);
+    assert_eq!(in_order(&ctx, &format!("SELECT DISTINCT id FROM {d} ORDER BY id")).await, "1 2");
+    // And a query may name a column that follows from what it is grouped by.
+    let sql = format!("SELECT id, v, count(*) FROM {machines} GROUP BY id ORDER BY id");
+    assert_eq!(in_order(&ctx, &sql).await, "161 271");
 }

@@ -270,9 +270,15 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 ### Fixed
 
 - A query or a refresh under a memory limit no longer runs out of open files where a process may have few, such as 1,024
-  in a serverless function. Each temporary file was open until the query ended. Now it is open only while it is written or
-  read, and a query reads 256 of them at once at most (new setting `max-open-spill-files`). If there is still none left, the
-  error says what to change ([#785](https://github.com/polythings/timelake/issues/785)).
+  in a serverless function. Each temporary file was open until the query ended, and where many data files overlap, twice. Now
+  one is open only while a part of it is written or read, and a process reads 64 of them at once at most. If there is still
+  none left, the error says what to change ([#785](https://github.com/polythings/timelake/issues/785),
+  [#792](https://github.com/polythings/timelake/issues/792)). A query merges 256 temporary files at once at most (new setting
+  `max-merged-spill-files`), so a large sort no longer runs out of memory for their buffers.
+- If the disk for temporary files is full, the error says so and what to change. A refresh tries again with smaller queries
+  first ([#792](https://github.com/polythings/timelake/issues/792)).
+- The command line program no longer leaves temporary files behind when a query fails
+  ([#792](https://github.com/polythings/timelake/issues/792)).
 - A `CREATE MATERIALIZED ROLLUP` that was stopped left a rollup that no query used, that maintenance never finished, and
   that nothing named ([#777](https://github.com/polythings/timelake/issues/777)). The raw table now lists a rollup before
   its first bucket is computed, so maintenance goes on where it stopped, and queries use the part that is there.
@@ -294,9 +300,16 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   - `IS NOT DISTINCT FROM` and `INTERSECT` didn't find NULL in tables of the lake.
 
   Of 4,500 random joins of small tables on local disk, 0.7.0 got 148 wrong, and 49 with `filter-pushdown = false`, which
-  is the default on object storage. That avoids the first, and most cases of the last. Another fault of such queries is
-  still there: `SELECT DISTINCT` over some grouped subqueries
-  ([#747](https://github.com/polythings/timelake/issues/747)).
+  is the default on object storage. That avoids the first, and most cases of the last.
+- Queries over some grouped subqueries gave wrong rows, without an error. 0.7.0 is affected. Both faults come from
+  DataFusion, which took a column for unique that was in several rows:
+  - after a join with a table grouped by `id`, and a grouping by that `id` and another column
+    ([#747](https://github.com/polythings/timelake/issues/747)),
+  - after `unnest` of a list beside such an `id` ([#793](https://github.com/polythings/timelake/issues/793)).
+
+  `SELECT DISTINCT id` over them could return an `id` twice, a join by `id` could find too few rows, `ORDER BY id, x`
+  could leave `x` unsorted, `sum(DISTINCT x)` could be per `x`, and `sum(x) OVER (ORDER BY id)` could differ between rows
+  of one `id`.
 - A change without new rows, made on a machine whose clock is more than a minute behind, could make a table unreadable for
   Timelake, Spark, and other engines that use Iceberg for Java ([#744](https://github.com/polythings/timelake/issues/744)).
   With 0.7.0 and older, `alter`, `rollback`, `upgrade`, and a `maintain` that only expires snapshots, as with

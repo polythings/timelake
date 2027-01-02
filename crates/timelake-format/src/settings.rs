@@ -565,15 +565,15 @@ pub static SETTINGS: &[Setting] = &[
                       no effect without a memory limit.",
     },
     Setting {
-        name: "max-open-spill-files",
+        name: "max-merged-spill-files",
         kind: Kind::Count,
         default: DefaultValue::Value("256"),
         levels: &[Level::Session],
         since: "0.8.0",
-        description: "How many temporary files (`spill-to-disk`) a query reads at the same time, about, all its \
-                      partitions together. With more files than that, it merges some of them into larger ones first, \
-                      which writes their rows once more. Files that aren't being read or written are closed. 0 is no \
-                      limit: then a query can fail where a process may have few open files.",
+        description: "How many temporary files (`spill-to-disk`) a query merges at the same time, about, all its \
+                      partitions together. Each needs a buffer. With more files than that, it merges some of them into \
+                      larger ones first, which writes their rows once more. 0 is no limit: then a large sort can run out \
+                      of memory. Files are only open while a block of them is written or read, whatever this is set to.",
     },
     Setting {
         name: "query-timeout",
@@ -1062,7 +1062,7 @@ mod tests {
             property::FLOAT_ENCODING,
             property::MEMORY_LIMIT,
             property::SPILL_TO_DISK,
-            property::MAX_OPEN_SPILL_FILES,
+            property::MAX_MERGED_SPILL_FILES,
             property::QUERY_TIMEOUT,
             property::MAX_TIME_BUCKETS,
             property::MAX_QUERY_DEPTH,

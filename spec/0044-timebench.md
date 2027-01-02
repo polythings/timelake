@@ -3,16 +3,17 @@ number: 44
 title: Benchmark harness: timebench
 area: Benchmarks
 status: in-progress
-updated: 2026-12-26
+updated: 2027-01-02
 versions: []
 related: [8, 45, 46]
-issues: [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 326, 436, 581, 612, 644, 645]
+issues: [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 326, 436, 581, 612, 644, 645, 770]
 ---
 
 # 44. Benchmark harness: timebench
 
-**In progress** · updated 2026-12-26 · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Benchmarks against every alternative](milestones/benchmarks.md)
+**In progress** · updated 2027-01-02 · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Benchmarks against every alternative](milestones/benchmarks.md)
 · related: [spec 8](0008-format-versions.md), [spec 45](0045-iiot-benchmark.md), [spec 46](0046-agent-benchmark.md)
+· decision records: [The benchmarks use IoTDB's table model](decisions/0085-iotdb-table-model.md)
 
 ## Summary
 
@@ -67,7 +68,7 @@ TSBS assumes a database. A lake also has to be judged on these, borrowing ideas 
 | Managed Iceberg | S3 Tables; R2 Data Catalog | Spark/PyIceberg write; **Firehose → S3 Tables** (AWS's recommended streaming path; planned, needs an AWS Paid plan); Athena / DuckDB read |
 | Other formats | Delta Lake, Hudi, Paimon, DuckLake, Lance | delta-rs, Spark, Flink, DuckDB, lance |
 | No table format | Plain Parquet files per commit, by day (what a Firehose or Kafka Connect S3 sink writes) | pyarrow; DuckDB and DataFusion over a listing |
-| TSDB baselines | TimescaleDB, InfluxDB 3 Core, QuestDB, ClickHouse | Their native TSBS loaders; in timebench, each one's recommended client ([spec 45](0045-iiot-benchmark.md)) |
+| TSDB baselines | TimescaleDB, InfluxDB 3 Core, QuestDB, ClickHouse, Apache IoTDB | Their native TSBS loaders; in timebench, each one's recommended client ([spec 45](0045-iiot-benchmark.md)) |
 
 PyIceberg appends are the naive baseline (what v0 compares against today). Published results must also include Iceberg written the way an expert team would (planned): a Flink or Spark streaming sink that batches commits, with scheduled `rewrite_data_files` and sorting; the Kafka Connect Iceberg sink; iceberg-rust; and DuckDB's Iceberg writer. Beating only the naive writer proves too little.
 
@@ -97,6 +98,7 @@ defaults nobody keeps:
 | TimescaleDB | a hypertable, row store | columnstore (segment by the series key, order by time) and continuous aggregates, read by its tuned queries |
 | ClickHouse | MergeTree ordered by time | ordered by (series key, time), monthly partitions, ReplacingMergeTree, materialized views and projections, read by its tuned queries |
 | QuestDB | tables as ingestion creates them | indexed SYMBOL keys, dedup keys, materialized views, read by its tuned queries |
+| Apache IoTDB ([decision 85](decisions/0085-iotdb-table-model.md)) | the workload's tables in its table model, the series key as tag | what describes a device as attributes in the tables of its readings, which saves the joins, and `last_by` for the newest rows, read by its tuned queries |
 | InfluxDB 3 Core | as shipped (a query reads at most 432 files) | the file limit raised, the last value and distinct value caches, read by its tuned queries |
 
 Runs record their tuning; the weekly schedule runs both every week, over more days of the instance. The site shows
@@ -127,7 +129,7 @@ refresh, so its tuned answers right after ingest are wrong where they read them.
 - **Configurations:** Every system's configuration and version is committed, in a default and a tuned form (above), and vendors are invited to review.
 - **Harness (built 2026-10-15):** `timebench` in `bench/timebench`, named on its own because it may move to its own repository: only its Timelake adapter knows Timelake. The website explains its method at /benchmarks/timebench. Our own benchmark system, extended over time with new workloads and systems: public benchmarks miss most of what a time-series lake has to do in practice (streaming commits, late data, maintenance, cost), and it isn't limited to Iceberg.
   - A **workload** is data at a named scale, the order its rows arrive in (in stages, each optionally ending at a checkpoint), and its queries (written once with dialect placeholders; a reader-specific version only where its SQL lacks a construct). Now: TSBS IoT (`small`, `standard`, `large`), TSBS DevOps cpu-only (`small`, `standard` = 4,000 hosts) and IIoT ([spec 45](0045-iiot-benchmark.md)).
-  - A **system** is one adapter: create tables, append a commit, run its own maintenance, open its readers. Now: Timelake, Iceberg (PyIceberg), S3 Tables, Delta Lake (written by delta-rs), Paimon (written through its Java API), Hudi (written with its Java client), DuckLake (its catalog in a DuckDB file, SQLite, or PostgreSQL, each with small inserts kept in the catalog and without), Lance, plain Parquet files, TimescaleDB (any server: a container, the benchmark instance, Tiger Cloud), ClickHouse, QuestDB, InfluxDB 3 Core, and `reference` (the right answers, [spec 45](0045-iiot-benchmark.md)).
+  - A **system** is one adapter: create tables, append a commit, run its own maintenance, open its readers. Now: Timelake, Iceberg (PyIceberg), S3 Tables, Delta Lake (written by delta-rs), Paimon (written through its Java API), Hudi (written with its Java client), DuckLake (its catalog in a DuckDB file, SQLite, or PostgreSQL, each with small inserts kept in the catalog and without), Lance, plain Parquet files, TimescaleDB (any server: a container, the benchmark instance, Tiger Cloud), ClickHouse, QuestDB, InfluxDB 3 Core, Apache IoTDB, and `reference` (the right answers, [spec 45](0045-iiot-benchmark.md)).
   - A **run** streams the workload into each system, then runs every query in a fresh process on every reader at each checkpoint (right after ingest, after maintenance), and checks that row counts match across readers.
   - **Under load (2026-10-15):** fresh readers probe each system while it ingests (query latency under writes, and whether they see every finished commit); then 1, 4 and 16 dashboard clients query at once (queries per second, p50/p95/p99). On AWS, every record carries its cost at S3 list prices; machines are not priced yet.
   - **History:** every run is one file in `bench/results/runs/` with the commit, machine, versions and all measurements. The website charts it per target. Runs from before the harness (v0, Tiger Cloud) were converted.
@@ -280,3 +282,5 @@ We run the public benchmarks that fit a time-series lake, so results compare wit
 - 2026-12-26: the stream of small reads measured on S3, with each cache on and off (`bench/results/PERFORMANCE.md`, #81).
 - 2026-12-26: DuckLake, with each of its catalogs and with data inlining on and off; Delta Lake, written by delta-rs; Paimon and Hudi, written through their Java libraries (#644).
 - 2026-12-26: all data of one customer: the workload `tenants` and `timebench export`; what a delete will be measured by (#612).
+- 2027-01-02: Apache IoTDB, loaded and asked in its table model (#770). TSBS IoT can have late rows (`late=20:6`) and rows
+  that arrive twice (`twice=2`), as the industrial workload has, and `timebench reads` can read a day and 30 days of one series.

@@ -9,6 +9,7 @@ mod settings;
 mod text;
 
 use std::io::{Read, Write};
+use std::process::ExitCode;
 use std::time::Instant;
 
 use anyhow::{Result, bail};
@@ -229,14 +230,14 @@ fn parse_kv(s: &str) -> Result<(String, String), String> {
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> ExitCode {
     let result = Box::pin(run(Cli::parse())).await;
     // Version hints are updated in the background: let them land before exiting.
     timelake::flush().await;
-    if let Err(e) = result {
-        eprintln!("Error: {}", report(&e));
-        std::process::exit(1);
-    }
+    // No `exit`, which ends the tasks of a failed query before they have deleted its temporary files.
+    let Err(e) = result else { return ExitCode::SUCCESS };
+    eprintln!("Error: {}", report(&e));
+    ExitCode::FAILURE
 }
 
 /// An error and its causes, joined by ": ", leaving out a cause the message before it ends with: DataFusion's errors

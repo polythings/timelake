@@ -15,7 +15,7 @@ TSBS_SUITES = ("tsbs_iot", "iot_point")
 """Suites over the TSBS tables, written with dialect placeholders."""
 
 Dialect = Mapping[str, str]
-"""Placeholder name -> format string with the placeholder's argument as ``{0}``."""
+"""Placeholder name -> format string with the placeholder's argument as ``{0}``, and without quotes as ``{1}``."""
 
 DUCKDB: Dialect = {
     "B1M": "time_bucket(INTERVAL '1 minute', {})",
@@ -69,6 +69,14 @@ QUESTDB: Dialect = {
     "EPOCH": "(CAST({} AS LONG) / 1000000.0)",  # microseconds
     "TS": "to_timestamp({}, 'yyyy-MM-dd HH:mm:ss')",
 }
+IOTDB: Dialect = {
+    "B1M": "date_bin(1m, {})",
+    "B10M": "date_bin(10m, {})",
+    "B1D": "date_bin(1d, {})",
+    "B1H": "date_bin(1h, {})",
+    "EPOCH": "(CAST({} AS INT64) / 1000.0)",  # milliseconds
+    "TS": "{1}",  # a time without quotes, in the session's time zone: a cast isn't pushed down
+}
 
 _PLACEHOLDER = re.compile(r"@(B1M|B10M|B1D|B1H|EPOCH|TS)\(([^()]*)\)")  # arguments contain no nested parentheses
 _AGO = re.compile(r"@AGO\((\d+) (second|minute|hour|day)s?\)")
@@ -86,7 +94,7 @@ def apply_dialect(sql: str, dialect: Dialect, now: int | None = None) -> str:
     elif _AGO.search(sql):
         msg = "@AGO needs the time the query runs at (now)"
         raise ValueError(msg)
-    return _PLACEHOLDER.sub(lambda m: dialect[m.group(1)].format(m.group(2)), sql)
+    return _PLACEHOLDER.sub(lambda m: dialect[m.group(1)].format(m.group(2), m.group(2).strip("'")), sql)
 
 
 def ts_literal(epoch: int) -> str:

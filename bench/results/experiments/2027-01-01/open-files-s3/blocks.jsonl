@@ -1,0 +1,35 @@
+{"case": "big sort 200 MB", "build": "closed", "s": 6.05, "fastest": 5.0, "slowest": 10.6, "MB": 272, "most": 29, "failed": 0}
+{"case": "big sort 200 MB", "build": "closed 1M", "s": 7.65, "fastest": 5.7, "slowest": 9.9, "MB": 512, "most": 54, "failed": 0}
+{"case": "big sort 200 MB", "build": "closed 32K", "s": 8.55, "fastest": 6.5, "slowest": 10.5, "MB": 237, "most": 15, "failed": 0}
+{"case": "big sort 200 MB", "build": "closed 8K", "s": 8.6, "fastest": 5.0, "slowest": 11.1, "MB": 204, "most": 12, "failed": 0}
+{"case": "big sort 200 MB", "build": "kept 256", "s": 7.2, "fastest": 6.0, "slowest": 11.5, "MB": 254, "most": 203, "failed": 0}
+{"case": "big sort 200 MB", "build": "kept 64", "s": 6.75, "fastest": 5.9, "slowest": 7.2, "MB": 257, "most": 115, "failed": 0}
+{"case": "big sort 200 MB", "build": "before", "s": 6.1, "fastest": 5.5, "slowest": 10.7, "MB": 255, "most": 203, "failed": 0}
+{"case": "groups 200 MB", "build": "closed", "s": 5.2, "fastest": 4.4, "slowest": 12.0, "MB": 407, "most": 32, "failed": 0}
+{"case": "groups 200 MB", "build": "closed 1M", "s": 5.75, "fastest": 4.1, "slowest": 12.2, "MB": 798, "most": 64, "failed": 0}
+{"case": "groups 200 MB", "build": "closed 32K", "s": 9.25, "fastest": 5.9, "slowest": 10.8, "MB": 306, "most": 20, "failed": 0}
+{"case": "groups 200 MB", "build": "closed 8K", "s": 12.35, "fastest": 7.2, "slowest": 19.3, "MB": 247, "most": 18, "failed": 0}
+{"case": "groups 200 MB", "build": "kept 256", "s": 6.1, "fastest": 4.4, "slowest": 11.1, "MB": 374, "most": 265, "failed": 0}
+{"case": "groups 200 MB", "build": "kept 64", "s": 5.9, "fastest": 3.6, "slowest": 12.3, "MB": 405, "most": 128, "failed": 0}
+{"case": "groups 200 MB", "build": "before", "s": 4.85, "fastest": 4.4, "slowest": 11.3, "MB": 317, "most": 267, "failed": 0}
+{"case": "scan 1 GB", "build": "closed", "s": 2.25, "fastest": 2.1, "slowest": 5.8, "MB": 2044, "most": 64, "failed": 0}
+{"case": "scan 1 GB", "build": "closed 1M", "s": 3.15, "fastest": 2.1, "slowest": 5.9, "MB": 2016, "most": 28, "failed": 0}
+{"case": "scan 1 GB", "build": "closed 32K", "s": 4.85, "fastest": 2.7, "slowest": 6.5, "MB": 1879, "most": 43, "failed": 0}
+{"case": "scan 1 GB", "build": "closed 8K", "s": 6.75, "fastest": 2.8, "slowest": 10.1, "MB": 1831, "most": 18, "failed": 0}
+{"case": "scan 1 GB", "build": "kept 256", "s": 3.6, "fastest": 3.1, "slowest": 6.7, "MB": 2005, "most": 292, "failed": 0}
+{"case": "scan 1 GB", "build": "kept 64", "s": 2.55, "fastest": 2.2, "slowest": 6.0, "MB": 1973, "most": 128, "failed": 0}
+{"case": "scan 1 GB", "build": "before", "s": 0.8, "fastest": 0.8, "slowest": 1.1, "MB": 1412, "most": 979, "failed": 4}
+{"case": "scan 5 GB", "build": "closed", "s": 1.55, "fastest": 1.4, "slowest": 3.4, "MB": 1911, "most": 22, "failed": 0}
+{"case": "scan 5 GB", "build": "closed 1M", "s": 1.95, "fastest": 1.5, "slowest": 3.3, "MB": 2058, "most": 24, "failed": 0}
+{"case": "scan 5 GB", "build": "closed 32K", "s": 2.35, "fastest": 1.6, "slowest": 3.4, "MB": 2018, "most": 29, "failed": 0}
+{"case": "scan 5 GB", "build": "closed 8K", "s": 2.55, "fastest": 1.4, "slowest": 4.2, "MB": 2046, "most": 25, "failed": 0}
+{"case": "scan 5 GB", "build": "kept 256", "s": 1.8, "fastest": 1.4, "slowest": 3.1, "MB": 1986, "most": 125, "failed": 0}
+{"case": "scan 5 GB", "build": "kept 64", "s": 1.7, "fastest": 1.5, "slowest": 3.5, "MB": 1967, "most": 33, "failed": 0}
+{"case": "scan 5 GB", "build": "before", "s": 1.5, "fastest": 1.4, "slowest": 3.4, "MB": 1941, "most": 23, "failed": 0}
+{"case": "sort 200 MB", "build": "closed", "s": 0.4, "fastest": 0.4, "slowest": 0.5, "MB": 1419, "most": 63, "failed": 4}
+{"case": "sort 200 MB", "build": "closed 1M", "s": 0.55, "fastest": 0.5, "slowest": 0.8, "MB": 1413, "most": 69, "failed": 4}
+{"case": "sort 200 MB", "build": "closed 32K", "s": 0.5, "fastest": 0.5, "slowest": 1.3, "MB": 1400, "most": 55, "failed": 4}
+{"case": "sort 200 MB", "build": "closed 8K", "s": 0.5, "fastest": 0.4, "slowest": 1.4, "MB": 1373, "most": 21, "failed": 4}
+{"case": "sort 200 MB", "build": "kept 256", "s": 0.8, "fastest": 0.8, "slowest": 1.0, "MB": 1395, "most": 324, "failed": 4}
+{"case": "sort 200 MB", "build": "kept 64", "s": 0.7, "fastest": 0.7, "slowest": 1.0, "MB": 1435, "most": 134, "failed": 4}
+{"case": "sort 200 MB", "build": "before", "s": 0.85, "fastest": 0.8, "slowest": 1.1, "MB": 1299, "most": 991, "failed": 4}
