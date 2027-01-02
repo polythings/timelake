@@ -1,7 +1,8 @@
 //! `EXISTS` among the columns of a query (spec 21), as in `SELECT EXISTS (SELECT 1 FROM …)`.
 //!
-//! DataFusion only runs it in a condition, where it becomes a join. [`SelectedExists`] makes it a scalar subquery, which
-//! DataFusion runs anywhere: `(SELECT max(1) FROM …) IS NOT NULL`, since `max` of no rows is NULL.
+//! DataFusion makes it a join if it refers to the outer query. If not, it only runs it in a condition. [`SelectedExists`]
+//! makes that one a scalar subquery, which DataFusion runs anywhere: `(SELECT max(1) FROM …) IS NOT NULL`, since `max` of
+//! no rows is NULL.
 
 use std::sync::Arc;
 
@@ -38,26 +39,15 @@ impl AnalyzerRule for SelectedExists {
     }
 }
 
-/// `EXISTS (…)` as a scalar subquery. One that refers to the outer query becomes a join, which only looks for the values
-/// that are in the subquery's rows. So there it has to be one without an aggregate, which can have a row for no rows.
+/// `EXISTS (…)` as a scalar subquery, unless it refers to the outer query.
 fn as_scalar(expr: Expr) -> DfResult<Transformed<Expr>> {
     let Expr::Exists(Exists { subquery, negated }) = &expr else { return Ok(Transformed::no(expr)) };
-    let rows = LogicalPlanBuilder::from(Arc::clone(&subquery.subquery));
-    let rows = if subquery.outer_ref_columns.is_empty() {
-        rows.limit(0, Some(1))?
-    } else if subquery.subquery.exists(|node| Ok(!keeps_rows(node)))? {
+    if !subquery.outer_ref_columns.is_empty() {
         return Ok(Transformed::no(expr));
-    } else {
-        rows
-    };
+    }
+    let rows = LogicalPlanBuilder::from(Arc::clone(&subquery.subquery)).limit(0, Some(1))?;
     let found = scalar_subquery(Arc::new(rows.aggregate(Vec::<Expr>::new(), [max(lit(1))])?.build()?));
     Ok(Transformed::yes(if *negated { found.is_null() } else { found.is_not_null() }))
-}
-
-/// Whether the node's rows are some of those of its inputs.
-fn keeps_rows(node: &LogicalPlan) -> bool {
-    use LogicalPlan::{Distinct, Filter, Join, Projection, SubqueryAlias, TableScan};
-    matches!(node, Distinct(_) | Filter(_) | Join(_) | Projection(_) | SubqueryAlias(_) | TableScan(_))
 }
 
 #[cfg(test)]
@@ -84,6 +74,10 @@ mod tests {
                 format!("CASE WHEN EXISTS ({of} AND value < 2) THEN l.device = 1 ELSE l.device = 2 END"),
                 [true, true, false],
             ),
+            // An aggregate has a row for a device without rows, too.
+            ("EXISTS (SELECT count(*) FROM iot.r WHERE r.device = l.device)".into(), [true; 3]),
+            ("EXISTS (SELECT 1 FROM iot.r WHERE r.device > l.device) OR l.device = 3".into(), [true, false, true]),
+            (format!("EXISTS ({of} LIMIT 1)"), [true, true, false]),
             (format!("EXISTS (SELECT EXISTS ({}) FROM iot.r)", of.replace("l.device", "1")), [true; 3]),
         ] {
             let found = answer(&s, &format!("SELECT {columns} AS found FROM memory.t.list l ORDER BY l.device")).await;
@@ -98,8 +92,5 @@ mod tests {
         // The name of the column is that of the query, as without the rewrite.
         let named = answer(&s, "SELECT EXISTS (SELECT 1 FROM iot.r)").await.unwrap();
         assert!(named.contains("EXISTS") && named.contains("true"), "{named}");
-        // An aggregate has a row for a device without rows, too, which a join wouldn't find.
-        let sql = "SELECT EXISTS (SELECT count(*) FROM iot.r WHERE r.device = l.device) FROM memory.t.list l";
-        assert!(answer(&s, sql).await.is_err());
     }
 }

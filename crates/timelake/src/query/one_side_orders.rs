@@ -12,9 +12,14 @@
 //! Above a sort-merge join there is one, too. DataFusion would otherwise put a sort by columns of both sides below the
 //! join, after this rule, and the join would say again that it keeps it.
 //!
-//! DataFusion's main branch has it right, for 57
+//! **Groupings by a constant:** an expression that a filter of a scan makes constant, such as `a.x + a.y = 2`, still counts
+//! as one above a join by `a.x`, but no longer as sorted. An aggregation by it asks for rows that are sorted by it, and the
+//! check at the end refuses the plan. DataFusion 56.0 and 56.1 do that, and 55 didn't. So [`ForgetOrder`] puts an
+//! [`UnorderedExec`] below the aggregation that says nothing about constants either.
+//!
+//! DataFusion's main branch has joins right, for 57
 //! ([apache/datafusion#25053](https://github.com/apache/datafusion/pull/25053)). The test `datafusion_needs_this` fails
-//! then, and this file can go.
+//! then, and their part can go.
 
 use std::fmt;
 use std::sync::Arc;
@@ -27,6 +32,7 @@ use datafusion::execution::TaskContext;
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExprRef};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::ensure_requirements::EnsureRequirements;
+use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::execution_plan::{CardinalityEffect, ChildrenPropertiesMode, ReplaceChildrenOptions};
 use datafusion::physical_plan::filter_pushdown::{FilterDescription, FilterPushdownPhase};
 use datafusion::physical_plan::joins::{HashJoinExec, SortMergeJoinExec};
@@ -65,7 +71,12 @@ impl PhysicalOptimizerRule for ForgetOrder {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> DfResult<Arc<dyn ExecutionPlan>> {
         plan.transform_up(|node| {
             if says_both_orders(node.as_ref()) {
-                return Ok(Transformed::yes(Arc::new(UnorderedExec::new(node)) as _));
+                return Ok(Transformed::yes(Arc::new(UnorderedExec::new(node, Equal::Said)) as _));
+            }
+            let changed = ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute);
+            if needs_order_of_constants(node.as_ref())? {
+                let input = Arc::new(UnorderedExec::new(Arc::clone(node.children()[0]), Equal::Forgotten));
+                return Ok(Transformed::yes(node.replace_children(vec![input], changed)?));
             }
             let first = match node.downcast_ref::<HashJoinExec>() {
                 // The order it keeps is that of its second input.
@@ -76,8 +87,7 @@ impl PhysicalOptimizerRule for ForgetOrder {
                 return Ok(Transformed::no(node));
             }
             let mut children: Vec<_> = node.children().into_iter().cloned().collect();
-            children[0] = Arc::new(UnorderedExec::new(Arc::clone(first)));
-            let changed = ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute);
+            children[0] = Arc::new(UnorderedExec::new(Arc::clone(first), Equal::Said));
             Ok(Transformed::yes(node.replace_children(children, changed)?))
         })
         .data()
@@ -90,20 +100,45 @@ fn says_both_orders(node: &dyn ExecutionPlan) -> bool {
         .is_some_and(|join| matches!(join.join_type(), JoinType::Inner | JoinType::Left | JoinType::Right))
 }
 
+/// Whether `node` is an aggregation that needs rows sorted by something that is constant in its input, and its input doesn't
+/// count as sorted by it.
+fn needs_order_of_constants(node: &dyn ExecutionPlan) -> DfResult<bool> {
+    let Some(aggregate) = node.downcast_ref::<AggregateExec>() else { return Ok(false) };
+    let says = aggregate.input().equivalence_properties();
+    for order in aggregate.required_input_ordering().into_iter().flatten() {
+        for by in order.into_single() {
+            if says.is_expr_constant(&by.expr).is_some() && !says.ordering_satisfy_requirement([by])? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether an [`UnorderedExec`] says which columns are equal, and which are constant.
+#[derive(Clone, Copy, Debug)]
+enum Equal {
+    Said,
+    Forgotten,
+}
+
 /// The rows of its input, in an order that it says nothing about.
 #[derive(Debug)]
 struct UnorderedExec {
     input: Arc<dyn ExecutionPlan>,
+    equal: Equal,
     properties: Arc<PlanProperties>,
 }
 
 impl UnorderedExec {
-    fn new(input: Arc<dyn ExecutionPlan>) -> Self {
+    fn new(input: Arc<dyn ExecutionPlan>, equal: Equal) -> Self {
         let mut says = EquivalenceProperties::new(input.schema());
-        let equal = input.equivalence_properties().eq_group().clone();
-        says.add_equivalence_group(equal).expect("columns of the same rows are equal");
+        if matches!(equal, Equal::Said) {
+            let group = input.equivalence_properties().eq_group().clone();
+            says.add_equivalence_group(group).expect("columns of the same rows are equal");
+        }
         let properties = Arc::new(PlanProperties::clone(input.properties()).with_eq_properties(says));
-        Self { input, properties }
+        Self { input, equal, properties }
     }
 }
 
@@ -139,7 +174,7 @@ impl ExecutionPlan for UnorderedExec {
         self: Arc<Self>,
         mut children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(Self::new(children.swap_remove(0))))
+        Ok(Arc::new(Self::new(children.swap_remove(0), self.equal)))
     }
 
     fn apply_expressions(
@@ -170,7 +205,7 @@ impl ExecutionPlan for UnorderedExec {
     }
 
     fn try_swapping_with_projection(&self, projection: &ProjectionExec) -> DfResult<Option<Arc<dyn ExecutionPlan>>> {
-        Ok(Some(Arc::new(Self::new(make_with_child(projection, &self.input)?))))
+        Ok(Some(Arc::new(Self::new(make_with_child(projection, &self.input)?, self.equal))))
     }
 
     fn gather_filters_for_pushdown(

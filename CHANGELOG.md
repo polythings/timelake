@@ -1053,6 +1053,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   - `value IN (0, 2, 3, 4)` finds `-0.0`, as `value = 0` does.
   - `a IS DISTINCT FROM b OR c` is `(a IS DISTINCT FROM b) OR c`. It was `a IS DISTINCT FROM (b OR c)`, so a query could give
     wrong rows without an error ([#810](https://github.com/polythings/timelake/issues/810)).
+  - A named window in brackets counts: `OVER (w ORDER BY time)` left out what `w` says, without an error
+    ([#816](https://github.com/polythings/timelake/issues/816)).
+  - `IN (SELECT …)` can be among the columns of a query, and so can every `EXISTS` that refers to the outer query.
   - `CREATE EXTERNAL TABLE … STORED AS PARQUET` no longer believes a file that says it is sorted. If it wasn't,
     its rows could come in the wrong order without an error. DataFusion's own `register_parquet` still believes it.
 - Files on Google Cloud Storage are deleted in requests of up to 100.

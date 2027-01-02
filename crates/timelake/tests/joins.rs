@@ -12,7 +12,7 @@ use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::util::display::array_value_to_string;
 use common::{no_maintenance, session, temp_lake};
 use futures::StreamExt;
-use timelake::{Session, TableOptions};
+use timelake::{Lake, Session, TableOptions};
 
 const TABLES: usize = 5;
 /// Two whole numbers and a time.
@@ -287,6 +287,17 @@ async fn a_key_of_two_tables_is_kept() {
     }
 }
 
+/// A table of whole numbers with the rows of a query.
+async fn create(lake: &Lake, ctx: &Session, table: &str, columns: &[&str], rows: &str) {
+    let fields: Vec<_> = columns.iter().map(|name| Field::new(*name, DataType::Int64, true)).collect();
+    let schema = Arc::new(Schema::new(fields));
+    let batches = ctx.sql(rows).await.unwrap().collect().await.unwrap();
+    let named = |b: &RecordBatch| RecordBatch::try_new(schema.clone(), b.columns().to_vec()).unwrap();
+    let batches: Vec<_> = batches.iter().map(named).collect();
+    let table = lake.create_table(&format!("x.{table}"), &schema, TableOptions::default()).await.unwrap();
+    table.append(&batches, no_maintenance()).await.unwrap();
+}
+
 /// A join by columns that both sides have, `id`, and what it tells the scans to look for.
 #[tokio::test]
 async fn columns_of_one_name_are_told_apart() {
@@ -297,13 +308,7 @@ async fn columns_of_one_name_are_told_apart() {
         ("readings", vec!["id", "machine"], "SELECT value, (value + 1) % 10 FROM generate_series(0, 999)"),
         ("picked", vec!["id"], "SELECT column1 FROM (VALUES (5), (500))"),
     ] {
-        let fields: Vec<_> = columns.iter().map(|name| Field::new(*name, DataType::Int64, true)).collect();
-        let schema = Arc::new(Schema::new(fields));
-        let batches = ctx.sql(rows).await.unwrap().collect().await.unwrap();
-        let named = |b: &RecordBatch| RecordBatch::try_new(schema.clone(), b.columns().to_vec()).unwrap();
-        let batches: Vec<_> = batches.iter().map(named).collect();
-        let table = lake.create_table(&format!("x.{table}"), &schema, TableOptions::default()).await.unwrap();
-        table.append(&batches, no_maintenance()).await.unwrap();
+        create(&lake, &ctx, table, &columns, rows).await;
     }
     ctx.sql("SET datafusion.execution.target_partitions = 4").await.unwrap();
     for from in [
@@ -444,6 +449,36 @@ async fn a_constant_with_null_among_it_is_sorted() {
     let sql = "SELECT a.k, b.v FROM (VALUES (1), (2), (3)) a(k) \
                LEFT JOIN (SELECT * FROM (VALUES (2, 5), (1, 6), (2, 4)) t(k, v) WHERE k = 2) b ON a.k = b.k ORDER BY b.k, b.v, a.k";
     assert_eq!(in_order(&ctx, sql).await, "24 25 1- 3-", "{sql}");
+}
+
+/// An expression that a filter makes constant can be grouped by above a join by a part of it.
+#[tokio::test]
+async fn a_sum_that_a_filter_fixes_is_grouped_by() {
+    let (_dir, lake) = temp_lake();
+    let ctx = session(lake.clone());
+    create(&lake, &ctx, "a", &["x", "y"], "VALUES (1, 1), (2, 0), (3, 1), (1, 1)").await;
+    create(&lake, &ctx, "b", &["x"], "VALUES (1), (2), (2)").await;
+    let from = "x.b b JOIN x.a a ON a.x = b.x WHERE a.x + a.y = 2";
+    for partitions in [1, 4] {
+        ctx.sql(&format!("SET datafusion.execution.target_partitions = {partitions}")).await.unwrap();
+        for (sql, right) in [
+            (
+                format!("SELECT b.x, a.y, a.x + a.y AS s FROM {from} GROUP BY b.x, a.y, a.x + a.y ORDER BY b.x"),
+                "112 202",
+            ),
+            (format!("SELECT DISTINCT b.x, a.x + a.y AS s FROM {from} ORDER BY b.x"), "12 22"),
+            (
+                format!("SELECT a.x + a.y AS s, b.x, count(*) FROM {from} GROUP BY a.x + a.y, b.x ORDER BY b.x"),
+                "212 222",
+            ),
+            (
+                format!("SELECT b.x, array_agg(a.y ORDER BY a.x + a.y, a.y) FROM {from} GROUP BY b.x ORDER BY b.x"),
+                "1[1, 1] 2[0, 0]",
+            ),
+        ] {
+            assert_eq!(in_order(&ctx, &sql).await, right, "{partitions}: {sql}");
+        }
+    }
 }
 
 /// Rows that are equal in the order of one side of a join each get their matches from the start of the other side, so the
