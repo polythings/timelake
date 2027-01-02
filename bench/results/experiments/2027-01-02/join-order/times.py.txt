@@ -1,0 +1,60 @@
+"""Plans, times to plan, and times of queries, in ms: times.py NAME PLANS.txt. The median, and the least."""
+import statistics as st
+import sys
+import tempfile
+import time
+
+import numpy as np
+import pyarrow as pa
+
+import timelake
+
+name, plans = sys.argv[1], open(sys.argv[2], "w")
+N = 5_000_000
+J = "x.readings r JOIN x.machines m ON m.id = r.machine JOIN x.sites s ON s.id = m.site"
+PER = "(SELECT machine AS id, avg(value) AS a FROM x.readings GROUP BY machine) g"
+chain = lambda n: "SELECT count(*) FROM x.sites t0 " + " ".join(f"JOIN x.sites t{i} ON t{i}.id = t{i-1}.id" for i in range(1, n))
+QUERIES = {
+    "scan": "SELECT id, value FROM x.readings WHERE machine = 7",
+    "group by 3": "SELECT machine, day, id % 7 AS z, count(*), avg(value) FROM x.readings WHERE machine < 50 GROUP BY 1, 2, 3",
+    "buckets": "SELECT machine, time_bucket(INTERVAL '1 hour', time) AS b, avg(value) FROM x.readings WHERE machine < 50 GROUP BY 1, 2 ORDER BY 1, 2",
+    "newest": "SELECT DISTINCT ON (machine) machine, time, value FROM x.readings ORDER BY machine, time DESC",
+    "union of 4": " UNION ALL ".join(f"SELECT id, value FROM x.readings WHERE machine = {i}" for i in range(4)),
+    "12 tables": chain(12),
+    "lookup, one site": f"SELECT s.area, avg(r.value) FROM {J} WHERE s.id = 7 GROUP BY 1",
+    "lookup, names": f"SELECT m.id, m.site, s.area, avg(r.value) FROM {J} GROUP BY 1, 2, 3 ORDER BY 1",
+    "left join": "SELECT m.id, m.site, avg(r.value) FROM x.machines m LEFT JOIN x.readings r ON r.machine = m.id GROUP BY 1, 2 ORDER BY 1",
+    "grouped, joined": f"SELECT m.id, m.site, g.a FROM {PER} JOIN x.machines m ON m.id = g.id WHERE m.site = 7",
+    "grouped, grouped": f"SELECT m.site, avg(g.a) FROM {PER} JOIN x.machines m ON m.id = g.id GROUP BY 1 ORDER BY 1",
+    "grouped twice": f"SELECT g.id, g.a, r.day, count(*) FROM {PER} JOIN x.readings r ON r.machine = g.id GROUP BY 1, 2, 3",
+    "distinct of it": f"SELECT DISTINCT id FROM (SELECT g.id, r.day FROM {PER} JOIN x.readings r ON r.machine = g.id GROUP BY 1, 2) d",
+    "running sum": f"SELECT id, sum(a) OVER (ORDER BY id) FROM {PER}",
+    "constant": "SELECT b.k, count(*) OVER (ORDER BY b.k) FROM x.readings r LEFT JOIN (SELECT id, 2 AS k FROM x.machines WHERE site < 50) b ON b.id = r.machine",
+    "constant, no sort": "SELECT m.id, count(r.id) FROM x.machines m LEFT JOIN (SELECT * FROM x.readings WHERE day = 3) r ON r.machine = m.id GROUP BY 1",
+    "both orders": "SELECT r.id, m.site FROM (SELECT * FROM x.readings ORDER BY id LIMIT 500000) r JOIN (SELECT * FROM x.machines ORDER BY site LIMIT 1000) m ON r.machine = m.id ORDER BY r.id, m.site",
+    "both, limit": "SELECT r.id, m.site FROM (SELECT * FROM x.readings ORDER BY id LIMIT 500000) r JOIN (SELECT * FROM x.machines ORDER BY site LIMIT 1000) m ON r.machine = m.id ORDER BY r.id, m.site LIMIT 10",
+    "one order": "SELECT r.id, m.site FROM (SELECT * FROM x.readings ORDER BY id LIMIT 500000) r JOIN (SELECT * FROM x.machines ORDER BY site LIMIT 1000) m ON r.machine = m.id ORDER BY r.id",
+    "one order, left": "SELECT r.id, m.site FROM (SELECT * FROM x.readings ORDER BY id LIMIT 500000) r LEFT JOIN (SELECT * FROM x.machines ORDER BY site LIMIT 1000) m ON r.machine = m.id ORDER BY r.id",
+    "rollup": "SELECT machine, day, count(*) FROM x.readings WHERE day = 3 GROUP BY ROLLUP (machine, day)",
+}
+with tempfile.TemporaryDirectory() as d:
+    lake = timelake.Lake(d)
+    at = np.arange(N)
+    tables = {
+        "readings": pa.table({"id": at, "machine": at // 5000, "day": at % 5000 // 500, "value": np.random.default_rng(1).random(N),
+                              "time": pa.array(1_767_225_600_000_000 + at % 5000 * 60_000_000, pa.timestamp("us", "UTC"))}),
+        "machines": pa.table({"id": np.arange(1000), "site": np.arange(1000) // 10}),
+        "sites": pa.table({"id": np.arange(100), "area": np.arange(100) // 50}),
+    }
+    for table, rows in tables.items():
+        lake.create_table(f"x.{table}", rows.schema).append(rows)
+    for query, sql in QUERIES.items():
+        text = "\n".join(pa.table(lake.sql("EXPLAIN " + sql)).column("plan").to_pylist())
+        print("==", query, "\n" + text.replace(d, ""), file=plans)
+        planning, whole = [], []
+        for times, sql, n in (planning, "EXPLAIN " + sql, 200), (whole, sql, 15):
+            for _ in range(n):
+                start = time.perf_counter()
+                rows = pa.table(lake.sql(sql)).num_rows
+                times.append((time.perf_counter() - start) * 1000)
+        print(f"{name:7} {query:18} plan {st.median(planning):7.3f} {min(planning):7.3f}   query {st.median(whole):7.1f} {min(whole):7.1f} rows {rows}", flush=True)
