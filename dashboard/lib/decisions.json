@@ -806,6 +806,19 @@
     "issues": [808]
   },
   {
+    "number": 90,
+    "slug": "0090-joins-without-a-wait",
+    "title": "Joins whose partitions can be skipped give no filter to scans",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2027-01-02",
+    "confidence": "high",
+    "rawData": "some",
+    "summary": "Joins with one build side for all partitions give no filter to scans if a step above can leave out single partitions of them (`query/join_waits.rs`). These queries read more, here 2.3 times as long, but they end. All other joins keep their filters.",
+    "specs": [23],
+    "issues": [796]
+  },
+  {
     "number": 92,
     "slug": "0092-constants-below-outer-joins",
     "title": "Columns that NULL is put into don't count as constants",

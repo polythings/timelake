@@ -13,7 +13,7 @@ issues: [75]
 
 **Done** · updated 2027-01-02 · versions 0.7.0, unreleased · milestone: [Fast first queries on object storage](milestones/fast-first-queries.md)
 · related: [spec 21](0021-reader.md), [spec 22](0022-block-cache.md)
-· decision records: [Filters are applied while decoding on local disk, and not on object storage](decisions/0023-filter-pushdown-by-store.md), [Rules of our own around DataFusion's wrong answers to joins](decisions/0070-rules-around-join-faults.md), [Only keys that are true reach the rules that rely on them](decisions/0083-only-true-keys.md), [Columns that NULL is put into don't count as constants](decisions/0092-constants-below-outer-joins.md)
+· decision records: [Filters are applied while decoding on local disk, and not on object storage](decisions/0023-filter-pushdown-by-store.md), [Rules of our own around DataFusion's wrong answers to joins](decisions/0070-rules-around-join-faults.md), [Only keys that are true reach the rules that rely on them](decisions/0083-only-true-keys.md), [Joins whose partitions can be skipped give no filter to scans](decisions/0090-joins-without-a-wait.md), [Columns that NULL is put into don't count as constants](decisions/0092-constants-below-outer-joins.md)
 
 ## Summary
 
@@ -38,6 +38,10 @@ for local files only.
   several rows, and rules that rely on it drop rows or steps. `query/true_keys.rs` corrects the keys in `FROM`, at the
   end of the analyzer, and before each of the four optimizer rules that rely on them
   ([decision 83](decisions/0083-only-true-keys.md)).
+- **Joins that wait for a partition that nobody reads** (#796): a join of two partitioned inputs leaves a partition out if its build side is
+  empty there. A join below it with one build side for all partitions then waits for ever, for the sake of the filter that
+  it gives to scans. `query/join_waits.rs` takes that filter from joins of which single partitions can be left out
+  ([decision 90](decisions/0090-joins-without-a-wait.md)).
 - **Columns with one value only** (#764, #795): DataFusion 55 still takes them for constants after an outer join or grouping sets have
   put NULL beside that value, and leaves out sorts by them. `query/null_padding.rs` puts a step below such a join or
   grouping that hands the rows on without that claim ([decision 92](decisions/0092-constants-below-outer-joins.md)).
@@ -57,4 +61,5 @@ for local files only.
 - 2026-12-24: conditions on entries of maps inside structs are applied after decoding (#377).
 - 2026-12-30: filters from joins stop at a name that leads to more than one column (#731).
 - 2027-01-02: rules that leave work out because of a key only see keys that are true (#747, #793).
+- 2027-01-02: a join whose partitions can be skipped gives no filter to scans, and no longer waits for ever (#796).
 - 2027-01-02: sorts by a constant stay above steps that put NULL beside it (#764, #795).
