@@ -13,7 +13,7 @@ issues: [75]
 
 **Done** · updated 2027-01-02 · versions 0.7.0, unreleased · milestone: [Fast first queries on object storage](milestones/fast-first-queries.md)
 · related: [spec 21](0021-reader.md), [spec 22](0022-block-cache.md)
-· decision records: [Filters are applied while decoding on local disk, and not on object storage](decisions/0023-filter-pushdown-by-store.md), [Rules of our own around DataFusion's wrong answers to joins](decisions/0070-rules-around-join-faults.md), [Only keys that are true reach the rules that rely on them](decisions/0083-only-true-keys.md)
+· decision records: [Filters are applied while decoding on local disk, and not on object storage](decisions/0023-filter-pushdown-by-store.md), [Rules of our own around DataFusion's wrong answers to joins](decisions/0070-rules-around-join-faults.md), [Only keys and constants that are true reach the rules that rely on them](decisions/0083-only-true-keys.md)
 
 ## Summary
 
@@ -50,3 +50,4 @@ for local files only.
 - 2026-12-24: conditions on entries of maps inside structs are applied after decoding (#377).
 - 2026-12-30: filters from joins stop at a name that leads to more than one column (#731).
 - 2027-01-02: rules that leave work out because of a key only see keys that are true (#747, #793).
+- 2027-01-02: sorts by a constant stay above steps that put NULL beside it (#764, #795).

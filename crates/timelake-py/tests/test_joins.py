@@ -43,6 +43,8 @@ AROUND = (
     "SELECT id, max(k) AS k FROM (SELECT DISTINCT id, k FROM d) e GROUP BY id",
     "SELECT count(*) AS n FROM (SELECT id FROM d UNION SELECT k FROM d) e",
     "SELECT * FROM d WHERE d.id IN (SELECT $column FROM $table)",
+    "SELECT id, k, sum(v) AS v FROM d GROUP BY $sets ORDER BY id, k, v",
+    "SELECT id, count(*) OVER (ORDER BY id) AS n FROM (SELECT id, k FROM d GROUP BY $sets) e",
 )
 """What stands around a grouping `d`."""
 
@@ -175,9 +177,11 @@ class Grouped(Query):
     """A random query over rows that have a key of a table below them several times (#747)."""
 
     def by_key(self) -> str:
-        """A grouping by one column, which is a key of its rows."""
+        """A grouping by one column, which is a key of its rows, at times with constants beside it (#764)."""
         source, columns = self.source(1)
         key, other = self.rng.choice(columns), self.rng.choice(columns)
+        if self.rng.random() < 0.15:
+            return select(f"DISTINCT {key} AS id, 1 AS k, 2 AS v", source)
         return select(f"{key} AS id, max({other}) AS k, count(*) AS v", source, "GROUP BY", key)
 
     def several(self, depth: int = 0) -> str:
@@ -212,6 +216,7 @@ class Grouped(Query):
             kind=self.rng.choice(["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN", *ONLY_LEFT]),
             counted=self.rng.choice(["count(*)", "sum(t.v)", "min(t.id)"]),
             key=self.rng.choice(["id", "id", "id", "k", "id, k", "id, v"]),
+            sets=self.rng.choice(["ROLLUP (id, k)", "ROLLUP (k, id)", "CUBE (id, k)", "GROUPING SETS ((id), (k), ())"]),
         )
         return f"WITH d AS ({self.several()}) {around}"
 
