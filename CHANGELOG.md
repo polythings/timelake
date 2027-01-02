@@ -323,6 +323,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   `CUBE`, or `GROUPING SETS` ([#795](https://github.com/polythings/timelake/issues/795)). `ORDER BY k` gave the wrong
   order, and `count(*) OVER (ORDER BY k)` wrong numbers, without an error. 0.7.0 is affected. This comes from DataFusion,
   too.
+- After a join of two sides with an order of their own, such as `(SELECT … ORDER BY ts DESC LIMIT 12) r JOIN (SELECT …
+  ORDER BY site LIMIT 6) d`, `ORDER BY r.ts DESC, d.site` left rows with the same `ts` unsorted by `site`
+  ([#809](https://github.com/polythings/timelake/issues/809)). With `LIMIT` they could be the wrong rows, and `rank()` or
+  a running sum over that order had wrong numbers, without an error. 0.7.0 is affected. This comes from DataFusion, too.
 - A change without new rows, made on a machine whose clock is more than a minute behind, could make a table unreadable for
   Timelake, Spark, and other engines that use Iceberg for Java ([#744](https://github.com/polythings/timelake/issues/744)).
   With 0.7.0 and older, `alter`, `rollback`, `upgrade`, and a `maintain` that only expires snapshots, as with
