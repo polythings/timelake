@@ -350,9 +350,11 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
     two old days in one bucket, with two devices, late readings, copies, deletes, files written anew, expiry, and
     refreshes, compactions, and drops by 0.7.0, some of them with late readings committed meanwhile. Of 300,000, 66,658
     had readings that 0.7.0 had dropped and that only the rollup had left. The rule took 3 of them for ones with
-    deletes, all by the third case above. It would be 492 if any file left behind showed another program. In 94,360,
-    nothing was dropped, but the rollup had deleted readings. It took 19,668 of them for ones with drops. The tests run
-    histories of each kind through the engine, which has to decide as the model does.
+    deletes, all by the third case above. It would be 493 if any file left behind showed another program. In 94,360,
+    nothing was dropped, but the rollup had deleted readings. It took 19,601 of them for ones with drops. The tests run
+    histories of each kind through the engine, which has to decide as the model does, and as many that end with a drop
+    that up to five other commits came before. In 100,000 histories, no drop counts as made by another program because of
+    the files that it left. CI runs a few of them, and a weekly job 20 of each kind.
   - A table gets its record with its first rollup: nothing was dropped that a rollup has. Only until a table with rollups
     from 0.7.0 or older has one are late readings that compaction merged with older rows left out of buckets past the
     retention, and counted in `rows_skipped`.
