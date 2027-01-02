@@ -687,13 +687,25 @@
     "default": {
       "unset": "none"
     },
-    "description": "On a rollup: when maintenance last began a long step of its refresh, or failed. If the rollup has no newer buckets, maintenance refreshes the table's other rollups first.",
+    "description": "On a rollup: when maintenance last began a long step of its refresh, or failed.",
     "kind": "milliseconds since the epoch",
     "levels": [],
     "name": "rollup-tried-at",
     "property": "timelake.rollup-tried-at",
     "since": "unreleased",
     "sql": "timelake.rollup_tried_at"
+  },
+  {
+    "default": {
+      "unset": "none"
+    },
+    "description": "On a rollup: how many refreshes in a row began a long step, or failed, without new buckets since. After two, maintenance refreshes the table's other rollups first.",
+    "kind": "count",
+    "levels": [],
+    "name": "rollup-tries",
+    "property": "timelake.rollup-tries",
+    "since": "unreleased",
+    "sql": "timelake.rollup_tries"
   },
   {
     "default": {
