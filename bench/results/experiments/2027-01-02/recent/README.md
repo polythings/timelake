@@ -23,6 +23,8 @@ that the first query reads from the store, and `cores` how many the process coul
 - `all-cores.jsonl`: 3 rounds with 8 cores. `before` is commit 27873eeef (SHA-256 9eba1f65da8853e1…), `after` the change
   (fe36ebd697786ae8…).
 - `two-cores.jsonl`: 5 rounds with 2 cores, the same builds, and `off`: the change with `last-value-index-queries = false`.
+- `random_questions.py.txt`: compares random questions with DuckDB. `random_questions.txt` has the counts of this change, and of main
+  before it, commit baac97231.
 - The store is Amazon S3, in the region of the machine, an 8-core Graviton with 16 GB (c8gd.2xlarge) on which nothing else ran.
 
 **To repeat it:** `python recent.py.txt load LAKE BUILD`, then

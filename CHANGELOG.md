@@ -269,6 +269,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- A series could be missing from the last-value index until its next row: if its only row came while a retention was under way,
+  and was as old as the rows that were dropped, or if a retention or a rollback took its newest row away while a load with
+  older ones was published. The retention now drops such a row with the others.
 - A query or a refresh under a memory limit no longer runs out of open files where a process may have few, such as 1,024
   in a serverless function. Each temporary file was open until the query ended, and where many data files overlap, twice. Now
   one is open only while a part of it is written or read, and a process reads 64 of them at once at most. If there is still

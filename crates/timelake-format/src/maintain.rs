@@ -23,7 +23,9 @@ use crate::append::PartitionFiles;
 use crate::batch_ids::{Committed, IdFiles, Leaving, Limits, Lost, NextRecord, Sources};
 use crate::bounds::{self, Bound};
 use crate::changed_rows::{ChangedRows, OldRows, changed_times};
-use crate::commit::{Attempts, Change, MAX_ATTEMPTS, Published, commit, find, publish, reload, still_there};
+use crate::commit::{
+    Attempts, Change, MAX_ATTEMPTS, OUTDATED_RETENTION, Published, commit, find, publish, reload, still_there,
+};
 use crate::error::{WriteError, WriteResult};
 use crate::footer;
 use crate::iceberg::{
@@ -157,7 +159,8 @@ async fn retention<H: Host>(
 }
 
 /// The newest version of `table`, to plan a step again that failed with `error`, because another process has removed
-/// some of its `files` from the table since. The error itself if that isn't why, or if it was plan [`MAX_PLANS`].
+/// some of its `files` from the table since, or has added rows that a retention has to drop. The error itself if that isn't
+/// why, or if it was plan [`MAX_PLANS`].
 /// `files` is `None` if the list of them can't be read any more: then there has to be a newer version. If the table was
 /// dropped, the error says that instead, whether or not there is another one with its name.
 async fn after_lost_race<H: Host>(
@@ -177,6 +180,9 @@ async fn after_lost_race<H: Host>(
     };
     let Ok(live) = newest.live_files(host).await else { return Err(error) };
     let live: HashSet<&str> = live.iter().map(|e| e.file.path.as_str()).collect();
+    if matches!(&error, WriteError::Conflict(why) if why == OUTDATED_RETENTION) {
+        return Ok(newest);
+    }
     let gone = files.map(|files| files.iter().any(|e| !live.contains(e.file.path.as_str())));
     if gone.unwrap_or(newest.version > table.version) { Ok(newest) } else { Err(error) }
 }
@@ -373,7 +379,7 @@ async fn merge_groups<H: Host>(
 }
 
 /// The time column's field id in the table's schema.
-fn time_field_id(table: &TableState) -> Option<i32> {
+pub(crate) fn time_field_id(table: &TableState) -> Option<i32> {
     let time = table.contract.time_column.as_ref()?;
     let field = table.schema.field_with_name(time).ok()?;
     field.metadata().get(crate::metadata::FIELD_ID_KEY)?.parse().ok()
@@ -441,7 +447,7 @@ fn time_bounds(file: &DataFile, time_id: Option<i32>) -> (Option<i64>, Option<i6
 
 /// A live file as planning sees it, before anything looked at its columns and its order; `time_id` is the time column's
 /// field id.
-fn plan_file(e: &Entry, time_id: Option<i32>) -> PlanFile<'_> {
+pub(crate) fn plan_file(e: &Entry, time_id: Option<i32>) -> PlanFile<'_> {
     let (oldest_time, newest_time) = time_bounds(&e.file, time_id);
     PlanFile {
         path: &e.file.path,

@@ -111,6 +111,9 @@ hundreds of thousands of series; making its cost per commit independent of the s
     series that Timelake 0.7.0 or older left out (#281, #366). `timelake.by-field-id-after` in the snapshot's summary says
     since which commit no such version has done more than append. If it is 0, the index has always been right. Otherwise
     these queries scan.
+  - **No commit may leave a gap either.** If others have appended rows that are as old as those a retention drops, it is planned
+    again, or the index would lack a series that has no others. A load gives the index its newest row of each series, also if the
+    table has a newer one: a rollback or a retention can take that away before the load is published.
   - **An upper bound for the time** may be there. When the scan is planned, the index shows whether that leaves out the
     newest row of a series that meets the other conditions. If it does, that series can have an older row in time, and the
     scan reads the data files.
@@ -158,3 +161,5 @@ hundreds of thousands of series; making its cost per commit independent of the s
 - 2026-12-26: queries for the newest rows of some series, or of those with rows since some time, read it too (#618).
 - 2027-01-02: so do queries for the newest time, the series, their number, and whether there is any row; setting
   `last-value-index-queries` (#57, decision 87).
+- 2027-01-02: a retention is planned again if others have appended rows as old as those it drops, and a published load adds
+  its newest rows even if the table has newer ones (decision 87). Before, a series could be missing until its next row.

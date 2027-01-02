@@ -622,6 +622,27 @@ async fn retention_applies_to_loaded_rows() {
     }
 }
 
+/// A rollback takes away the newest row of a series of which the load has older ones: the last-value index has those then.
+#[tokio::test]
+async fn the_index_has_loaded_series_whose_newer_rows_are_taken_away() {
+    let (table, store) = table().await;
+    append(table.lake(), &[(T0, 2, 1.0)]).await;
+    let snapshot = table.lake().table("iot.r").await.unwrap().metadata().current_snapshot_id().unwrap();
+    append(table.lake(), &[(T0 + 10 * DAY, 1, 1.0)]).await;
+    let load = table.load("a").await.unwrap();
+    load.add("0", &[batch(&[(T0 + DAY, 1, 2.0)])]).await.unwrap();
+    let mut held = store.hold(crate::testing::Op::Put, "metadata.json");
+    let publishing = tokio::spawn(async move { load.publish().await.map(|_| ()) });
+    held.arrived().await;
+    reopen(&store).table("iot.r").await.unwrap().rollback(snapshot).await.unwrap();
+    held.release();
+    publishing.await.unwrap().unwrap();
+    let s = Session::new(reopen(&store));
+    let found = s.sql_with_stats("SELECT DISTINCT device FROM iot.r").await.unwrap();
+    let devices: usize = found.batches.iter().map(arrow::array::RecordBatch::num_rows).sum();
+    assert_eq!((devices, found.stats.scan.files), (2, 0));
+}
+
 /// A rollback takes the live rows away against which a load was prepared: the loaded ones are there then.
 #[tokio::test]
 async fn rows_that_a_rollback_took_away_are_loaded() {

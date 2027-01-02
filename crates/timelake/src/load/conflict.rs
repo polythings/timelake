@@ -114,14 +114,16 @@ impl Known {
         self.newest.iter().filter(|(_, newest)| **newest >= from).map(|(key, _)| key.clone()).collect()
     }
 
-    /// `latest`, the newest rows of a load, without those that can't be the newest of their series, since the table has
-    /// one as new. Such a row can have lost against the table's, so it must not get into the last-value index.
+    /// `latest`, the newest rows of a load, without those whose time is that of the table's newest row of the series. Such a
+    /// row can have lost against the table's, so it must not get into the last-value index. Older ones lose there, unless
+    /// others take the table's newer rows out first, with a retention or a rollback: then the index needs them.
     pub(super) fn newer(&self, table: &Table, latest: &RecordBatch) -> Result<RecordBatch> {
         if !self.told {
             return Ok(latest.clone());
         }
         let times = times(table, latest)?;
-        let newer = |(key, at): (Box<[u8]>, Option<i64>)| self.newest.get(&key).is_none_or(|newest| at > Some(*newest));
+        let newer =
+            |(key, at): (Box<[u8]>, Option<i64>)| self.newest.get(&key).is_none_or(|newest| at != Some(*newest));
         let newer: BooleanArray =
             self.keys.of(latest)?.into_iter().zip(times.iter()).map(|row| Some(newer(row))).collect();
         Ok(filter_record_batch(latest, &newer)?)

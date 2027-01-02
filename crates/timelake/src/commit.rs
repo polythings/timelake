@@ -30,11 +30,12 @@ use futures::future::BoxFuture;
 use timelake_format::batch_ids::{BatchId, Known};
 pub use timelake_format::commit::CommitInfo;
 use timelake_format::commit::{
-    BaseSnapshot, FileTotals, IndexAction, MAX_ATTEMPTS, ManifestEntry, ManifestPlan, VersionId, backoff_millis,
-    manifest_plan, others_first, rewrite_manifests, snapshot_summary,
+    BaseSnapshot, FileTotals, IndexAction, MAX_ATTEMPTS, ManifestEntry, ManifestPlan, OUTDATED_RETENTION, VersionId,
+    backoff_millis, manifest_plan, others_first, rewrite_manifests, snapshot_summary,
 };
 use timelake_format::ingest_state::IngestState;
 use timelake_format::layout::{manifest_list_uri, manifest_uri, metadata_uri};
+use timelake_format::maintain::retention_is_outdated;
 use timelake_format::times::after;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
@@ -42,6 +43,7 @@ use tokio::time::{Instant, timeout};
 use crate::TableName;
 use crate::cache::MetadataFile;
 use crate::error::{Error, Result};
+use crate::maintain::plan_file;
 use crate::rollup::Reflects;
 use crate::storage::{ETag, Uploads};
 use crate::table::{LiveEntry, Table};
@@ -798,12 +800,27 @@ impl<'a> SnapshotWriter<'a> {
         Ok(out)
     }
 
+    /// An error if the retention that the change is has to be planned again for the base ([`retention_is_outdated`]).
+    async fn check_retention(&self, kept_from: i64) -> Result<()> {
+        let (files, time_id) = (self.base.files().await?, self.base.time_field_id());
+        let files = files.iter().map(|e| plan_file(e, time_id));
+        let removed = self.change.removed().iter().map(|e| e.data_file.file_path());
+        if retention_is_outdated(self.base.contract(), kept_from, removed, files) {
+            return Err(Error::Conflict(OUTDATED_RETENTION.into()));
+        }
+        Ok(())
+    }
+
     /// The last-value index for the new snapshot, as [`Change::index_action`] says.
     async fn write_index(&self, base_summary: Option<&HashMap<String, String>>) -> Result<LastValueIndex> {
         let base = self.base;
         let time_column = &base.contract().time_column;
         let unchanged = || LastValueIndex { location: base.last_value_index(), written: None };
-        let new = match self.change.index_action(base_summary, time_column.is_some()) {
+        let action = self.change.index_action(base_summary, time_column.is_some());
+        if let IndexAction::Trim(kept_from) = action {
+            self.check_retention(kept_from).await?;
+        }
+        let new = match action {
             IndexAction::Keep => return Ok(unchanged()),
             IndexAction::Drop => None,
             // Without the one before, the new one would lack the series that aren't in this append.
