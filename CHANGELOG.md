@@ -1075,8 +1075,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - Decimals with more than 18 digits are written with a dictionary if their values repeat. Such columns took 41 to 43% less space in
   two made-up tables, and 3% more in one without repeated values.
 - In files that `COPY … TO` writes, the bounds of float columns follow an order that is new in the Parquet format. Programs that
-  don't know it yet, such as PyArrow 26, leave these bounds out and read all row groups. Files of tables are as before, except
-  for columns with `NaN`.
+  don't know it yet, such as PyArrow 26, leave these bounds out and read all row groups. Files of tables only have it for
+  columns with `NaN`. DuckDB 2.0 lost rows with `NaN` from a whole file by the old bounds, as in `value > 7`, and has them in new
+  files.
 - Queries about what has arrived read the last-value index instead of data files: whether there is a row since some time
   (`LIMIT 1`, `EXISTS`), `max(time)`, of all or for each series, which series have rows, and how many (`count(DISTINCT tag)`)
   (#57). On S3, in a table of 10,000 series with a new file each minute, and 2 cores, they take

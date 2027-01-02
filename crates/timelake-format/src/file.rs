@@ -412,7 +412,8 @@ impl FileWriter {
 /// Changes the file's last bytes, `rest`, so that they say about each float column without NaN that its bounds follow the
 /// order of its type. The `parquet` crate says since 60 that they follow IEEE 754's total order, and a reader that doesn't
 /// know that one leaves the bounds out. PyArrow 26 reads every row group then. Without NaN, bounds in one order are right in
-/// the other, too. Of 0.0 and -0.0, readers have to expect both.
+/// the other, too. Of 0.0 and -0.0, readers have to expect both. With NaN, bounds in the order of the type leave it out without a
+/// word, and DuckDB 2.0 skipped files for `value > 7` that have it.
 ///
 /// A footer ends with the orders of all columns, as three bytes each in Thrift's compact form: which one of the union, and
 /// the ends of an empty struct and of the union. Then come the end of the metadata, its length, and `PAR1`.
