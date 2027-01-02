@@ -446,6 +446,55 @@ async fn a_constant_with_null_among_it_is_sorted() {
     assert_eq!(in_order(&ctx, sql).await, "24 25 1- 3-", "{sql}");
 }
 
+/// Rows that are equal in the order of one side of a join each get their matches from the start of the other side, so the
+/// rows aren't sorted by the columns of both (#809).
+#[tokio::test]
+async fn a_join_isnt_sorted_by_both_sides() {
+    let (_dir, lake) = temp_lake();
+    let ctx = session(lake);
+    both_sides(&ctx).await;
+    // Then it is a sort-merge join, which keeps the order of the other side.
+    ctx.sql("SET datafusion.optimizer.prefer_hash_join = false").await.unwrap();
+    both_sides(&ctx).await;
+}
+
+async fn both_sides(ctx: &Session) {
+    // The side with more rows is the one whose order a hash join keeps. Two of its rows have `a` = 1.
+    let p = "(SELECT * FROM (VALUES (1, 10), (1, 20), (2, 10), (3, 30), (3, 31)) v(a, id) ORDER BY a LIMIT 5) p";
+    let q = "(SELECT * FROM (VALUES (10, 1), (20, 1), (10, 2), (20, 2)) v(id, b) ORDER BY b LIMIT 4) q";
+    for (from, unmatched) in [
+        (format!("{p} JOIN {q} ON p.id = q.id"), ""),
+        (format!("{q} JOIN {p} ON p.id = q.id"), ""),
+        (format!("{p} LEFT JOIN {q} ON p.id = q.id"), " 3- 3-"),
+        (format!("{q} RIGHT JOIN {p} ON p.id = q.id"), " 3- 3-"),
+    ] {
+        for (sql, right) in [
+            (format!("SELECT p.a, q.b FROM {from} ORDER BY p.a, q.b"), format!("11 11 12 12 21 22{unmatched}")),
+            (format!("SELECT p.a, q.b FROM {from} ORDER BY p.a, q.b LIMIT 2"), "11 11".into()),
+            (format!("SELECT q.b, p.a FROM {from} WHERE q.b > 0 ORDER BY q.b, p.a"), "11 11 12 21 21 22".into()),
+            (
+                format!("SELECT a, b, rank() OVER (ORDER BY p.a, q.b) AS n FROM {from} WHERE q.b > 0 ORDER BY n"),
+                "111 111 123 123 215 226".into(),
+            ),
+            (
+                format!("SELECT a, b, sum(1) OVER (ORDER BY p.a, q.b) AS n FROM {from} WHERE q.b > 0 ORDER BY n"),
+                "112 112 124 124 215 226".into(),
+            ),
+        ] {
+            assert_eq!(in_order(ctx, &sql).await, right, "{sql}");
+        }
+    }
+    // Both sorted by the key first.
+    let p = "(SELECT * FROM (VALUES (1, 1), (1, 2), (2, 3)) v(id, a) ORDER BY id LIMIT 5) p";
+    let q = "(SELECT * FROM (VALUES (1, 1), (1, 2), (2, 1)) v(id, b) ORDER BY id, b LIMIT 4) q";
+    for join in ["JOIN", "LEFT JOIN", "RIGHT JOIN"] {
+        for from in [format!("{p} {join} {q} ON p.id = q.id"), format!("{q} {join} {p} ON p.id = q.id")] {
+            let sql = format!("SELECT p.id, q.b FROM {from} ORDER BY p.id, q.b");
+            assert_eq!(in_order(ctx, &sql).await, "11 11 12 12 21", "{sql}");
+        }
+    }
+}
+
 /// A join whose build side is empty in some partitions ends there without a look at its other side. A join below it that
 /// has one build side for all partitions must not wait for those (#796).
 #[tokio::test]

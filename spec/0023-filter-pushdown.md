@@ -13,7 +13,7 @@ issues: [75]
 
 **Done** · updated 2027-01-02 · versions 0.7.0, unreleased · milestone: [Fast first queries on object storage](milestones/fast-first-queries.md)
 · related: [spec 21](0021-reader.md), [spec 22](0022-block-cache.md)
-· decision records: [Filters are applied while decoding on local disk, and not on object storage](decisions/0023-filter-pushdown-by-store.md), [Rules of our own around DataFusion's wrong answers to joins](decisions/0070-rules-around-join-faults.md), [Only keys that are true reach the rules that rely on them](decisions/0083-only-true-keys.md), [Joins whose partitions can be skipped give no filter to scans](decisions/0090-joins-without-a-wait.md), [Columns that NULL is put into don't count as constants](decisions/0092-constants-below-outer-joins.md)
+· decision records: [Filters are applied while decoding on local disk, and not on object storage](decisions/0023-filter-pushdown-by-store.md), [Rules of our own around DataFusion's wrong answers to joins](decisions/0070-rules-around-join-faults.md), [Only keys that are true reach the rules that rely on them](decisions/0083-only-true-keys.md), [Joins whose partitions can be skipped give no filter to scans](decisions/0090-joins-without-a-wait.md), [A join is sorted by one side only](decisions/0091-one-order-after-a-join.md), [Columns that NULL is put into don't count as constants](decisions/0092-constants-below-outer-joins.md)
 
 ## Summary
 
@@ -45,6 +45,9 @@ for local files only.
 - **Columns with one value only** (#764, #795): DataFusion 55 still takes them for constants after an outer join or grouping sets have
   put NULL beside that value, and leaves out sorts by them. `query/null_padding.rs` puts a step below such a join or
   grouping that hands the rows on without that claim ([decision 92](decisions/0092-constants-below-outer-joins.md)).
+- **The order after a join** (#809): DataFusion 55 and 56 say that the rows of a hash join or sort-merge join are sorted by one side, and
+  then by the other. Rows that are equal in the first order aren't. `query/null_padding.rs` takes the order from the other side
+  ([decision 91](decisions/0091-one-order-after-a-join.md)).
 - **Measured** (2026-10-17, [`bench/results/PERFORMANCE.md`](../bench/results/PERFORMANCE.md), P8): TSBS geomeans 4–5%
   faster on local disk, selective group-bys up to 40%; first queries 12–17% slower at 20 ms per request. The Phase 0
   baseline found the same direction in plain DataFusion: 1.2–1.6× slower on object storage (extra range requests),
@@ -63,3 +66,4 @@ for local files only.
 - 2027-01-02: rules that leave work out because of a key only see keys that are true (#747, #793).
 - 2027-01-02: a join whose partitions can be skipped gives no filter to scans, and no longer waits for ever (#796).
 - 2027-01-02: sorts by a constant stay above steps that put NULL beside it (#764, #795).
+- 2027-01-02: a join counts as sorted by one side only (#809).
