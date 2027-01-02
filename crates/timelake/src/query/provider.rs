@@ -46,6 +46,7 @@ use super::dedup::{
     series_values, time_span,
 };
 use super::in_list::{InList, SplitInLists, access_plan, in_lists};
+use super::limits::has_memory_limit;
 use super::nested::with_nested_casts;
 use super::newest::{Newest, NewestFirstExec};
 use super::query_stats::PlanCounters;
@@ -600,9 +601,11 @@ impl<'a> Scan<'a> {
     }
 
     /// Whether several partitions read the row groups of a large file that is merged with others (setting
-    /// `read-dedup-in-parts`).
+    /// `read-dedup-in-parts`). `auto`: not under a memory limit, where a query that fits could fail with the parts, which
+    /// hold more at a time.
     fn reads_in_parts(&self) -> bool {
-        READ_DEDUP_IN_PARTS.of(self.state.config().options(), self.table.contract())
+        let options = self.state.config().options();
+        READ_DEDUP_IN_PARTS.of(options, self.table.contract()).is_on(|| !has_memory_limit(options))
     }
 
     /// The columns of the series key, if the scan looks up the rows of the series (setting `series-row-lookup`).
@@ -1129,9 +1132,16 @@ mod tests {
             ] {
                 s.sql("SET timelake.read_dedup_in_parts = false").await.unwrap();
                 let (whole, plan) = (answer(&s, sql).await.unwrap(), scans(&s, sql).await);
-                s.sql("SET timelake.read_dedup_in_parts = true").await.unwrap();
-                assert_eq!(answer(&s, sql).await.unwrap(), whole, "{partitions} partitions: {sql}");
-                assert_eq!(scans(&s, sql).await != plan, partitions > 1, "{partitions} partitions: {sql}");
+                for (setting, limit, in_parts) in
+                    [("auto", 0, true), ("true", 0, true), ("auto", 1 << 30, false), ("true", 1 << 30, true)]
+                {
+                    s.sql(&format!("SET timelake.read_dedup_in_parts = {setting}")).await.unwrap();
+                    s.sql(&format!("SET timelake.memory_limit = '{limit}'")).await.unwrap();
+                    let context = format!("{setting}, limit {limit}, {partitions} partitions: {sql}");
+                    assert_eq!(answer(&s, sql).await.unwrap(), whole, "{context}");
+                    assert_eq!(scans(&s, sql).await != plan, in_parts && partitions > 1, "{context}");
+                }
+                s.sql("SET timelake.memory_limit = '0'").await.unwrap();
             }
         }
     }

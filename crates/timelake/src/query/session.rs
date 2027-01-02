@@ -18,8 +18,10 @@ use super::catalog::{INFORMATION_SCHEMA, LakeCatalog};
 use super::decimal_literals::decimal_literals;
 use super::depth::{self, MaxDepth};
 use super::join_keys::keeping_join_keys;
+use super::join_waits::NoWaitForSkipped;
 use super::limits::{QueryLimits, SessionMemory, check_time_buckets, query_timeout, within};
 use super::map_entries::split_map_entries;
+use super::null_padding::forgetting_padded;
 use super::provider::{TimelakeProvider, keys_known};
 use super::query_stats::{PlanCounters, QueryResult, ScanStats, Shared};
 use super::rewrite::LatestRewrite;
@@ -93,7 +95,8 @@ impl Session {
             .with_analyzer_rules(depth::analyzer_rules())
             .with_optimizer_rules(relying_on_true_keys(keeping_join_keys(depth::optimizer_rules())))
             .with_relation_planners(vec![Arc::new(TrueKeysInFrom)])
-            .with_physical_optimizer_rules(super::same_names::physical_optimizer_rules())
+            .with_physical_optimizer_rules(forgetting_padded(super::same_names::physical_optimizer_rules()))
+            .with_physical_optimizer_rule(Arc::new(NoWaitForSkipped))
             .with_optimizer_rule(Arc::new(LatestRewrite))
             .with_optimizer_rule(Arc::new(super::newest::NewestFirst))
             // Before the rule that sorts readings: rollups answer aggregates of a scan, not of rows that are sorted.

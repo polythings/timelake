@@ -454,13 +454,15 @@ pub static SETTINGS: &[Setting] = &[
     },
     Setting {
         name: "read-dedup-in-parts",
-        kind: Kind::Boolean,
-        default: DefaultValue::Value("true"),
+        kind: Kind::one_of::<AutoBool>(),
+        default: DefaultValue::Value("auto"),
         levels: &[Level::Table, Level::Session],
         since: "0.8.0",
         description: "When the reader merges files to remove copies, several partitions read a file with more than one \
-                      row group, at the same time. Without it, one partition reads the row groups of a file one \
-                      after the other. If one of the files can have several rows of the same key, all are read whole.",
+                      row group, at the same time. Otherwise, one partition reads its row groups one after the other. \
+                      `auto`: in parts if the session has no `memory-limit`. With one, files are read whole, since \
+                      the parts can take more memory, and a query that fits the limit could fail. If one of the \
+                      files can have several rows of the same key, all are read whole, whatever the setting.",
     },
     Setting {
         name: "filter-pushdown",

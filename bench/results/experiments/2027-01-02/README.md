@@ -6,3 +6,4 @@
 - [A row for each value and a row for each reading in Cassandra](cassandra-layouts/README.md) ([decision 86](../../../../spec/decisions/0086-cassandra-layouts.md))
 - [Whether anything has arrived lately](recent/README.md) ([decision 87](../../../../spec/decisions/0087-what-needs-no-older-rows.md))
 - [Raw rows of many series over some hours](series/README.md) ([decision 88](../../../../spec/decisions/0088-large-files-merged-in-parts.md))
+- [What it costs to take the filter from joins that could wait for ever](join-waits/README.md) ([decision 90](../../../../spec/decisions/0090-joins-without-a-wait.md))

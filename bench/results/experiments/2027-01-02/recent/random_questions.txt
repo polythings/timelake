@@ -1,0 +1,48 @@
+This change, commit aedfb03d7, before the retention was planned again: python random_questions.py.txt 1000 10000 16
+
+appended 10000 with the index {'right': 10000}
+  without {'right': 10000}
+  from the index now 2216 with rows 6735
+after_retention 10000 with the index {'right': 10000}
+  without {'right': 10000}
+  from the index now 2216 with rows 6611
+after_other_values 10000 with the index {'right': 10000}
+  without {'right': 10000}
+  from the index now 2216 with rows 6735
+after_a_rollback 10000 with the index {'right': 10000}
+  without {'right': 10000}
+  from the index now 2583 with rows 6417
+at_an_older_version 10000 with the index {'right': 10000}
+  without {'right': 10000}
+  from the index now 2583 with rows 6413
+after_other_keys 10000 with the index {'right': 10000}
+  without {'right': 10000}
+  from the index now 0 with rows 6735
+after_deletes 10000 with the index {'right': 10000}
+  without {'right': 10000}
+  from the index now 82 with rows 6228
+
+Main before it, commit baac97231, 3,000 questions each. The errors are SELECT EXISTS (...), which it doesn't have. The wrong one is
+ORDER BY ... DESC without NULLS LAST, where DuckDB has NULL last and Timelake first. The questions now say NULLS LAST.
+
+appended 3000 with the index {'right': 2828, 'This feature is not implemented: Physical plan does not support logical expression Exists(Exists { s': 171, 'wrong': 1}
+  without {'right': 2828, 'This feature is not implemented: Physical plan does not support logical expression Exists(Exists { s': 171, 'wrong': 1}
+  from the index now 0 with rows 2029
+after_retention 3000 with the index {'right': 2828, 'This feature is not implemented: Physical plan does not support logical expression Exists(Exists { s': 171, 'wrong': 1}
+  without {'right': 2828, 'This feature is not implemented: Physical plan does not support logical expression Exists(Exists { s': 171, 'wrong': 1}
+  from the index now 0 with rows 1995
+after_other_values 3000 with the index {'right': 2828, 'This feature is not implemented: Physical plan does not support logical expression Exists(Exists { s': 171, 'wrong': 1}
+  without {'right': 2828, 'This feature is not implemented: Physical plan does not support logical expression Exists(Exists { s': 171, 'wrong': 1}
+  from the index now 0 with rows 2029
+after_a_rollback 3000 with the index {'right': 2828, 'This feature is not implemented: Physical plan does not support logical expression Exists(Exists { s': 171, 'wrong': 1}
+  without {'right': 2828, 'This feature is not implemented: Physical plan does not support logical expression Exists(Exists { s': 171, 'wrong': 1}
+  from the index now 0 with rows 1930
+at_an_older_version 3000 with the index {'right': 2828, 'This feature is not implemented: Physical plan does not support logical expression Exists(Exists { s': 171, 'wrong': 1}
+  without {'right': 2828, 'This feature is not implemented: Physical plan does not support logical expression Exists(Exists { s': 171, 'wrong': 1}
+  from the index now 0 with rows 1929
+after_other_keys 3000 with the index {'right': 2828, 'This feature is not implemented: Physical plan does not support logical expression Exists(Exists { s': 171, 'wrong': 1}
+  without {'right': 2828, 'This feature is not implemented: Physical plan does not support logical expression Exists(Exists { s': 171, 'wrong': 1}
+  from the index now 0 with rows 2029
+after_deletes 3000 with the index {'right': 2828, 'This feature is not implemented: Physical plan does not support logical expression Exists(Exists { s': 171, 'wrong': 1}
+  without {'right': 2828, 'This feature is not implemented: Physical plan does not support logical expression Exists(Exists { s': 171, 'wrong': 1}
+  from the index now 0 with rows 1878

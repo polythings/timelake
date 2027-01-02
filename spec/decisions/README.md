@@ -129,6 +129,8 @@ missing.
 | 86 | [The benchmarks keep readings in Cassandra in two layouts](0086-cassandra-layouts.md) | Accepted | 2027-01-02 | Medium | In the repository |
 | 87 | [Whether anything has arrived is answered from the last-value index](0087-what-needs-no-older-rows.md) | Accepted | 2027-01-02 | High | In the repository |
 | 88 | [Files that are merged to remove copies are read in parts](0088-large-files-merged-in-parts.md) | Accepted | 2027-01-02 | High | In the repository |
+| 90 | [Joins whose partitions can be skipped give no filter to scans](0090-joins-without-a-wait.md) | Accepted | 2027-01-02 | High | Partly |
+| 92 | [Columns that NULL is put into don't count as constants](0092-constants-below-outer-joins.md) | Accepted | 2027-01-02 | High | Partly |
 
 <!-- decisions:end -->
 

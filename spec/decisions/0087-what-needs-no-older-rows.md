@@ -35,6 +35,23 @@ of each series read the whole table. But the last-value index, which a query loa
 - **A new mark in the index that says that it is complete.** Not needed: `timelake.by-field-id-after` in the snapshot's summary
   already says since which commit no such version did more than append.
 
+**A gap that this would have shown:** while a retention is under way, another writer can append the first row of a series, as old
+as the rows that are dropped. That row stayed until the next retention, but the index had lost its series. What to do with it:
+
+- **Plan the retention again,** if the table has rows past it that the plan doesn't know. Chosen: it reads no data file, the row goes
+  with the others, and both writers, the engine and the TypeScript one, already plan again if others took files away. Each plan is
+  one attempt to commit, and it is only made again if another writer's commit came first. So old rows that keep coming cost no
+  more attempts than any other rows, and `commit-timeout` limits them, as it does for every commit.
+- **Merge the newest rows of the files that are left over into the index.** Right as well, but each attempt to commit would
+  have to read and decode data files, and the rows go with the next retention anyway.
+- **Leave the table without an index, for maintenance to build again.** That reads the series and time of every row, and queries
+  that come in between have no index.
+
+A publish of loaded history had the same gap if a retention or a rollback took away the newest row of a series meanwhile, and the
+load had an older one. It now gives the index that row, too. If the row that is gone was as new as the loaded one, the load is prepared
+again. `timebench orders` has each pair of these steps, in the group
+`index`.
+
 ## Measurements
 
 **Setup:** 2027-01-02, 10,000 made-up tags with a reading every 30 seconds, 71 million rows, Amazon S3, a machine with 8 cores
@@ -76,6 +93,11 @@ read the data files as before.
 
 High: no data file is read, the difference is larger than the noise in every query, and tests compare the answers with the
 setting on and off, for late rows, rows written twice, deleted rows, NULL keys and times, and changed columns.
+
+Random questions, 10,000 after each of 7 histories, give what DuckDB gives, with the setting on and off: joins of two tables, bounds
+on the times of both, subqueries in subqueries, after appends alone, a retention, renamed columns, deletes by another
+program, a rollback, and for a reader that is a few versions behind. Each version of a table names its own index, so a rolled back table
+is answered from the index of that time.
 
 ## What the measurements can't show
 

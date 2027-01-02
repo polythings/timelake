@@ -130,6 +130,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   long that takes, and a second process can take over. As long as the stream still has the records, nothing is lost, and
   rows are written twice only in [two cases](https://timelake.dev/docs/ingestion/kinesis#when-rows-are-written-twice).
   Records that the stream had deleted before they were read are reported.
+- `timelake-ingest` reads the topics of an MQTT broker, with the feature `mqtt`, which is off by default
+  ([docs](https://timelake.dev/docs/ingestion/mqtt)): parts of a topic can be columns
+  (`plants/{site}/{device}/telemetry`), and a message is acknowledged once its rows are committed. A broker that has
+  forgotten the input's session, and so the messages it kept for it, is reported.
 - `timelake-ingest` acknowledges a batch once it is committed, and merges small files after that. The next batches are
   committed meanwhile, until a table is `limits.max_commits_behind` (16) commits behind
   ([docs](https://timelake.dev/docs/ingestion#compaction-after-a-commit)).
@@ -269,6 +273,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- A series could be missing from the last-value index until its next row: if its only row came while a retention was under way,
+  and was as old as the rows that were dropped, or if a retention or a rollback took its newest row away while a load with
+  older ones was published. The retention now drops such a row with the others.
 - A query or a refresh under a memory limit no longer runs out of open files where a process may have few, such as 1,024
   in a serverless function. Each temporary file was open until the query ended, and where many data files overlap, twice. Now
   one is open only while a part of it is written or read, and a process reads 64 of them at once at most. If there is still
@@ -310,6 +317,15 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   `SELECT DISTINCT id` over them could return an `id` twice, a join by `id` could find too few rows, `ORDER BY id, x`
   could leave `x` unsorted, `sum(DISTINCT x)` could be per `x`, and `sum(x) OVER (ORDER BY id)` could differ between rows
   of one `id`.
+- Some joins never ended: of a grouped subquery that has a join of a small table in it, with few rows on the other side, such
+  as `a JOIN (SELECT c.id, c.n FROM few JOIN (SELECT …, count(*) AS n … GROUP BY id) c ON …) b ON a.id = b.id`
+  ([#796](https://github.com/polythings/timelake/issues/796)). It takes more than one partition. 0.7.0 is affected. This
+  comes from DataFusion ([apache/datafusion#28034](https://github.com/apache/datafusion/issues/28034)).
+- Sorting by a column with one value only, such as `2 AS k` or one with `WHERE k = 2`, did nothing above steps that put NULL
+  beside that value: an outer join ([#764](https://github.com/polythings/timelake/issues/764)), and `GROUP BY ROLLUP`,
+  `CUBE`, or `GROUPING SETS` ([#795](https://github.com/polythings/timelake/issues/795)). `ORDER BY k` gave the wrong
+  order, and `count(*) OVER (ORDER BY k)` wrong numbers, without an error. 0.7.0 is affected. This comes from DataFusion,
+  too.
 - A change without new rows, made on a machine whose clock is more than a minute behind, could make a table unreadable for
   Timelake, Spark, and other engines that use Iceberg for Java ([#744](https://github.com/polythings/timelake/issues/744)).
   With 0.7.0 and older, `alter`, `rollback`, `upgrade`, and a `maintain` that only expires snapshots, as with
@@ -1017,7 +1033,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - When files are merged to remove copies, several partitions read the row groups of a large file at the same time, and not one after
   the other. In a table on S3 that gets a new file each minute and some rows late, the first query of raw rows of 1,000 out of
   10,000 series over 6 hours takes 386 ms instead of 852 with 8 cores. Repeated ones take about as long as before. The new
-  setting `read-dedup-in-parts` turns it off.
+  setting `read-dedup-in-parts` is `auto`, which leaves files whole in a session with a `memory-limit`, since parts take more
+  memory. `false` turns it off.
 - Queries of many series, such as `tag IN (<100 tags>)` over a day, find the rows of these series first and decode only those
   of the other columns. A chart of 1,000 out of 20,000 series from a 1-minute rollup on S3 takes 362 ms instead of 578 with
   2 cores, and 169 instead of 346 when repeated. Queries of a few series stay as they were. The new setting

@@ -72,6 +72,18 @@ jobs ran:
 | Rows of 1,000 series, 24 hours | 663 → 695 MiB | 676 → 703 MiB |
 | Average of each of all series, 24 hours | 830 → 1,034 MiB | 764 → 937 MiB |
 
+**With a `memory-limit`,** a query whose merge or aggregation doesn't fit ends with an error that names the limit, whole or in parts.
+It doesn't get slower instead. The least limit with which a query ran, 2 cores, whole → in parts, to within 16 MiB:
+
+| | |
+|---|---:|
+| Rows of 1,000 series, 6 hours | 752 → 574 MiB |
+| Rows of 1,000 series, 24 hours | 954 → 1,025 MiB |
+| Exact 95th percentile of each of 1,000 series, 24 hours | 87 → 111 MiB |
+| Average of each of all series, 24 hours | 301 → 348 MiB |
+| Average of all series in each hour, 24 hours | 289 → 324 MiB |
+| Queries of 100 series, and averages of 1,000 over 24 hours | the same |
+
 **Raw results:** [bench/results/experiments/2027-01-02/series](../../bench/results/experiments/2027-01-02/series/README.md)
 
 **To repeat it:** the commands are in that README.
@@ -79,7 +91,8 @@ jobs ran:
 ## Decision
 
 When files are merged to remove copies, several partitions read the row groups of a large file at the same time (setting
-`read-dedup-in-parts`, on by default). The first query of raw rows of 100 to 1,000 series takes 31 to 68% less time. Repeated
+`read-dedup-in-parts`). By default (`auto`), only in a session without a `memory-limit`: with one, files are read whole, so that
+no query fails that fits today. `true` reads them in parts with a limit, too. The first query of raw rows of 100 to 1,000 series takes 31 to 68% less time. Repeated
 ones take about as long as before. If one of the files can have several rows of the same key, all are read whole, since the merge wouldn't
 keep the order of these rows.
 
@@ -99,4 +112,4 @@ the setting on and off.
 
 - Repeated queries turn out to matter more than first ones. The next step would be the small files: pages with fewer series, or
   merging these files sooner.
-- A scan under a memory limit that fails or spills because of the parts.
+- A count of the memory that the parts of a scan will take, so that a session with a limit can use them where they fit.

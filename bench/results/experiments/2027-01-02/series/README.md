@@ -28,6 +28,9 @@ The columns are those of `recent`.
   `read-dedup-strategy = keys-first`, and `nolook` is `series-row-lookup = false`. `open reads` has 5 rounds with other values of the
   storage option `timelake_open_reads`.
 - `memory.txt`: the peak of the process's memory for two of the queries, from `memory.sh.txt`, by the number of cores. Same machine and build.
+- `memory-limits.txt`: the least `memory-limit` with which a query ran twice, whole and in parts, found by halving between 16 and
+  1,536 MiB to within 16, by the number of cores. 1,536 means that it needs about that or more. From `memory_limits.py.txt`, on
+  the build machine, where other jobs ran. It was ended after 30 minutes, so 12 queries with 8 cores are missing.
 
 **To repeat it:** `python series.py.txt load LAKE BUILD --tables l`, then
 `python series.py.txt run LAKE before=BEFORE whole=AFTER+read_dedup_in_parts=false parts=AFTER --tables l --cores 2 --rounds 3 --warm 3`.

@@ -47,7 +47,7 @@ Late data is normal: it lands in its time partition and each commit records the 
   (#305). Files that aren't sorted by the key are merged instead (#291).
 - **Measured (2026-10-16, IIoT 50 machines × 9 days, before maintenance, laptop):** keys-first was slower on every query (1.3–6×; pass 2's anti-join probe costs more than merging the value columns), so merge is the default and keys-first stays a setting.
 - **What made merge cheap:** splitting by the series hash inside the dedup operator (DataFusion otherwise re-sorts each slice), keeping each series whole in one slice so windows and groups by series need no new sort, filtering rows by key filters and a join's runtime filters before the merge, and comparing neighbouring keys column by column instead of row by row. Window queries (`gaps`, `time-above-limit`) then cost the same with and without dedup; scans of every row (`daily-stats`) still cost 2.6×, which cold-partition compaction removes (1.1×), leaving only the newest day to merge.
-- **Large files in parts** (setting `read-dedup-in-parts`, on by default): several partitions read the row groups of a file, each
+- **Large files in parts** (setting `read-dedup-in-parts`; by default only without a `memory-limit`, as they take more memory): several partitions read the row groups of a file, each
   an input of the merge, so that they are asked for at the same time. A scan gets at most about as many more inputs as it has
   partitions. Only if no file can have several rows of a key, whose order the merge wouldn't keep. On S3, first queries take 31 to
   68% less time ([decision 88](decisions/0088-large-files-merged-in-parts.md)).

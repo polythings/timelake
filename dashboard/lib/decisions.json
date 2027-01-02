@@ -814,8 +814,34 @@
     "decided": "2027-01-02",
     "confidence": "high",
     "rawData": "all",
-    "summary": "When files are merged to remove copies, several partitions read the row groups of a large file at the same time (setting `read-dedup-in-parts`, on by default). The first query of raw rows of 100 to 1,000 series takes 31 to 68% less time. Repeated ones take about as long as before. If one of the files can have several rows of the same key, all are read whole, since the merge wouldn't keep the order of these rows.",
+    "summary": "When files are merged to remove copies, several partitions read the row groups of a large file at the same time (setting `read-dedup-in-parts`). By default (`auto`), only in a session without a `memory-limit`: with one, files are read whole, so that no query fails that fits today. `true` reads them in parts with a limit, too. The first query of raw rows of 100 to 1,000 series takes 31 to 68% less time. Repeated ones take about as long as before. If one of the files can have several rows of the same key, all are read whole, since the merge wouldn't keep the order of these rows.",
     "specs": [12, 24],
     "issues": []
+  },
+  {
+    "number": 90,
+    "slug": "0090-joins-without-a-wait",
+    "title": "Joins whose partitions can be skipped give no filter to scans",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2027-01-02",
+    "confidence": "high",
+    "rawData": "some",
+    "summary": "Joins with one build side for all partitions give no filter to scans if a step above can leave out single partitions of them (`query/join_waits.rs`). These queries read more, here 2.3 times as long, but they end. All other joins keep their filters.",
+    "specs": [23],
+    "issues": [796]
+  },
+  {
+    "number": 92,
+    "slug": "0092-constants-below-outer-joins",
+    "title": "Columns that NULL is put into don't count as constants",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2027-01-02",
+    "confidence": "high",
+    "rawData": "some",
+    "summary": "A step that says less goes below each outer join and grouping set whose input has something to forget, right before the rule that leaves out sorts (`query/null_padding.rs`). At the start of the physical plan would be too early: the scan learns only later that `WHERE k = 2` leaves one value of `k`, and one of 20,000 queries stayed wrong.",
+    "specs": [23],
+    "issues": [764, 795]
   }
 ]

@@ -89,7 +89,7 @@ pub(crate) const FILTER_PUSHDOWN: Override<AutoBool> =
 pub(crate) const IN_LIST_PRUNING: Override<bool> =
     Override { property: property::IN_LIST_PRUNING, table: |c| c.in_list_pruning };
 /// `read-dedup-in-parts`.
-pub(crate) const READ_DEDUP_IN_PARTS: Override<bool> =
+pub(crate) const READ_DEDUP_IN_PARTS: Override<AutoBool> =
     Override { property: property::READ_DEDUP_IN_PARTS, table: |c| c.read_dedup_in_parts };
 /// `series-row-lookup`.
 pub(crate) const SERIES_ROW_LOOKUP: Override<bool> =
