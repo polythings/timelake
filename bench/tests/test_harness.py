@@ -495,6 +495,14 @@ def test_the_freshness_probe_is_fully_translated(reader: str) -> None:
     assert "@" not in apply_dialect(probe.sql, DIALECTS[reader])
 
 
+def test_the_freshness_probe_uses_the_types_iotdb_has() -> None:
+    probe = Tiny().freshness_query()
+    assert probe is not None
+    sql = probe.sql_for("iotdb", Tuning.DEFAULT)
+    assert "AS INT64) AS newest" in sql
+    assert "BIGINT" not in sql
+
+
 def test_lag_counts_from_the_oldest_commit_the_reader_missed() -> None:
     commits = [Commit(10.0, 100), Commit(11.0, 200), Commit(12.0, 300), Commit(20.0, 400)]
     assert lag(commits, 15.0, 300) == 0.0  # saw everything finished before the probe

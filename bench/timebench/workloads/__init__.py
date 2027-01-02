@@ -196,7 +196,7 @@ class Workload(ABC):
         # Placeholders take no nested parentheses: the maximum comes from a subquery.
         newest = f"SELECT max({time_column}) AS newest FROM {self.live_table}"
         sql = f"SELECT CAST(floor(@EPOCH(newest)) AS BIGINT) AS newest FROM ({newest}) AS t"
-        variants = {}
+        variants = {"iotdb": sql.replace("BIGINT", "INT64")}  # its name for the type
         if self.live_column:  # Cassandra: the newest value of each series. The client: the newest of their times.
             fetch = f"LATEST r = {self.live_column} FROM {self.live_table}; "
             variants["cassandra"] = fetch + sql.replace(newest, "SELECT max(time) AS newest FROM r")
