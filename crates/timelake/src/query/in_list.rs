@@ -29,6 +29,7 @@ use datafusion::physical_plan::PhysicalExpr;
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
 use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 use parquet::file::metadata::ParquetMetaData;
+use parquet::file::metadata::page_index::PageIndexProvider;
 
 /// Lists up to this long are left to DataFusion's pruning.
 const DATAFUSION_MAX_LIST: usize = 20;
@@ -105,7 +106,7 @@ pub(super) fn access_plan(metadata: &ParquetMetaData, schema: &Schema, lists: &[
         let groups = metadata.row_groups();
         let (Ok(mins), Ok(maxes)) = (stats.row_group_mins(groups), stats.row_group_maxes(groups)) else { continue };
         let Some(values) = values_as(&list.values, mins.data_type()) else { continue };
-        let indexes = metadata.column_index().zip(metadata.offset_index());
+        let index = metadata.page_index();
         for rg in 0..n {
             if skip[rg] {
                 continue;
@@ -115,8 +116,8 @@ pub(super) fn access_plan(metadata: &ParquetMetaData, schema: &Schema, lists: &[
                 pruned = true;
                 continue;
             }
-            let Some((column_index, offset_index)) = indexes else { continue };
-            let Some(pages) = page_selection(&stats, &values, column_index, offset_index, groups, rg) else { continue };
+            let Some(index) = index else { continue };
+            let Some(pages) = page_selection(&stats, &values, index.as_ref(), groups, rg) else { continue };
             pruned = true;
             keep[rg] = Some(match keep[rg].take() {
                 Some(previous) => previous.intersection(&pages),
@@ -163,14 +164,13 @@ pub(super) fn statistics<'a>(
 fn page_selection(
     stats: &StatisticsConverter<'_>,
     values: &[ScalarValue],
-    column_index: &parquet::file::metadata::ParquetColumnIndex,
-    offset_index: &parquet::file::metadata::ParquetOffsetIndex,
+    index: &dyn PageIndexProvider,
     groups: &[parquet::file::metadata::RowGroupMetaData],
     rg: usize,
 ) -> Option<RowSelection> {
-    let mins = stats.data_page_mins(column_index, offset_index, [&rg]).ok()?;
-    let maxes = stats.data_page_maxes(column_index, offset_index, [&rg]).ok()?;
-    let counts = stats.data_page_row_counts(offset_index, groups, [&rg]).ok()??;
+    let mins = stats.data_page_mins(index, [&rg]).ok()?;
+    let maxes = stats.data_page_maxes(index, [&rg]).ok()?;
+    let counts = stats.data_page_row_counts(index, groups, [&rg]).ok()??;
     let mut selectors = Vec::with_capacity(counts.len());
     let mut all = true;
     for page in 0..counts.len() {

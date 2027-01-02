@@ -343,7 +343,9 @@ fn statement_depth(statement: &DfStatement) -> Depth {
             CopyToSource::Relation(_) => ControlFlow::Continue(()),
         },
         DfStatement::CreateExternalTable(create) => create.columns.visit(&mut path),
-        DfStatement::Explain(_) | DfStatement::Reset(_) => ControlFlow::Continue(()),
+        DfStatement::CreateExternalCatalog(_) | DfStatement::Explain(_) | DfStatement::Reset(_) => {
+            ControlFlow::Continue(())
+        }
     };
     path.path.deepest
 }

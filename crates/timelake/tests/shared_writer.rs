@@ -3954,7 +3954,11 @@ async fn compaction_keeps_values_in_their_columns() {
 
 /// `rows` in a file without field ids, as another writer may leave them.
 fn without_ids(rows: &RecordBatch) -> RecordBatch {
-    let plain = rows.schema_ref().fields().iter().map(|f| f.as_ref().clone().with_metadata([].into()));
+    let plain = rows
+        .schema_ref()
+        .fields()
+        .iter()
+        .map(|f| f.as_ref().clone().with_metadata(arrow::datatypes::Metadata::default()));
     let schema = Arc::new(Schema::new(plain.collect::<Vec<_>>()));
     RecordBatch::try_new(schema, rows.columns().to_vec()).unwrap()
 }

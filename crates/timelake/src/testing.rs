@@ -27,8 +27,8 @@ use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedLis
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, UploadPart,
+    CopyOptions, Extensions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, UploadPart,
 };
 use tokio::sync::oneshot;
 use tokio::time::Instant;
@@ -865,7 +865,10 @@ impl PaginatedListStore for DirectoryLister {
         let more = objects.len() > self.page;
         objects.truncate(self.page);
         let page_token = objects.last().filter(|_| more).map(|last| place(last).to_string());
-        Ok(PaginatedListResult { result: ListResult { objects, common_prefixes: vec![] }, page_token })
+        Ok(PaginatedListResult {
+            result: ListResult { objects, common_prefixes: vec![], extensions: Extensions::default() },
+            page_token,
+        })
     }
 }
 

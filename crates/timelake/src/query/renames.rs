@@ -1174,7 +1174,7 @@ fn with_column_ids(file: &Bytes) -> Bytes {
     with_fields(file, |field| {
         let columns = ["time", "device", "m", "l", "g", "f", "s", "_ingest_ts"];
         let id = 1 + columns.iter().position(|name| name == field.name()).unwrap();
-        field.clone().with_metadata([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())].into())
+        field.clone().with_metadata([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())])
     })
 }
 

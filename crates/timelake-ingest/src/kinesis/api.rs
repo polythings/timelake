@@ -94,7 +94,8 @@ impl Api {
             .header("x-amz-target", format!("Kinesis_20131202.{action}"))
             .body(HttpRequestBody::from(input.to_string()));
         let mut request: HttpRequest = request.map_err(|e| failed(&e))?;
-        AwsAuthorizer::new(&credential, "kinesis", &self.region).authorize(&mut request, None);
+        let authorizer = AwsAuthorizer::new(&credential, "kinesis", &self.region);
+        authorizer.try_authorize(&mut request, None).map_err(|e| failed(&e))?;
         let response = self.http.execute(request).await.map_err(|e| failed(&e))?;
         let status = response.status();
         let body = response.into_body().bytes().await.map_err(|e| failed(&e))?;

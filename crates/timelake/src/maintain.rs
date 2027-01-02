@@ -10,7 +10,7 @@ use std::time::Instant;
 use arrow::array::RecordBatch;
 use arrow::compute::concat_batches;
 use arrow::datatypes::SchemaRef;
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use iceberg::spec::{DataFile, ManifestStatus, SnapshotRef, TableMetadata};
 use parquet::arrow::ParquetRecordBatchStreamBuilder;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
@@ -100,8 +100,9 @@ impl Table {
         mut report: MaintainReport,
     ) -> Result<(Table, MaintainReport)> {
         let (mut table, mut behind) = (self.clone(), Behind::default());
-        // Boxed, or the future of every caller has their size.
-        let rows = Box::pin(maintain_rows(&mut table, &opts, &mut report, &mut behind)).await;
+        // Boxed, or the future of every caller has their size. And without its type: it holds plans, which are nested so
+        // deeply that a program that runs an append in a task of its own would exceed the compiler's recursion limit.
+        let rows = maintain_rows(&mut table, &opts, &mut report, &mut behind).boxed().await;
         // Also after an error, such as a key that can't be told: the snapshots would pile up until
         // it is solved.
         let expired = if opts.expire { Box::pin(expire(&table, &mut report)).await } else { Ok(table) };

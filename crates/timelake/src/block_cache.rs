@@ -20,8 +20,8 @@ use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt};
 use object_store::path::Path;
 use object_store::{
-    Attributes, CopyOptions, GetOptions, GetRange, GetResult, GetResultPayload, ListResult, MultipartUpload,
-    ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+    Attributes, CopyOptions, Extensions, GetOptions, GetRange, GetResult, GetResultPayload, ListResult,
+    MultipartUpload, ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
 };
 use serde::{Deserialize, Serialize};
 
@@ -433,7 +433,7 @@ fn answer(location: &Path, info: &ObjectInfo, range: Range<u64>, bytes: Bytes, a
         version: None,
     };
     let stream = futures::stream::once(async move { Ok(bytes) }).boxed();
-    GetResult { payload: GetResultPayload::Stream(stream), meta, range, attributes }
+    GetResult { payload: GetResultPayload::Stream(stream), meta, range, attributes, extensions: Extensions::default() }
 }
 
 /// Whether reads of `location` with `options` go through the cache.

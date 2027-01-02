@@ -143,7 +143,7 @@ impl TimelakeProvider {
 
     /// Where a query's columns, those at `projection` and in `filters`, are in the newer version `current`. An error if one
     /// of them isn't the same column there: the query was planned with this version, and can mean another one by the name.
-    fn columns_in(&self, current: &Table, projection: Option<&Vec<usize>>, filters: &[Expr]) -> DfResult<Vec<usize>> {
+    fn columns_in(&self, current: &Table, projection: Option<&[usize]>, filters: &[Expr]) -> DfResult<Vec<usize>> {
         let (planned, current) = (self.table.schema(), current.schema());
         let find = |name: &str| match current.column_with_name(name) {
             // The field id and the type are the same too.
@@ -153,7 +153,7 @@ impl TimelakeProvider {
         for column in filters.iter().flat_map(Expr::column_refs) {
             find(&column.name)?;
         }
-        let read = projection.map_or_else(|| (0..planned.fields().len()).collect(), Clone::clone);
+        let read = projection.map_or_else(|| (0..planned.fields().len()).collect(), <[usize]>::to_vec);
         read.into_iter().map(|i| find(planned.field(i).name())).collect()
     }
 
@@ -163,7 +163,7 @@ impl TimelakeProvider {
         &self,
         table: &Table,
         state: &dyn DfSession,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DfResult<(Arc<dyn ExecutionPlan>, PlanCounters)> {
@@ -184,7 +184,7 @@ pub(super) fn keys_known(table: &Table) -> DfResult<()> {
     table.contract().check_keys().map_err(|why| DataFusionError::Plan(format!("{}: {why}", table.name())))
 }
 
-async fn scan_latest(table: &Table, projection: Option<&Vec<usize>>) -> DfResult<Arc<dyn ExecutionPlan>> {
+async fn scan_latest(table: &Table, projection: Option<&[usize]>) -> DfResult<Arc<dyn ExecutionPlan>> {
     let uri = table.index_by_series().ok_or_else(|| {
         // The query was planned with an earlier version.
         DataFusionError::Plan(format!("another program changed {}: run the query again", table.name()))
@@ -193,7 +193,7 @@ async fn scan_latest(table: &Table, projection: Option<&Vec<usize>>) -> DfResult
         // The session looks for it before it plans a query. This one didn't come through the session.
         DataFusionError::Plan(format!("the last-value index of {} is gone ({uri}): run the query again", table.name()))
     })?;
-    Ok(MemorySourceConfig::try_new_exec(&[vec![batch]], table.schema(), projection.cloned())?)
+    Ok(MemorySourceConfig::try_new_exec(&[vec![batch]], table.schema(), projection.map(<[usize]>::to_vec))?)
 }
 
 /// One scan of a table version: the table, the session planning it, and what the query asks of it,
@@ -202,7 +202,7 @@ struct Scan<'a> {
     table: &'a Table,
     state: &'a dyn DfSession,
     /// The requested columns (all for `None`).
-    projection: Option<&'a Vec<usize>>,
+    projection: Option<&'a [usize]>,
     /// The query's filters.
     filters: &'a [Expr],
     /// Where DataFusion finds the table's store.
@@ -269,7 +269,7 @@ impl<'a> Scan<'a> {
     fn new(
         table: &'a Table,
         state: &'a dyn DfSession,
-        projection: Option<&'a Vec<usize>>,
+        projection: Option<&'a [usize]>,
         filters: &'a [Expr],
     ) -> DfResult<Self> {
         let url = ObjectStoreUrl::parse(table.lake().storage().url())?;
@@ -486,7 +486,7 @@ impl<'a> Scan<'a> {
             .parquet(ParquetSource::new(schema.clone()), options)
             .with_file_groups(groups)
             .with_statistics(stats)
-            .with_projection_indices(projection.cloned())?
+            .with_projection_indices(projection.map(<[usize]>::to_vec))?
             .with_limit(if filters.is_empty() { limit } else { None })
             // DataFusion lets an idle partition take files from the others unless told the order matters.
             .with_preserve_order(spread == Spread::InTime);
@@ -700,7 +700,7 @@ fn deduplicates(table: &Table, state: &dyn DfSession) -> bool {
 fn used_columns(
     table: &Table,
     state: &dyn DfSession,
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
     filters: &[Expr],
 ) -> HashSet<String> {
     let schema = table.schema();
@@ -781,10 +781,10 @@ type Selection = (Vec<LiveEntry>, Vec<Vec<LiveEntry>>, Vec<Expr>);
 /// (at the index after the table's columns): what a deduplicating scan reads.
 fn read_columns(
     schema: &SchemaRef,
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
     keys: &[String],
 ) -> DfResult<(Vec<usize>, Vec<usize>)> {
-    let requested: Vec<usize> = projection.cloned().unwrap_or_else(|| (0..schema.fields().len()).collect());
+    let requested: Vec<usize> = projection.map_or_else(|| (0..schema.fields().len()).collect());
     let mut read = requested.clone();
     for k in keys {
         let i = schema.index_of(k)?;
@@ -940,7 +940,7 @@ impl TableProvider for TimelakeProvider {
     async fn scan(
         &self,
         state: &dyn DfSession,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {

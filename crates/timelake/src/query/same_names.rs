@@ -204,8 +204,8 @@ impl ExecutionPlan for Gate {
             |f: &Arc<dyn PhysicalExpr>| collect_columns(f).iter().all(|c| !self.shared.contains(c.name()));
         // Each filter has to get an answer, in the same order: one that can't go through isn't looked up.
         let columns = parent_filters.iter().filter(|f| of_one_column(f)).flat_map(collect_columns);
-        let known: HashSet<usize> = columns.map(|c| c.index()).collect();
-        let child = ChildFilterDescription::from_child_with_allowed_indices(&parent_filters, known, &self.input)?;
+        let known = columns.map(|c| (c.index(), c.index())).collect();
+        let child = ChildFilterDescription::from_child_with_column_mapping(&parent_filters, known, &self.input)?;
         Ok(FilterDescription::new().with_child(child))
     }
 }

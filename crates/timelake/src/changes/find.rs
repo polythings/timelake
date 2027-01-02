@@ -13,8 +13,8 @@ use std::sync::Arc;
 use arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch};
 use arrow::compute::filter_record_batch;
 use arrow::datatypes::Field;
+use datafusion::common::float_semantics::normalize_floats;
 use datafusion::common::hash_utils::{QualityRandomState, create_hashes};
-use datafusion::common::utils::normalize_float_zero;
 use futures::StreamExt;
 use iceberg::spec::{DataContentType, ManifestStatus, Operation, SnapshotRef};
 use tokio::sync::Mutex;
@@ -474,7 +474,7 @@ impl Rewrite {
 
 /// A hash of the time and the series of each row. The two zeros of floats are the same series.
 fn reading_hashes<'a>(columns: impl Iterator<Item = &'a ArrayRef>) -> Result<Vec<u64>> {
-    hashes(&columns.map(normalize_float_zero).collect::<Vec<_>>())
+    hashes(&columns.map(normalize_floats).collect::<Vec<_>>())
 }
 
 /// A hash of each row that tells the columns apart, so that a value which moved to another column is a change.

@@ -250,7 +250,7 @@ impl FileWriter {
         let row_group_rows = props.max_row_group_row_count().unwrap_or(usize::MAX).max(1);
         let buffer = Buffer::default();
         let writer = SerializedFileWriter::new(buffer.clone(), parquet_schema.root_schema_ptr(), props)?;
-        let factory = ArrowRowGroupWriterFactory::new(&writer, schema.clone());
+        let factory = ArrowRowGroupWriterFactory::try_new(&writer, schema.clone())?;
         Ok(Self {
             schema,
             writer,

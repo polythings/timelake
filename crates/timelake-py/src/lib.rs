@@ -8,7 +8,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
-use arrow_array::ffi_stream::ArrowArrayStreamReader;
+use arrow_array::ffi_stream::RecordBatchStreamReader;
 use arrow_pyarrow::{FromPyArrow, IntoPyArrow};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyFileExistsError, PyKeyError, PyRuntimeError, PyUserWarning, PyValueError};
@@ -112,7 +112,7 @@ fn read_batches(data: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
     if let Ok(batch) = RecordBatch::from_pyarrow_bound(data) {
         return Ok(vec![batch]);
     }
-    ArrowArrayStreamReader::from_pyarrow_bound(data)?.collect::<Result<_, _>>().map_err(arrow_err)
+    RecordBatchStreamReader::from_pyarrow_bound(data)?.collect::<Result<_, _>>().map_err(arrow_err)
 }
 
 /// A `dict`, or any other `collections.abc.Mapping`, with string keys; `None` is empty.

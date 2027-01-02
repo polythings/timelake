@@ -107,7 +107,7 @@ mod tests {
     use datafusion::datasource::empty::EmptyTable;
     use datafusion::datasource::provider_as_source;
     use datafusion::functions::core::get_field;
-    use datafusion::logical_expr::{LogicalPlanBuilder, TableSource, col, lit};
+    use datafusion::logical_expr::{LogicalPlanBuilder, TableScanBuilder, TableSource, col, lit};
 
     use super::*;
 
@@ -134,8 +134,8 @@ mod tests {
     #[test]
     fn the_conditions_of_a_scan_are_split() {
         let conditions = vec![inside(&["t", "m", "k"]).gt(lit(1)), inside(&["n"]).gt(lit(1))];
-        let scan = LogicalPlanBuilder::scan_with_filters("r", table(), Some(vec![0]), conditions).unwrap();
-        let plan = scan.build().unwrap();
+        let scan = TableScanBuilder::new("r", table()).with_projection(Some(vec![0])).with_filters(conditions);
+        let plan = LogicalPlan::TableScan(scan.build().unwrap());
         let split = split_map_entries(&plan).unwrap();
         let LogicalPlan::TableScan(scan) = split.as_ref() else { panic!("{split}") };
         let conditions: Vec<String> = scan.filters.iter().map(ToString::to_string).collect();

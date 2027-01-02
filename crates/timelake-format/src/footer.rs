@@ -7,7 +7,6 @@ use parquet::errors::ParquetError;
 use parquet::file::metadata::{
     ColumnChunkMetaData, PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader, ParquetMetaDataWriter,
 };
-use parquet::file::page_index::column_index::ColumnIndexMetaData;
 
 /// Bytes read from the end of a data file first: holds the whole footer of typical files.
 pub const PREFETCH: u64 = 64 << 10;
@@ -27,12 +26,12 @@ pub fn encode(metadata: &ParquetMetaData) -> Result<Vec<u8>, ParquetError> {
 /// for only some columns, and a scan may have taken a column's index out, but the column chunks still say where they were.
 fn without_lost_indexes(metadata: &ParquetMetaData) -> Result<Option<ParquetMetaData>, ParquetError> {
     let lost_offsets = |group: usize, column: usize, chunk: &ColumnChunkMetaData| {
-        let index = metadata.offset_index().and_then(|groups| groups.get(group)?.get(column));
+        let index = metadata.page_index().and_then(|index| index.offset_index(group, column));
         chunk.offset_index_offset().is_some() && index.is_none()
     };
     let lost_bounds = |group: usize, column: usize, chunk: &ColumnChunkMetaData| {
-        let index = metadata.column_index().and_then(|groups| groups.get(group)?.get(column));
-        chunk.column_index_offset().is_some() && index.is_none_or(|index| matches!(index, ColumnIndexMetaData::NONE))
+        let index = metadata.page_index().and_then(|index| index.column_index(group, column));
+        chunk.column_index_offset().is_some() && index.is_none()
     };
     let mut lost = vec![];
     for (g, group) in metadata.row_groups().iter().enumerate() {
@@ -77,6 +76,7 @@ mod tests {
 
     use arrow_array::{Int64Array, RecordBatch};
     use parquet::arrow::ArrowWriter;
+    use parquet::file::metadata::page_index::PageIndexBuilder;
     use parquet::file::reader::FileReader;
     use parquet::file::serialized_reader::{ReadOptionsBuilder, SerializedFileReader};
 
@@ -94,9 +94,10 @@ mod tests {
         let bytes = Bytes::from(encode(reader.metadata()).unwrap());
         let all = decode(&bytes, PageIndexPolicy::Optional).unwrap();
         assert_eq!(all.file_metadata().num_rows(), 3);
-        assert!(all.offset_index().is_some() && all.column_index().is_some());
+        assert!(all.page_index().unwrap().is_complete());
         let offsets = decode(&bytes, PageIndexPolicy::Skip).unwrap();
-        assert!(offsets.offset_index().is_some() && offsets.column_index().is_none());
+        let index = offsets.page_index().unwrap();
+        assert!(index.has_offset_indexes() && !index.has_column_indexes());
     }
 
     /// Another writer's file with an offset index for only one of its two columns: the reader drops that index, and
@@ -116,7 +117,7 @@ mod tests {
                 .unwrap()
         };
         // The same file with a footer that has forgotten where y's offset index is.
-        let mut footer = load(file.clone()).into_builder().set_offset_index(None).set_column_index(None);
+        let mut footer = load(file.clone()).into_builder().set_page_index(None);
         let mut row_groups = footer.take_row_groups();
         let y = &mut row_groups[0].columns_mut()[1];
         *y = y.clone().into_builder().set_offset_index_offset(None).set_offset_index_length(None).build().unwrap();
@@ -124,14 +125,14 @@ mod tests {
         ParquetMetaDataWriter::new(&mut file, &footer).finish().unwrap();
 
         let loaded = load(file);
-        assert!(loaded.offset_index().is_none());
+        assert!(loaded.page_index_for_row_group(0).offset_index(0).is_none());
         assert!(loaded.row_group(0).column(0).offset_index_offset().is_some(), "but the reader says where it was");
         let mut as_loaded = vec![];
         ParquetMetaDataWriter::new(&mut as_loaded, &loaded).finish().unwrap();
         assert!(decode(&as_loaded.into(), PageIndexPolicy::Optional).is_err(), "which is outside this footer");
         let decoded = decode(&encode(&loaded).unwrap().into(), PageIndexPolicy::Optional).unwrap();
         assert_eq!(decoded.file_metadata().num_rows(), 3);
-        assert!(decoded.offset_index().is_none());
+        assert!(decoded.page_index_for_row_group(0).offset_index(0).is_none());
         assert!(decoded.row_group(0).column(0).offset_index_offset().is_none());
     }
 
@@ -148,16 +149,20 @@ mod tests {
         for missing in [vec![1], vec![0, 2], vec![0, 1, 2]] {
             let reader = ParquetMetaDataReader::new().with_page_index_policy(PageIndexPolicy::Optional);
             let mut footer = reader.parse_and_finish(&file).unwrap().into_builder();
-            let mut index = footer.take_column_index().unwrap();
-            for &column in &missing {
-                index[0][column] = ColumnIndexMetaData::NONE;
-            }
-            let footer = footer.set_column_index(Some(index)).build();
-            let decoded = decode(&encode(&footer).unwrap().into(), PageIndexPolicy::Optional).unwrap();
-            assert!(decoded.offset_index().is_some(), "{missing:?}");
+            let all = footer.take_page_index().unwrap();
+            let mut index = PageIndexBuilder::new(1, 3);
             for column in 0..3 {
-                let index = decoded.column_index().map(|groups| &groups[0][column]);
-                let has_index = index.is_some_and(|index| !matches!(index, ColumnIndexMetaData::NONE));
+                index.try_put_offset_index(all.offset_index(0, column).unwrap().clone(), 0, column).unwrap();
+                if !missing.contains(&column) {
+                    index.try_put_column_index(all.column_index(0, column).unwrap().clone(), 0, column).unwrap();
+                }
+            }
+            let footer = footer.set_page_index(Some(Arc::new(index.build()))).build();
+            let decoded = decode(&encode(&footer).unwrap().into(), PageIndexPolicy::Optional).unwrap();
+            let index = decoded.page_index_for_row_group(0);
+            for column in 0..3 {
+                assert!(index.offset_index(column).is_some(), "{missing:?}, column {column}");
+                let has_index = index.column_index(column).is_some();
                 assert_eq!(has_index, !missing.contains(&column), "{missing:?}, column {column}");
             }
         }
