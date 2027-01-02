@@ -1,0 +1,42 @@
+c099 4 different, footers 32, open 128  reads2       0.72 s (from 0.68 to 0.78)  cpu  2.72  peak   595 MiB
+     wall p50 0.72 p95 0.78 max 0.78, 15 runs; lost SYNs 0, segments sent again 0, errors 0
+c099 4 different, footers 32, open 64   reads2       0.72 s (from 0.70 to 0.83)  cpu  2.72  peak   598 MiB
+     wall p50 0.72 p95 0.83 max 0.83, 15 runs; lost SYNs 0, segments sent again 0, errors 0
+c099 4 different, open 128              reads2       0.89 s (from 0.75 to 5.21)  cpu  2.86  peak   610 MiB
+     wall p50 0.89 p95 5.21 max 5.21, 15 runs; lost SYNs 0, segments sent again 23, errors 0
+c099 4 different, open 64               reads2       0.71 s (from 0.68 to 0.80)  cpu  2.70  peak   611 MiB
+     wall p50 0.71 p95 0.80 max 0.80, 15 runs; lost SYNs 0, segments sent again 0, errors 0
+c099 4 different, open 32               reads2       0.95 s (from 0.92 to 1.02)  cpu  2.67  peak   578 MiB
+     wall p50 0.95 p95 1.02 max 1.02, 15 runs; lost SYNs 0, segments sent again 0, errors 0
+c099 4 different, footers 32            reads2       0.70 s (from 0.67 to 0.77)  cpu  2.66  peak   599 MiB
+     wall p50 0.70 p95 0.77 max 0.77, 15 runs; lost SYNs 0, segments sent again 0, errors 0
+c099 4 different, as on main            reads2       0.97 s (from 0.86 to 5.23)  cpu  3.06  peak   631 MiB
+     wall p50 0.97 p95 5.23 max 5.23, 15 runs; lost SYNs 0, segments sent again 117, errors 0
+c099 4 same, footers 32, open 128       reads2       0.66 s (from 0.64 to 0.78)  cpu  2.13  peak   569 MiB
+     wall p50 0.66 p95 0.78 max 0.78, 15 runs; lost SYNs 0, segments sent again 0, errors 0
+c099 4 same, footers 32, open 64        reads2       0.65 s (from 0.63 to 0.74)  cpu  2.13  peak   564 MiB
+     wall p50 0.65 p95 0.74 max 0.74, 15 runs; lost SYNs 0, segments sent again 0, errors 0
+c099 4 same, open 128                   reads2       0.87 s (from 0.76 to 5.22)  cpu  2.27  peak   575 MiB
+     wall p50 0.87 p95 5.22 max 5.22, 15 runs; lost SYNs 0, segments sent again 27, errors 0
+c099 4 same, open 64                    reads2       0.67 s (from 0.64 to 0.72)  cpu  2.14  peak   578 MiB
+     wall p50 0.67 p95 0.72 max 0.72, 15 runs; lost SYNs 0, segments sent again 0, errors 0
+c099 4 same, open 32                    reads2       0.94 s (from 0.90 to 0.98)  cpu  2.10  peak   554 MiB
+     wall p50 0.94 p95 0.98 max 0.98, 15 runs; lost SYNs 0, segments sent again 0, errors 0
+c099 4 same, footers 32                 reads2       0.66 s (from 0.64 to 0.71)  cpu  2.11  peak   566 MiB
+     wall p50 0.66 p95 0.71 max 0.71, 15 runs; lost SYNs 0, segments sent again 0, errors 0
+c099 4 same, as on main                 reads2       0.90 s (from 0.70 to 5.24)  cpu  2.43  peak   601 MiB
+     wall p50 0.90 p95 5.24 max 5.24, 15 runs; lost SYNs 0, segments sent again 70, errors 0
+c099 one, footers 32, open 128          reads2       0.60 s (from 0.57 to 0.67)  cpu  1.15  peak   430 MiB
+     wall p50 0.60 p95 0.67 max 0.67, 15 runs; lost SYNs 0, segments sent again 0, errors 0
+c099 one, footers 32, open 64           reads2       0.61 s (from 0.59 to 0.63)  cpu  1.19  peak   429 MiB
+     wall p50 0.61 p95 0.63 max 0.63, 15 runs; lost SYNs 0, segments sent again 0, errors 0
+c099 one, open 128                      reads2       0.80 s (from 0.68 to 5.21)  cpu  1.33  peak   436 MiB
+     wall p50 0.80 p95 5.21 max 5.21, 15 runs; lost SYNs 0, segments sent again 24, errors 0
+c099 one, open 64                       reads2       0.60 s (from 0.56 to 0.66)  cpu  1.20  peak   431 MiB
+     wall p50 0.60 p95 0.66 max 0.66, 15 runs; lost SYNs 0, segments sent again 1, errors 0
+c099 one, open 32                       reads2       0.88 s (from 0.86 to 0.93)  cpu  1.13  peak   424 MiB
+     wall p50 0.88 p95 0.93 max 0.93, 15 runs; lost SYNs 0, segments sent again 0, errors 0
+c099 one, footers 32                    reads2       0.60 s (from 0.58 to 0.67)  cpu  1.19  peak   431 MiB
+     wall p50 0.60 p95 0.67 max 0.67, 15 runs; lost SYNs 0, segments sent again 0, errors 0
+c099 one, as on main                    reads2       0.86 s (from 0.76 to 5.21)  cpu  1.47  peak   465 MiB
+     wall p50 0.86 p95 5.21 max 5.21, 15 runs; lost SYNs 0, segments sent again 88, errors 0

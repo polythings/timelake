@@ -64,7 +64,7 @@ pub struct VersionId {
     pub version: u64,
     /// The table's `table-uuid`.
     pub table_uuid: String,
-    /// Its `last-updated-ms`.
+    /// Its `last-updated-ms`, or the latest time in its logs if that is later ([`crate::times`]).
     pub updated_ms: i64,
     /// Its current snapshot.
     pub snapshot_id: Option<i64>,
@@ -150,6 +150,8 @@ pub(super) struct Facts {
     pub(super) snapshots: Vec<SnapshotFacts>,
     #[serde(default)]
     pub(super) metadata_log: Vec<LogEntry>,
+    #[serde(default)]
+    snapshot_log: Vec<SnapshotLogEntry>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -167,6 +169,13 @@ pub(super) struct SnapshotFacts {
 pub(super) struct LogEntry {
     pub(super) metadata_file: String,
     pub(super) timestamp_ms: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct SnapshotLogEntry {
+    #[serde(default)]
+    timestamp_ms: i64,
 }
 
 impl Facts {
@@ -191,7 +200,10 @@ impl Facts {
 
     /// The version it is, of number `version`.
     pub(super) fn id(&self, version: u64) -> VersionId {
-        VersionId::new(version, &self.table_uuid, self.last_updated_ms, self.current_snapshot_id)
+        let logged = self.metadata_log.iter().map(|entry| entry.timestamp_ms);
+        let logged = logged.chain(self.snapshot_log.iter().map(|entry| entry.timestamp_ms));
+        let updated_ms = logged.fold(self.last_updated_ms, i64::max);
+        VersionId::new(version, &self.table_uuid, updated_ms, self.current_snapshot_id)
     }
 }
 

@@ -7,7 +7,9 @@ pub mod common;
 
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray};
+use arrow::array::{ArrayRef, AsArray, BooleanArray, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray};
+use arrow::compute::filter_record_batch;
+use arrow::datatypes::{DataType, Field, Float64Type, Int32Type, Schema};
 use common::{DAY, T0, batch, no_maintenance, opts, rows, scalar_i64, session, temp_lake};
 use timelake::{AppendOptions, Lake, Session, TableOptions, property};
 
@@ -233,6 +235,112 @@ async fn rollups_answer_like_the_raw_table() {
         ]
     );
     check_answers(&lake).await;
+}
+
+/// Devices that read at other minutes of the hour, grouped without the device: the rollup's rows don't tell which device
+/// read first or last.
+#[tokio::test(flavor = "multi_thread")]
+async fn first_and_last_values_need_every_key_of_the_rollup() {
+    let (_dir, lake) = temp_lake();
+    let mut table = lake.create_table("iot.r", &common::schema(), opts()).await.unwrap();
+    // Device 0 is the last of each hour and device 3 the first, against the order of their rows in the rollup.
+    for (device, minute) in (0..).zip([50, 20, 35, 5]) {
+        let value = move |_, hour| f64::from(device) * 100.0 + hour as f64;
+        let readings = batch(T0 + minute * MINUTE, 48, HOUR, 4, value);
+        let own = readings.column_by_name("device").unwrap().as_primitive::<Int32Type>();
+        let own = BooleanArray::from_unary(own, |d| d == device);
+        let readings = filter_record_batch(&readings, &own).unwrap();
+        table = table.append(&[readings], no_maintenance()).await.unwrap().0;
+    }
+    let (s, unrouted) = (session(lake.clone()), session(lake.clone()));
+    rows(&s, CREATE).await;
+    unrouted.sql("SET timelake.rollup_routing = false").await.unwrap();
+
+    let ordered = [
+        "first_value(value ORDER BY time)",
+        "last_value(value ORDER BY time)",
+        "first(time, value)",
+        "last(time, value)",
+    ];
+    for (aggregates, routable) in ordered.map(|a| (a, false)).into_iter().chain([("max(value)", true)]) {
+        for width in ["1 hour", "1 day"] {
+            let buckets = format!("time_bucket(INTERVAL '{width}', time)");
+            let sql = format!("SELECT {buckets} AS b, count(*) AS n, {aggregates} FROM iot.r GROUP BY 1");
+            assert_eq!(reads_rollup(&s, &sql).await, routable, "{sql}");
+            assert_eq!(answer(&s, &sql).await, answer(&unrouted, &sql).await, "{sql}");
+            let by_device = format!("SELECT device, {buckets} AS b, {aggregates} FROM iot.r GROUP BY 1, 2");
+            assert_eq!(answer(&s, &by_device).await, answer(&unrouted, &by_device).await, "{by_device}");
+        }
+    }
+
+    // A rollup without the device takes nothing from the one with it.
+    rows(
+        &s,
+        "CREATE MATERIALIZED ROLLUP iot.r_all AS SELECT time_bucket(INTERVAL '1 day', time) AS bucket,
+         first_value(value ORDER BY time) AS first, last_value(value ORDER BY time) AS last FROM iot.r GROUP BY bucket",
+    )
+    .await;
+    let days = rows(&s, "SELECT first, last FROM iot.r_all ORDER BY bucket").await;
+    let days = arrow::util::pretty::pretty_format_batches(&days).unwrap().to_string();
+    assert!(days.contains("| 300.0 | 23.0 |") && days.contains("| 324.0 | 47.0 |"), "{days}");
+}
+
+/// A chart of one series filters by it and doesn't group by it. The rollup answers if the filters leave one series.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_that_a_filter_fixes_counts_as_grouped_by() {
+    let (_dir, lake) = temp_lake();
+    // Two sensors for each device, the second of which reads 20 minutes later and another value.
+    let mut fields = common::schema().fields().to_vec();
+    fields.push(Arc::new(Field::new("sensor", DataType::Utf8, true)));
+    let schema = Arc::new(Schema::new(fields));
+    let options = TableOptions { series_key: vec!["device".into(), "sensor".into()], ..opts() };
+    let mut table = lake.create_table("iot.r", &schema, options).await.unwrap();
+    for (sensor, minute) in [("a", 35), ("b", 55)] {
+        let value = move |device, hour| f64::from(device) * 1000.0 + f64::from(minute) + hour as f64;
+        let readings = batch(T0 + i64::from(minute) * MINUTE, 48, HOUR, 5, value);
+        let sensors: ArrayRef = Arc::new(StringArray::from(vec![sensor; readings.num_rows()]));
+        let columns = readings.columns().iter().cloned().chain([sensors]).collect();
+        let readings = RecordBatch::try_new(schema.clone(), columns).unwrap();
+        table = table.append(&[readings], no_maintenance()).await.unwrap().0;
+    }
+    let (s, unrouted) = (session(lake.clone()), session(lake));
+    unrouted.sql("SET timelake.rollup_routing = false").await.unwrap();
+    rows(
+        &s,
+        "CREATE MATERIALIZED ROLLUP iot.r_1h AS SELECT device, sensor, time_bucket(INTERVAL '1 hour', time) AS bucket,
+         max(value) AS high, count(*) AS n, first_value(value ORDER BY time) AS first,
+         last_value(value ORDER BY time) AS last FROM iot.r GROUP BY device, sensor, bucket
+         WITH (refresh_interval = 'off')",
+    )
+    .await;
+
+    // The filter, whether it leaves one series, and whether it is one on columns that it fixes.
+    let filters = [
+        ("device = 3 AND sensor = 'a'", true, true),
+        ("sensor IN ('b') AND 3 = device", true, true),
+        ("device = 3", false, true),
+        ("(device = 3 OR device = 4) AND sensor = 'a'", false, false),
+        ("device IN (SELECT 3) AND sensor = 'a'", false, false),
+        ("device = 3 AND sensor <> 'b'", false, false),
+    ];
+    for (filter, one_series, fixed) in filters {
+        for width in ["1 hour", "1 day"] {
+            for (aggregates, routable) in
+                [("last_value(value ORDER BY time), first(time, value)", one_series), ("max(value), count(*)", fixed)]
+            {
+                let sql = format!(
+                    "SELECT time_bucket(INTERVAL '{width}', time) AS b, 1 AS one, {aggregates} FROM iot.r
+                     WHERE {filter} GROUP BY 1"
+                );
+                assert_eq!(reads_rollup(&s, &sql).await, routable, "{sql}");
+                assert_eq!(answer(&s, &sql).await, answer(&unrouted, &sql).await, "{sql}");
+            }
+        }
+        // Without buckets.
+        let sql = format!("SELECT max(value), count(*) FROM iot.r WHERE {filter}");
+        assert_eq!(reads_rollup(&s, &sql).await, fixed, "{sql}");
+        assert_eq!(answer(&s, &sql).await, answer(&unrouted, &sql).await, "{sql}");
+    }
 }
 
 /// A rollup with averages and counts but no sums answers wider buckets by weighting each
@@ -643,6 +751,107 @@ async fn gaps_merge_across_buckets() {
     assert_eq!(scalar_i64(&unrouted, all).await, 330);
 }
 
+/// A batch of the readings `rows` of a device: times after [`T0`], and values.
+fn readings_of(device: i32, rows: &[(i64, f64)]) -> RecordBatch {
+    let batch = batch(T0, i64::try_from(rows.len()).unwrap(), 1, 1, |_, _| 0.0);
+    let schema = batch.schema();
+    let columns = schema.fields().iter().zip(batch.columns()).map(|(field, column)| -> ArrayRef {
+        match field.name().as_str() {
+            "time" => {
+                let times = Int64Array::from_iter_values(rows.iter().map(|r| T0 + r.0));
+                arrow::compute::cast(&times, field.data_type()).unwrap()
+            }
+            "device" => Arc::new(Int32Array::from(vec![device; rows.len()])),
+            "value" => Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.1))),
+            _ => Arc::clone(column),
+        }
+    });
+    RecordBatch::try_new(batch.schema(), columns.collect()).unwrap()
+}
+
+/// A fan that runs at 1,200 rpm for 40 minutes of an hour: the groups of its values, their shares by rows and by time, and
+/// quantiles are the same from the raw rows and from a rollup, in buckets of its width and wider.
+#[tokio::test(flavor = "multi_thread")]
+async fn distributions_merge_from_buckets() {
+    let (_dir, lake) = temp_lake();
+    let t = lake.create_table("iot.r", &common::schema(), opts()).await.unwrap();
+    // It reads every 10 seconds while it runs, and every 30 seconds while it is off.
+    let readings = |device: i32| {
+        (0..2 * 24).flat_map(move |hour| {
+            let on =
+                (0..240).map(move |i| (hour * HOUR + i * MINUTE / 6, f64::from(1196 + (i * 7 % 9) as i32 + device)));
+            let off = (0..40).map(move |i| (hour * HOUR + 40 * MINUTE + i * MINUTE / 2, 0.0));
+            on.chain(off)
+        })
+    };
+    for device in 0..2 {
+        // Nothing for two hours: the last value holds.
+        let there = |r: &(i64, f64)| !(30 * HOUR..32 * HOUR).contains(&r.0);
+        let rows: Vec<(i64, f64)> = readings(device).filter(there).collect();
+        t.append(&[readings_of(device, &rows)], AppendOptions::default()).await.unwrap();
+    }
+    let s = session(lake.clone());
+    rows(
+        &s,
+        "CREATE MATERIALIZED ROLLUP iot.r_1h AS SELECT device, time_bucket(INTERVAL '1 hour', time) AS bucket,
+         distribution(value) AS by_rows, time_weighted_distribution(time, value) AS by_time
+         FROM iot.r GROUP BY device, bucket WITH (refresh_interval = 'off')",
+    )
+    .await;
+    // Merging states takes most of a query's time, and a row group is read by one thread.
+    let rollup = lake.table("iot.r_1h").await.unwrap();
+    assert_eq!(rollup.metadata().properties()["timelake.row-group-rows"], "8192");
+    let unrouted = session(lake.clone());
+    unrouted.sql("SET timelake.rollup_routing = false").await.unwrap();
+    let read = "distribution_groups(d) AS groups, distribution_quantile(d, 0.4) AS q, distribution_mean(d) AS mean,
+                distribution_mean(d, 10, NULL) AS running, distribution_share(d, 10, NULL) AS share,
+                distribution_bins(d) AS bins";
+    let same_answers = async || {
+        for by in ["distribution(value)", "time_weighted_distribution(time, value)"] {
+            for (bucket, filter) in [
+                ("time_bucket(INTERVAL '1 hour', time)", ""),
+                ("time_bucket(INTERVAL '1 day', time)", ""),
+                // Raw rows at the edges.
+                ("1", "WHERE time >= TIMESTAMP '2026-01-01 05:30:00' AND time < TIMESTAMP '2026-01-02 20:10:00'"),
+            ] {
+                let sql = format!(
+                    "SELECT device, b, {read}
+                     FROM (SELECT device, {bucket} AS b, {by} AS d FROM iot.r {filter} GROUP BY 1, 2)"
+                );
+                assert!(reads_rollup(&s, &sql).await, "{sql}");
+                assert_eq!(answer(&s, &sql).await, answer(&unrouted, &sql).await, "{sql}");
+            }
+        }
+    };
+    same_answers().await;
+    let groups = |by: &str| {
+        format!(
+            "SELECT g['share'] AS share, g['mean'] AS mean FROM (SELECT unnest(distribution_groups({by})) AS g
+             FROM iot.r WHERE device = 0 AND time < TIMESTAMP '2026-01-02')"
+        )
+    };
+    // Off for a third of the time, with a seventh of the readings.
+    for (by, off) in [("distribution(value)", 1.0 / 7.0), ("time_weighted_distribution(time, value)", 1.0 / 3.0)] {
+        let found = rows(&s, &groups(by)).await;
+        let column = |i: usize| -> Vec<f64> {
+            found.iter().flat_map(|b| b.column(i).as_primitive::<Float64Type>().values().to_vec()).collect()
+        };
+        let (shares, means) = (column(0), column(1));
+        assert_eq!(shares.len(), 2, "{by}: {shares:?} {means:?}");
+        assert!((shares[0] - off).abs() < 0.001 && (shares[1] - (1.0 - off)).abs() < 0.001, "{by}: {shares:?}");
+        assert!(means[0].abs() < 1e-9 && (means[1] - 1200.0).abs() < 1.0, "{by}: {means:?}");
+    }
+    // Late rows: one within a held value, one at the end of an hour, whose value then holds into the next, and one in the
+    // silence. Then a value that replaces another. Before and after a refresh.
+    let late = [(3 * HOUR + 45 * MINUTE + 1, 700.0), (7 * HOUR - 1, 900.0), (31 * HOUR, 0.0)];
+    for rows_of_one in [&late[..], &[(3 * HOUR, 0.0)]] {
+        t.append(&[readings_of(0, rows_of_one)], AppendOptions::default()).await.unwrap();
+        same_answers().await;
+        rows(&s, "REFRESH MATERIALIZED ROLLUP iot.r_1h").await;
+        same_answers().await;
+    }
+}
+
 /// A rollup that holds few readings per row answers plain aggregates, but not signal aggregates,
 /// whose stored states cost more to merge than the readings do to read.
 #[tokio::test(flavor = "multi_thread")]
@@ -715,4 +924,63 @@ async fn the_session_overrides_the_tables_rollup_routing() {
     assert!(reads_rollup(&s, sql).await);
     let unrouted = session(lake.clone());
     assert_eq!(answer(&s, sql).await, answer(&unrouted, sql).await);
+}
+
+/// A distribution weighted by time isn't one by rows, though both have one type.
+#[tokio::test]
+async fn distributions_of_another_weight_are_refused() {
+    let (_dir, lake) = temp_lake();
+    let s = session(lake);
+    let states = |by: &str| {
+        format!(
+            "(SELECT {by} AS d FROM (VALUES (TIMESTAMP '2026-01-01', 1.0), (TIMESTAMP '2026-01-02', 2.0)) AS t(a, b))"
+        )
+    };
+    for (by, other) in
+        [("distribution(b)", "time_weighted_distribution"), ("time_weighted_distribution(a, b)", "distribution")]
+    {
+        let sql = |f: &str| format!("SELECT distribution_quantile({f}(d), 1) FROM {}", states(by));
+        let refused = s.sql(&sql(other)).await.unwrap().collect().await.unwrap_err().to_string();
+        let right = by.split('(').next().unwrap();
+        assert!(refused.contains(&format!("use {right}")), "{refused}");
+        rows(&s, &sql(right)).await;
+    }
+}
+
+/// The functions that take doubles make them of other numbers, and a rollup of such a column is one all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn distributions_of_whole_numbers_and_floats() {
+    for of in [DataType::Int64, DataType::Float32] {
+        let (_dir, lake) = temp_lake();
+        let readings = batch(T0, 2 * 24 * 360, MINUTE / 6, 2, |d, i| f64::from(d) + f64::from((i * 7 % 500) as i32));
+        let value = arrow::compute::cast(readings.column_by_name("value").unwrap(), &of).unwrap();
+        let schema = readings.schema();
+        let fields = schema.fields().iter().map(|f| match f.name().as_str() {
+            "value" => Field::new("value", of.clone(), true),
+            _ => f.as_ref().clone(),
+        });
+        let schema = Arc::new(Schema::new(fields.collect::<Vec<_>>()));
+        let columns = schema.fields().iter().map(|f| match f.name().as_str() {
+            "value" => Arc::clone(&value),
+            name => Arc::clone(readings.column_by_name(name).unwrap()),
+        });
+        let readings = RecordBatch::try_new(Arc::clone(&schema), columns.collect()).unwrap();
+        let t = lake.create_table("iot.r", &schema, opts()).await.unwrap();
+        t.append(&[readings], AppendOptions::default()).await.unwrap();
+        let (s, raw) = (session(lake.clone()), session(lake.clone()));
+        raw.sql("SET timelake.rollup_routing = false").await.unwrap();
+        let of = |width: &str| {
+            format!(
+                "SELECT device, time_bucket(INTERVAL '{width}', time) AS bucket, distribution(value) AS a,
+                 time_weighted_distribution(time, value) AS b, time_weighted_mean(time, value) AS c, m4(time, value) AS d
+                 FROM iot.r GROUP BY device, bucket"
+            )
+        };
+        rows(&s, &format!("CREATE MATERIALIZED ROLLUP iot.r_1h AS {}", of("1 hour"))).await;
+        for width in ["1 hour", "1 day"] {
+            let sql = of(width);
+            assert!(reads_rollup(&s, &sql).await, "{sql}");
+            assert_eq!(answer(&s, &sql).await, answer(&raw, &sql).await, "{sql}");
+        }
+    }
 }

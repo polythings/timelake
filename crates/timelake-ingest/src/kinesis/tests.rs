@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -14,9 +14,10 @@ use http::{HeaderMap, Response, StatusCode};
 use object_store::client::{HttpClient, HttpError, HttpRequest, HttpResponse, HttpService};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use timelake::arrow::array::RecordBatch;
 use timelake::arrow::util::display::array_value_to_string;
 use timelake::{Lake, Session};
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
 use tokio::task::JoinHandle;
 
 use super::api::{millis, seconds};
@@ -25,6 +26,8 @@ use super::packed::pack;
 use super::stream::Problem;
 use super::*;
 use crate::config::{Config, InputConfig, PushConfig};
+use crate::pipeline::tests::changes::drop_column;
+use crate::pipeline::tests::{Fault, Faulty, start_faulty};
 
 /// Far longer than what is waited for takes.
 const SOON: Duration = Duration::from_mins(1);
@@ -153,13 +156,31 @@ struct Process {
     pipeline: Pipeline,
     stop: oneshot::Sender<()>,
     reader: JoinHandle<Result<()>>,
+    output: ToPipeline,
 }
 
 impl Process {
     async fn start(served: &Served, config: Config, decoder: Option<Counts>) -> Self {
         let inputs = config.inputs.clone();
-        let pipeline = Pipeline::open(config).await.unwrap();
-        let [InputConfig::Kinesis(kinesis), ..] = &inputs[..] else { panic!("{inputs:?}") };
+        Self::of(Box::pin(Pipeline::open(config)).await.unwrap(), &inputs, served, decoder)
+    }
+
+    /// One whose commits begin when the test gives a permit.
+    async fn held(
+        dir: &TempDir,
+        served: &Served,
+        config: Config,
+        decoder: Option<Counts>,
+        permits: &Arc<Semaphore>,
+    ) -> (Self, Arc<Faulty>) {
+        let (inputs, fault) = (config.inputs.clone(), Fault::HangUntilPermitted(permits.clone()));
+        let (pipeline, table) = start_faulty(dir, config, fault).await;
+        (Self::of(pipeline, &inputs, served, decoder), table)
+    }
+
+    /// Reads the first of `inputs` into `pipeline`.
+    fn of(pipeline: Pipeline, inputs: &[InputConfig], served: &Served, decoder: Option<Counts>) -> Self {
+        let [InputConfig::Kinesis(kinesis), ..] = inputs else { panic!("{inputs:?}") };
         let mut reader = KinesisReader::new(&pipeline, kinesis.clone()).unwrap();
         let api = Api::new("plant", Some("eu-west-1"), kinesis.endpoint.as_deref()).unwrap();
         reader.stream = Arc::new(api.answered_by(HttpClient::new(served.clone())));
@@ -168,16 +189,22 @@ impl Process {
             reader = reader.with_decoder(decoder);
         }
         let (stop, stopped) = oneshot::channel();
+        let output = reader.output.clone();
         let reader = tokio::spawn(reader.run(async {
             let _ = stopped.await;
         }));
-        Self { pipeline, stop, reader }
+        Self { pipeline, stop, reader, output }
     }
 
     async fn stop(self) {
         self.stop.send(()).unwrap();
         tokio::time::timeout(SOON, self.reader).await.unwrap().unwrap().unwrap();
         self.pipeline.close(SOON).await.unwrap();
+    }
+
+    /// How many records it keeps that the decoder has read.
+    fn decoded(&self) -> usize {
+        self.output.decoding().unwrap().done.len()
     }
 
     async fn until(&self, what: &str, done: impl Fn(&crate::Stats) -> bool) {
@@ -190,11 +217,20 @@ impl Process {
     }
 }
 
+fn lake(dir: &TempDir) -> Lake {
+    Lake::open(&dir.path().display().to_string(), HashMap::new()).unwrap()
+}
+
+/// How many rows the table's files have. A query leaves out copies of a row, and this doesn't.
+async fn stored(dir: &TempDir) -> String {
+    let table = lake(dir).table("iot.r").await.unwrap();
+    table.current_snapshot().unwrap().summary().additional_properties["total-records"].clone()
+}
+
 /// The rows of a query over a lake opened anew, their values joined by spaces.
 async fn rows(dir: &TempDir, sql: &str) -> Vec<String> {
-    let lake = Lake::open(&dir.path().display().to_string(), HashMap::new()).unwrap();
-    let batches = Session::new(lake).sql(sql).await.unwrap().collect().await.unwrap();
-    let row = |batch: &timelake::arrow::array::RecordBatch, n| {
+    let batches = Session::new(lake(dir)).sql(sql).await.unwrap().collect().await.unwrap();
+    let row = |batch: &RecordBatch, n| {
         let values = batch.columns().iter().map(|column| array_value_to_string(column, n).unwrap());
         values.collect::<Vec<_>>().join(" ")
     };
@@ -292,9 +328,7 @@ async fn another_process_goes_on() {
     // Copies of a row would be counted here.
     let sql = "SELECT count(*), sum(CAST(value AS INT)) FROM iot.r";
     assert_eq!(rows(&dir, sql).await, ["3 6"]);
-    let lake = Lake::open(&dir.path().display().to_string(), HashMap::new()).unwrap();
-    let table = lake.table("iot.r").await.unwrap();
-    assert_eq!(table.current_snapshot().unwrap().summary().additional_properties["total-records"], "3");
+    assert_eq!(stored(&dir).await, "3");
 }
 
 /// After a rollback of the table the input goes on where it was: what was rolled back isn't read again, and a new batch
@@ -307,8 +341,7 @@ async fn a_rollback_does_not_read_the_stream_again() {
         served.stream.put("a", reading("a", second, value));
         process.until("the record", |stats| stats.rows == 1).await;
         process.stop().await;
-        let lake = Lake::open(&dir.path().display().to_string(), HashMap::new()).unwrap();
-        lake.table("iot.r").await.unwrap()
+        lake(&dir).table("iot.r").await.unwrap()
     };
     let first = read(1, 1).await;
     let second = read(2, 2).await;
@@ -325,16 +358,13 @@ async fn a_rollback_does_not_read_the_stream_again() {
 #[tokio::test]
 async fn a_stream_can_be_read_again() {
     let (dir, served) = (TempDir::new().unwrap(), serve(1, Duration::from_hours(24)));
-    let path = dir.path().display().to_string();
-    for (value, all) in [(1, 1), (2, 3)] {
+    for (value, all) in [(1, "1"), (2, "3")] {
         served.stream.put("a", reading("a", value, value));
         let process = Process::start(&served, config(&dir, "", ""), None).await;
         process.until("the records", |stats| stats.rows == u64::from(value)).await;
         process.stop().await;
         std::fs::remove_dir_all(dir.path().join("iot/r/ingest/p/positions")).unwrap();
-        let table = Lake::open(&path, HashMap::new()).unwrap().table("iot.r").await.unwrap();
-        let summary = &table.current_snapshot().unwrap().summary().additional_properties;
-        assert_eq!(summary["total-records"], all.to_string());
+        assert_eq!(stored(&dir).await, all);
     }
     assert_eq!(rows(&dir, "SELECT CAST(value AS INT) FROM iot.r ORDER BY 1").await, ["1", "2"]);
 }
@@ -401,27 +431,34 @@ async fn lost_records_are_reported() {
     assert_eq!(rows(&dir, letter).await, ["1"]);
 }
 
+/// What another process does to the newest file of positions.
+type Change = fn(&mut Value);
+
+/// The newest of the files of `positions`, and its number.
+fn newest_file(positions: &Path) -> (u64, PathBuf) {
+    let number = |path: &Path| path.file_stem()?.to_str()?.strip_prefix('v')?.parse().ok();
+    let of_the_table = positions.read_dir().unwrap().next().unwrap().unwrap().path();
+    let files = of_the_table.join("plant").read_dir().unwrap().map(|file| file.unwrap().path());
+    files.filter_map(|path| Some((number(&path)?, path))).max().unwrap()
+}
+
 /// Reads `<device> <difference>`, and refuses anything else. A value is the sum of the differences.
 #[derive(Default)]
 struct Counts {
     sums: HashMap<String, u32>,
     /// How long the note is that it gives each record.
     note: usize,
-    /// The files of positions. While it reads the first record, another process comes and goes.
-    disturbed: Option<PathBuf>,
+    /// The files of positions, and what another process writes there while this one reads the first record.
+    disturbed: Option<(PathBuf, Change)>,
 }
 
 impl RecordDecoder for Counts {
     fn decode(&mut self, record: &StreamRecord<'_>) -> Result<Payload, String> {
-        if let Some(files) = self.disturbed.take() {
-            let number = |path: &PathBuf| path.file_stem()?.to_str()?.strip_prefix('v')?.parse::<u64>().ok();
-            let of_the_table = files.read_dir().unwrap().next().unwrap().unwrap().path();
-            let files = of_the_table.join("plant").read_dir().unwrap().map(|file| file.unwrap().path());
-            let newest = files.max_by_key(number).unwrap();
+        if let Some((files, change)) = self.disturbed.take() {
+            let (number, newest) = newest_file(&files);
             let mut file: Value = serde_json::from_slice(&fs::read(&newest).unwrap()).unwrap();
-            file["reader"] = Value::Null;
-            fs::write(newest.with_file_name(format!("v{}.json", number(&newest).unwrap() + 1)), file.to_string())
-                .unwrap();
+            change(&mut file);
+            fs::write(newest.with_file_name(format!("v{}.json", number + 1)), file.to_string()).unwrap();
         }
         let text = std::str::from_utf8(record.data).map_err(|e| e.to_string())?;
         let (device, more) = text.split_once(' ').ok_or("no difference")?;
@@ -461,40 +498,147 @@ async fn a_decoder_sees_the_records_of_a_key_in_order() {
 }
 
 /// The table has a batch, and this process can't say so in the files. It reads the batch again, and the decoder knows
-/// its records already, or all later values would be too high.
+/// its records already, or all later values would be too high. If the table takes long, it doesn't have the first one
+/// yet when the batch comes again, and both wait for the same commit. Either way it is there once.
 #[tokio::test]
 async fn a_decoder_sees_the_records_of_a_batch_that_comes_again_once() {
-    let (dir, served) = (TempDir::new().unwrap(), serve(1, Duration::from_hours(24)));
-    served.stream.put("a", "a 1");
-    let counts = Counts { disturbed: Some(dir.path().join("iot/r/ingest/p/positions")), ..Counts::default() };
-    let process = Process::start(&served, config(&dir, "", ""), Some(counts)).await;
-    process.until("the batch again", |stats| (stats.rows, stats.duplicates) == (1, 1)).await;
-    served.stream.put("a", "a 1");
-    process.until("the next record", |stats| stats.rows == 2).await;
-    process.stop().await;
-    assert_eq!(rows(&dir, "SELECT CAST(value AS INT) FROM iot.r ORDER BY time").await, ["1", "2"]);
+    for takes_long in [false, true] {
+        let (dir, served) = (TempDir::new().unwrap(), serve(1, Duration::from_hours(24)));
+        let positions = dir.path().join("iot/r/ingest/p/positions");
+        let comes_and_goes: Change = |file| file["reader"] = Value::Null;
+        let counts = Counts { disturbed: Some((positions.clone(), comes_and_goes)), ..Counts::default() };
+        let mut config = config(&dir, "", "");
+        let [InputConfig::Kinesis(kinesis)] = &mut config.inputs[..] else { panic!("{:?}", config.inputs) };
+        // The next file is due after a third of that, so only when the clock below has gone on, and not because the
+        // machine is slow.
+        kinesis.takeover_after = Some(Duration::from_hours(1));
+        let permits = Arc::new(Semaphore::new(usize::from(!takes_long)));
+        let (process, table) = Process::held(&dir, &served, config, Some(counts), &permits).await;
+
+        served.stream.put("a", "a 1");
+        table.attempted(1).await;
+        process.until("the batch", |stats| takes_long || stats.rows == 1).await;
+        let (disturbed, asked) = (newest_file(&positions), served.reads.load(Ordering::Relaxed));
+        served.ahead.fetch_add(25 * 60_000, Ordering::Relaxed);
+        let is_read_again =
+            |_: &crate::Stats| newest_file(&positions) > disturbed && served.reads.load(Ordering::Relaxed) > asked + 2;
+        process.until("the batch again", is_read_again).await;
+        // For the next record, too.
+        permits.add_permits(2);
+        // Whatever came to the pipeline after the first one was found to be the same.
+        let is_known = |stats: &crate::Stats| stats.rows == 1 && stats.batches == 1 + stats.duplicates;
+        process.until("one of them", |stats| is_known(stats) && (takes_long || stats.duplicates == 1)).await;
+
+        served.stream.put("a", "a 1");
+        process.until("the next record", |stats| stats.rows == 2).await;
+        process.stop().await;
+        assert_eq!(rows(&dir, "SELECT CAST(value AS INT) FROM iot.r ORDER BY time").await, ["1", "2"]);
+        assert_eq!(stored(&dir).await, "2", "takes long: {takes_long}");
+    }
 }
 
-/// The records of one answer fit in the table, but not all at once in the memory for a batch. So they come in parts,
-/// and each goes through the decoder once.
+/// Somebody drops a column while a batch with a value for it is written, and another one when the batch comes again. The
+/// stream is asked for nothing twice: the process still has the records, and reads them into each new schema. Those that
+/// never fit are dead letters, and the next ones go on after them.
 #[tokio::test]
-async fn records_that_take_too_much_memory_together_are_stored() {
+async fn records_are_read_again_when_a_column_is_dropped() {
     let (dir, served) = (TempDir::new().unwrap(), serve(1, Duration::from_hours(24)));
+    let mut config = config(&dir, "", "");
+    config.outputs.table.create.as_mut().unwrap().schema.push_str(", extra:double, more:double");
+    let permits = Arc::new(Semaphore::new(0));
+    let (process, table) = Process::held(&dir, &served, config, None, &permits).await;
+    let with = |second, column| reading("a", second, second).replace('}', &format!(r#","{column}":5}}"#));
+    let records = [with(1, "extra"), with(2, "more"), reading("a", 3, 3)];
+    served.stream.put("a", pack(&records.each_ref().map(|record| ("a", None, record.as_bytes()))));
+    let positions = dir.path().join("iot/r/ingest/p/positions");
+    let mut read_until = vec![];
+    for (attempts, column) in [(1, "extra"), (2, "more")] {
+        table.attempted(attempts).await;
+        let file: Value = serde_json::from_slice(&fs::read(newest_file(&positions).1).unwrap()).unwrap();
+        assert_ne!(file["state"]["batch"], Value::Null);
+        read_until.push(file["state"]["shards"].clone());
+        assert_eq!(rows(&dir, "SELECT 1 FROM iot.r").await, [""; 0]);
+        drop_column(&dir, column).await;
+        permits.add_permits(1);
+    }
+    assert_eq!(read_until[0], read_until[1], "it isn't past the batch");
+    // For the batch, and the next record.
+    permits.add_permits(2);
+    process.until("the batch", |stats| stats.rows == 1).await;
+    served.stream.put("a", reading("a", 4, 4));
+    process.until("the next record", |stats| stats.rows == 2).await;
+    let stats = process.pipeline.stats();
+    assert_eq!((stats.returned, stats.duplicates, stats.failing, stats.gaps["plant"]), (2, 0, None, 0));
+    process.stop().await;
+    assert_eq!(rows(&dir, "SELECT CAST(value AS INT) FROM iot.r ORDER BY time").await, ["3", "4"]);
+    assert_eq!(stored(&dir).await, "2");
+    // The first one was refused both times.
+    let letters = "SELECT DISTINCT payload FROM iot.r_dead_letter ORDER BY payload";
+    assert_eq!(rows(&dir, letters).await, records[..2]);
+}
+
+/// 900 records that fit in the table, but not all at once in the memory for a batch.
+fn too_much_at_once(dir: &TempDir, served: &Served) -> Config {
     let limits = "limits: {max_held_bytes: 32MiB}\nbuffer: {max_bytes: 16MiB}\n";
-    let mut config = config(&dir, "", limits);
-    let schema = &mut config.outputs.table.create.as_mut().unwrap().schema;
-    schema.push_str(", note:string");
+    let mut config = config(dir, "", limits);
+    config.outputs.table.create.as_mut().unwrap().schema.push_str(", note:string");
     config.buffer.max_age = Duration::from_millis(100);
     let ones = vec![("a", None, &b"a 1"[..]); 100];
     for _ in 0..9 {
         served.stream.put("a", pack(&ones));
     }
-    let process = Process::start(&served, config, Some(Counts { note: 40_000, ..Counts::default() })).await;
-    process.until("all records", |stats| stats.rows + stats.rejected == 900).await;
-    let stats = process.pipeline.stats();
-    assert_eq!((stats.rows, stats.duplicates), (900, 0));
-    process.stop().await;
-    assert_eq!(rows(&dir, "SELECT CAST(max(value) AS INT) FROM iot.r").await, ["900"]);
+    config
+}
+
+/// They come in parts, and each goes through the decoder once, also if this process has written the next file and
+/// doesn't know it.
+#[tokio::test]
+async fn records_that_take_too_much_memory_together_are_stored() {
+    let has_written: Change = |file| {
+        file["state"]["batches"] = 2.into();
+        file["state"]["batch"]["number"] = 2.into();
+    };
+    for change in [None, Some(has_written)] {
+        let (dir, served) = (TempDir::new().unwrap(), serve(1, Duration::from_hours(24)));
+        let config = too_much_at_once(&dir, &served);
+        let disturbed = change.map(|change| (dir.path().join("iot/r/ingest/p/positions"), change));
+        let counts = Counts { note: 40_000, disturbed, ..Counts::default() };
+        let process = Process::start(&served, config, Some(counts)).await;
+        process.until("all records", |stats| stats.rows + stats.rejected == 900).await;
+        let stats = process.pipeline.stats();
+        assert_eq!((stats.rows, stats.duplicates), (900, 0));
+        process.stop().await;
+        assert_eq!(rows(&dir, "SELECT CAST(max(value) AS INT) FROM iot.r").await, ["900"]);
+    }
+}
+
+/// Another process takes the stream while this one has a batch that comes in parts: it stays and is silent, or it has
+/// stored all of them and is gone. This one keeps nothing of what the decoder made of them, and later only the records
+/// of the last batch.
+#[tokio::test]
+async fn what_a_decoder_made_is_forgotten_with_the_stream() {
+    let stays: Change = |file| file["reader"] = "another".into();
+    let has_stored_them: Change = |file| {
+        let batch = file["state"]["batch"].take();
+        file["state"]["shards"] = batch["shards"].clone();
+        file["state"]["batches"] = 7.into();
+        file["reader"] = Value::Null;
+    };
+    for (what, change, rows) in [("stays", stays, 900), ("has stored them", has_stored_them, 0)] {
+        let (dir, served) = (TempDir::new().unwrap(), serve(1, Duration::from_hours(24)));
+        let config = too_much_at_once(&dir, &served);
+        let disturbed = Some((dir.path().join("iot/r/ingest/p/positions"), change));
+        let counts = Counts { note: 40_000, disturbed, ..Counts::default() };
+        let process = Process::start(&served, config, Some(counts)).await;
+        process.until(what, |_| process.decoded() == 900).await;
+        process.until(what, |_| process.decoded() == 0).await;
+        process.until(what, |stats| stats.rows == rows).await;
+        served.stream.put("a", "a 1");
+        process.until(what, |stats| stats.rows == rows + 1).await;
+        assert_eq!(process.decoded(), 1, "{what}");
+        assert_eq!(process.pipeline.stats().rejected, 0, "{what}");
+        process.stop().await;
+    }
 }
 
 /// A packed record can have few bytes, and takes far more in memory. If there are too many in one record, that is a

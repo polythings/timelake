@@ -26,7 +26,8 @@ use crate::kinesis::KinesisReader;
 #[cfg(feature = "mqtt")]
 use crate::mqtt::MqttReader;
 use crate::pipeline::Pipeline;
-use crate::stats::Stats;
+use crate::rule_http::RuleServer;
+use crate::stats::{Spent, Stats};
 
 /// How long the last answers may take once the pipeline has ended, as far as the time to stop allows.
 const ANSWERS: Duration = Duration::from_secs(5);
@@ -45,6 +46,7 @@ pub struct Service {
     config: ServiceConfig,
     servers: Vec<HttpServer>,
     readers: Vec<Reader>,
+    rules: Option<RuleServer>,
     status: TcpListener,
 }
 
@@ -60,13 +62,14 @@ impl Service {
     /// Opens the pipeline and listens at every address, so that a mistake in the configuration or a
     /// port in use is an error here.
     pub async fn open(config: Config) -> Result<Self> {
-        let (service, inputs) = (config.service, config.inputs.clone());
+        let (service, inputs, rules) = (config.service, config.inputs.clone(), config.rule_engine.http.clone());
         // Before the table is created.
         config.validate()?;
         let status = TcpListener::bind(service.listen)
             .await
             .map_err(|source| Error::Listen { address: service.listen, source })?;
-        let pipeline = Pipeline::open(config).await?;
+        // Boxed: it is large, and a service opens once.
+        let pipeline = Box::pin(Pipeline::open(config)).await?;
         let (mut servers, mut readers) = (vec![], vec![]);
         for input in inputs {
             match input {
@@ -76,7 +79,11 @@ impl Service {
                 InputConfig::Mqtt(mqtt) => readers.push(mqtt_reader(&pipeline, mqtt)?),
             }
         }
-        Ok(Self { pipeline, config: service, servers, readers, status })
+        let rules = match rules {
+            Some(http) => Some(RuleServer::bind(pipeline.rule_sets(), http).await?),
+            None => None,
+        };
+        Ok(Self { pipeline, config: service, servers, readers, rules, status })
     }
 
     /// The pipeline, to push batches to or to look at.
@@ -87,6 +94,11 @@ impl Service {
     /// Where the HTTP input `name` listens.
     pub fn input_addr(&self, name: &str) -> Option<SocketAddr> {
         self.servers.iter().find(|s| s.name() == name)?.local_addr().ok()
+    }
+
+    /// Where rule sets are read and written, if anywhere.
+    pub fn rules_addr(&self) -> Option<SocketAddr> {
+        self.rules.as_ref()?.local_addr()
     }
 
     /// Where the health check and the metrics are.
@@ -101,7 +113,7 @@ impl Service {
     /// Also returns if the pipeline or an input stops by itself, with the reason ([`Error::Stopped`]):
     /// whoever runs the service can start it again, which reads the table as it is by then.
     pub async fn run(self, stop: impl Future<Output = ()>) -> Result<()> {
-        let Self { pipeline, config, servers, readers, status } = self;
+        let Self { pipeline, config, servers, readers, rules, status } = self;
         let (stopping, stopped) = watch::channel(false);
         let mut inputs = JoinSet::new();
         for server in servers {
@@ -120,6 +132,9 @@ impl Service {
                     let _ = failed.send(why);
                 }
             });
+        }
+        if let Some(rules) = rules {
+            inputs.spawn(rules.serve(until(stopped.clone())));
         }
         let routes = Router::new()
             .route("/health", get(|| async { "ok\n" }))
@@ -210,8 +225,20 @@ fn render(stats: &Stats) -> String {
         ("rows_total", "counter", "Rows committed to the output table.", stats.rows),
         ("rejected_records_total", "counter", "Records written to the dead-letter table.", stats.rejected),
         ("ignored_records_total", "counter", "Records left out because no field has a column.", stats.ignored),
-        ("duplicate_batches_total", "counter", "Batches that were in the table already.", stats.duplicates),
+        (
+            "duplicate_batches_total",
+            "counter",
+            "Batches that were in the table already, without those that came again while the first was on its way.",
+            stats.duplicates,
+        ),
+        (
+            "returned_batches_total",
+            "counter",
+            "Batches that didn't fit the table's new schema, and had to be sent or read again.",
+            stats.returned,
+        ),
         ("commits_total", "counter", "Commits of rows to the output table.", stats.commits),
+        ("commit_attempts_total", "counter", "Attempts to make these commits.", stats.attempts),
         ("events_total", "counter", "Events of rules written to the events table.", stats.events),
         (
             "rule_skipped_rows_total",
@@ -253,7 +280,7 @@ fn render(stats: &Stats) -> String {
         (
             "failing_rules",
             "gauge",
-            "Rules that can't work with the table's columns now, or go on without a commit that they failed on.",
+            "Rules and rule sets that don't do all of their work now, or that can't be used.",
             gauge(stats.failing_rules.len()),
         ),
         ("failures_total", "counter", "Reads and writes of tables that failed and were tried again.", stats.failures),
@@ -270,6 +297,12 @@ fn render(stats: &Stats) -> String {
             "1 while batches with an id wait for `timelake maintain`: a file of the table's batch ids was deleted.",
             u64::from(stats.batch_ids_lost),
         ),
+        (
+            "commits_behind",
+            "gauge",
+            "Commits that a table has got since its maintenance began last, while there is some to do.",
+            gauge(stats.commits_behind),
+        ),
         ("held_batches", "gauge", "Batches accepted and not committed yet.", gauge(stats.held_batches)),
         ("held_bytes", "gauge", "Bytes of the batches not committed yet.", gauge(stats.held_bytes)),
     ];
@@ -279,12 +312,29 @@ fn render(stats: &Stats) -> String {
         // Writing to a string can't fail.
         let _ = write!(out, "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n");
     }
+    of_steps(stats, &mut out);
     of_inputs(stats, &mut out);
     out
 }
 
 /// The values of a metric, each with its labels.
 type Values = Vec<(String, f64)>;
+
+/// The time spent in each step.
+fn of_steps(stats: &Stats, out: &mut String) {
+    let Spent { decoding, writing, committing, waiting, judging, maintaining, failing } = stats.spent;
+    let steps = [
+        ("decode", decoding),
+        ("write", writing),
+        ("commit", committing),
+        ("wait", waiting),
+        ("rules", judging),
+        ("maintain", maintaining),
+        ("failed", failing),
+    ];
+    let values = steps.iter().map(|(step, time)| (format!("step=\"{step}\""), time.as_secs_f64())).collect();
+    labelled([("seconds_total", "counter", "Time that the batches took in each step.", values)], out);
+}
 
 /// The metrics that each input has for itself.
 fn of_inputs(stats: &Stats, out: &mut String) {
@@ -301,7 +351,7 @@ fn of_inputs(stats: &Stats, out: &mut String) {
             .iter()
             .map(move |(shard, behind)| (format!("{},shard=\"{shard}\"", of(input)), behind.as_secs_f64()))
     });
-    let metrics: [(&str, &str, &str, Values); 5] = [
+    let metrics = [
         ("connected", "gauge", "1 while the service that the input reads from answers.", connected.collect()),
         ("stream_reading", "gauge", "1 while this process reads the stream, and not another.", reading.collect()),
         (
@@ -318,6 +368,11 @@ fn of_inputs(stats: &Stats, out: &mut String) {
             stalled.collect(),
         ),
     ];
+    labelled(metrics, out);
+}
+
+/// Writes metrics that have a value for each of some labels.
+fn labelled<const N: usize>(metrics: [(&str, &str, &str, Values); N], out: &mut String) {
     for (name, kind, help, values) in metrics {
         if values.is_empty() {
             continue;

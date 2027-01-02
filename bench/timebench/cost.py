@@ -36,6 +36,8 @@ PRICES: dict[str, Prices] = {
         tier1=0.00113 / 1000, tier2=0.00003 / 1000, storage_gb_month=0.11, upload_gb=0.0032, retrieval_gb=0.0006
     ),
 }
+DISK_GB_MONTH = 0.08
+"""An EBS gp3 disk (https://aws.amazon.com/ebs/pricing/, read 2026-12-26), where a catalog's database keeps its data."""
 TIER1 = {"PUT", "COPY", "POST", "LIST"}
 FREE = {"DELETE"}
 GB = 1024**3
@@ -85,3 +87,8 @@ def storage_month(nbytes: float, target: str) -> float | None:
     """Dollars a month to keep ``nbytes`` on a priced target."""
     prices = PRICES.get(target)
     return None if prices is None else nbytes / GB * prices.storage_gb_month
+
+
+def disk_month(nbytes: float) -> float:
+    """Dollars a month to keep ``nbytes`` on a database's disk."""
+    return nbytes / GB * DISK_GB_MONTH

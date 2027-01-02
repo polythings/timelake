@@ -1,0 +1,31 @@
+Of 40 runs: too few groups, too many, not sure
+| Shape | Groups | 30 rows | 60 rows | 120 rows | 240 rows | 360 rows | 1,440 rows | 3,600 rows |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| fan, exactly 0 when off | 2 | 0, 0, 1 | ok | ok | ok | ok | ok | ok |
+| fan, about 0 when off | 2 | ok | ok | ok | ok | ok | ok | ok |
+| fan, starts slowly | 2 | 0, 0, 4 | 0, 0, 1 | 0, 1, 0 | 0, 2, 0 | ok | ok | ok |
+| three speeds | 3 | 2, 0, 9 | ok | ok | ok | ok | ok | ok |
+| three speeds and off | 4 | 0, 0, 11 | ok | ok | ok | ok | ok | ok |
+| forward, off, back | 3 | 0, 0, 3 | ok | ok | ok | ok | ok | ok |
+| narrow and wide | 2 | 0, 0, 9 | ok | ok | ok | ok | ok | ok |
+| two, far from 0 | 2 | ok | ok | ok | ok | ok | ok | ok |
+| rounded to 0.5, and off | 2 | ok | ok | ok | ok | ok | ok | ok |
+| even, with a gap | 2 | 0, 0, 38 | 0, 0, 7 | ok | ok | ok | ok | ok |
+| U | 2 | 0, 0, 39 | 0, 0, 6 | 2, 0, 0 | ok | ok | ok | ok |
+| sine wave | 2 | not sure | not sure | 40, 0, 0 | ok | ok | ok | ok |
+| two levels | 2 | 0, 0, 6 | ok | ok | ok | ok | ok | ok |
+| three levels | 3 | ok | ok | ok | ok | ok | ok | ok |
+| always the same | 1 | not sure | not sure | ok | ok | ok | ok | ok |
+| even | 1 | not sure | not sure | ok | ok | ok | ok | ok |
+| ramp | 1 | not sure | not sure | ok | ok | ok | ok | ok |
+| bell | 1 | not sure | not sure | ok | ok | ok | ok | ok |
+| triangle | 1 | not sure | not sure | ok | ok | ok | ok | ok |
+| exponential | 1 | not sure | not sure | ok | ok | ok | ok | ok |
+| Laplace | 1 | not sure | not sure | ok | ok | ok | ok | ok |
+| Student's t, 3 | 1 | not sure | not sure | ok | ok | ok | ok | ok |
+| Pareto, 2.5 | 1 | not sure | not sure | ok | ok | ok | ok | ok |
+| log-normal, 1 | 1 | not sure | not sure | ok | ok | ok | ok | ok |
+| log-normal, 2 | 1 | 0, 1, 39 | not sure | 0, 0, 2 | ok | ok | ok | ok |
+| a day's temperature | 1 | not sure | not sure | ok | ok | ok | ok | ok |
+| counts of about 4 | 1 | not sure | 0, 3, 37 | ok | ok | ok | ok | ok |
+| 1% spikes | 1 | not sure | not sure | 0, 0, 4 | 0, 2, 0 | 0, 2, 0 | ok | ok |

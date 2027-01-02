@@ -28,6 +28,7 @@ pub mod append;
 #[cfg(feature = "write")]
 pub mod batch_ids;
 pub mod bounds;
+pub mod changed_rows;
 #[cfg(feature = "write")]
 pub mod columns;
 #[cfg(feature = "write")]
@@ -60,6 +61,7 @@ pub mod name;
 pub mod nested;
 #[cfg(feature = "write")]
 pub mod order;
+pub mod progress;
 pub mod rollup;
 #[cfg(feature = "write")]
 pub mod rows;
@@ -70,6 +72,7 @@ pub mod store;
 pub mod table;
 #[cfg(feature = "write")]
 pub mod text;
+pub mod times;
 pub mod types;
 pub mod value;
 pub mod version;
@@ -80,7 +83,7 @@ pub use contract::{
 };
 pub use types::IcebergType;
 pub use value::{
-    AutoBool, AutoMaintainBy, Compression, CompressionCodec, FloatEncoding, ReadDedupStrategy, SeriesOrder,
+    AutoBool, AutoMaintainBy, Compression, CompressionCodec, FloatEncoding, ReadDedupStrategy, RefreshBy, SeriesOrder,
 };
 pub use version::FormatVersion;
 
@@ -118,6 +121,9 @@ pub mod property {
     /// Inline maintenance rewrites a partition whole (sorted, duplicates removed) once the table
     /// holds data newer than the partition's end by this much, or `off`.
     pub const COMPACT_COLD_AFTER: &str = "timelake.compact-cold-after";
+    /// The maintenance after one append stops refreshing rollups after this many values (rows × columns) of the table,
+    /// and later appends go on, or `off`.
+    pub const INLINE_MAINTENANCE_VALUES: &str = "timelake.inline-maintenance-values";
     /// The column holding each row's insertion time (`_ingest_ts`), set by the writer; absent for
     /// tables without one. Among rows with the same `(series…, time)` the latest insertion wins.
     pub const INGEST_TIME_COLUMN: &str = "timelake.ingest-time-column";
@@ -129,6 +135,8 @@ pub mod property {
     pub const FILTER_PUSHDOWN: &str = "timelake.filter-pushdown";
     /// The Timelake reader prunes row groups and pages with `IN` lists of more than 20 values.
     pub const IN_LIST_PRUNING: &str = "timelake.in-list-pruning";
+    /// The Timelake reader looks up the rows of the series that a query asks for before it reads other columns.
+    pub const SERIES_ROW_LOOKUP: &str = "timelake.series-row-lookup";
     /// `ORDER BY time DESC LIMIT k` reads time partitions newest first and stops early.
     pub const NEWEST_FIRST: &str = "timelake.newest-first";
     /// How the signal aggregates get readings in time order: `auto` (default), `segments` or `merge`.
@@ -143,6 +151,8 @@ pub mod property {
     pub const MEMORY_LIMIT: &str = "timelake.memory-limit";
     /// Queries at the memory limit write to temporary files instead of failing (default true).
     pub const SPILL_TO_DISK: &str = "timelake.spill-to-disk";
+    /// How many of these files a query merges at once (default 256, 0: any number).
+    pub const MAX_MERGED_SPILL_FILES: &str = "timelake.max-merged-spill-files";
     /// How long a query may run, or `off` (the default).
     pub const QUERY_TIMEOUT: &str = "timelake.query-timeout";
     /// The most time buckets a query may group by (0: no cap).
@@ -182,6 +192,9 @@ pub mod property {
     /// The sequence numbers of snapshots that rollbacks took out of the table's history
     /// ([`crate::history::RolledBack`]). Set by rollbacks and expiry.
     pub const ROLLED_BACK: &str = "timelake.rolled-back";
+    /// Which commits whose snapshots have expired changed or removed rows, as JSON
+    /// ([`crate::changed_rows::ChangedRows`]). Set by expiry.
+    pub const CHANGED_ROWS: &str = "timelake.changed-rows";
     /// `false` to stop the Timelake reader answering queries on this table from its rollups.
     pub const ROLLUP_ROUTING: &str = "timelake.rollup-routing";
     /// On a rollup: the raw table it summarises.
@@ -192,9 +205,24 @@ pub mod property {
     pub const ROLLUP_AGGREGATES: &str = "timelake.rollup-aggregates";
     /// On a rollup: the sequence number of the raw table's snapshot when the rollup was created, 0 if there was none.
     pub const ROLLUP_CREATED_AFTER: &str = "timelake.rollup-created-after";
+    /// On a rollup: `true` once an append has refreshed only a part of it. If its snapshot lacks
+    /// [`crate::summary::ROLLUP_PROGRESS`] then, a program without it has committed, and the rollup can have rows of any
+    /// version of the raw table after the one that it reflects.
+    pub const ROLLUP_IN_PARTS: &str = "timelake.rollup-in-parts";
+    /// On a rollup: the run of `CREATE` or `REFRESH MATERIALIZED ROLLUP` that computes it for the first time. Others
+    /// leave that to it until it hasn't committed for [`ROLLUP_CREATE_TIMEOUT`].
+    pub const ROLLUP_CREATING: &str = "timelake.rollup-creating";
+    /// On a rollup: the UUID of its raw table, which another table with the same name hasn't.
+    pub const ROLLUP_SOURCE_UUID: &str = "timelake.rollup-source-uuid";
     /// On a rollup: inline maintenance of the raw table refreshes the rollup once its last refresh
     /// is this old, or `off`.
     pub const ROLLUP_REFRESH_INTERVAL: &str = "timelake.rollup-refresh-interval";
+    /// Rollups: whether a refresh computes the series that changed or all of them.
+    pub const ROLLUP_REFRESH_BY: &str = "timelake.rollup-refresh-by";
+    /// Rollups: a refresh doesn't write the rows that are stored already.
+    pub const ROLLUP_SKIP_EQUAL_ROWS: &str = "timelake.rollup-skip-equal-rows";
+    /// Rollups: how long the statement that creates it can go without a commit before others take it for stopped, or `off`.
+    pub const ROLLUP_CREATE_TIMEOUT: &str = "timelake.rollup-create-timeout";
     /// How long the Timelake reader uses a table version without checking for a newer one.
     pub const VERSION_CHECK_INTERVAL: &str = "timelake.version-check-interval";
     /// How long a commit keeps trying while other writers commit first.
@@ -240,6 +268,9 @@ pub mod summary {
     /// as JSON ([`crate::rollup::RollupFieldIds`]). A commit of Timelake 0.7.0 or older, which goes by the names, loses
     /// them: it carries over the two above and nothing else.
     pub const ROLLUP_FIELD_IDS: &str = "timelake.rollup-field-ids";
+    /// On a rollup: how far the refreshes after appends have come with the next version of the raw table, as JSON
+    /// ([`crate::progress::Progress`]). Queries don't go by it, only the next refresh.
+    pub const ROLLUP_PROGRESS: &str = "timelake.rollup-progress";
     /// All commits after this sequence number, up to the snapshot, were made by a Timelake that finds columns by their
     /// field ids, or only added files. Each commit of such a Timelake carries it over; one of 0.7.0 or older, or of
     /// another program, leaves it out.

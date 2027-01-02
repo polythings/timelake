@@ -2,8 +2,11 @@
 
 import datetime as dt
 import json
+import sys
+import warnings
 from pathlib import Path
 from types import MappingProxyType
+from typing import Any, Literal
 from urllib.parse import quote, urlparse
 
 import duckdb
@@ -340,6 +343,25 @@ def test_maintain_starts_from_the_newest_version(lake: timelake.Lake, table: tim
     assert table.version > other.version
 
 
+@pytest.mark.parametrize("limit", [{"max_refresh_values": 1}, {"max_refresh_time": "0s"}])
+def test_a_refresh_goes_on_with_the_next_run(lake: timelake.Lake, table: timelake.Table, limit: dict[str, Any]) -> None:
+    table.append(readings(START + dt.timedelta(days=9)), maintain=False)
+    lake.sql(
+        "CREATE MATERIALIZED ROLLUP iot.daily AS SELECT device, time_bucket(INTERVAL '1 day', time) AS day, "
+        "max(value) AS peak FROM iot.readings GROUP BY device, day"
+    )
+    for day in range(4):
+        table.append(readings(START + dt.timedelta(days=day)), maintain=False)
+    in_steps = timelake.Lake(lake.location, storage_options={"timelake_refresh_rows": "1"})
+    first = in_steps.table("iot.readings").maintain(compact=False, **limit)
+    assert first["more_to_refresh"] is True
+    assert first["rollup_rows"] > 0
+    assert table.maintain()["more_to_refresh"] is False
+    assert lake.sql("SELECT count(*) AS n FROM iot.daily").to_pylist() == [{"n": 25}]
+    with pytest.raises(ValueError, match="soon"):
+        table.maintain(max_refresh_time="soon")
+
+
 def test_maintain_report_has_documented_keys(table: timelake.Table) -> None:
     assert set(table.maintain()) == set(timelake.MaintainReport.__annotations__)
     assert "more_to_compact" in timelake.MaintainReport.__annotations__
@@ -349,6 +371,8 @@ def test_a_deleted_index_is_reported_and_built(lake: timelake.Lake, table: timel
     """Iceberg's metadata doesn't name the last-value index and the head, so programs that clean up delete them."""
     assert table.append(readings())["index_deleted"] is False
     assert table.info()["warnings"] == []
+    # The head comes after the append has returned, and would be there again otherwise.
+    timelake.flush()
     metadata = tmp_path / "warehouse" / "iot" / "readings" / "metadata"
     for file in [*metadata.glob("lvi-*"), metadata / "timelake-head"]:
         file.unlink()
@@ -516,12 +540,13 @@ def test_rollups_from_sql(lake: timelake.Lake, table: timelake.Table) -> None:
         "SELECT device, time_bucket(INTERVAL '1 hour', time) AS hour, avg(value) AS mean, count(*) AS n "
         "FROM iot.readings GROUP BY device, hour"
     )
-    assert created.to_pylist() == [{"rollup": "iot.hourly", "rows": 4, "rows_skipped": 0}], "2 devices × 2 hours"
+    row = {"rollup": "iot.hourly", "rows": 4, "rows_skipped": 0, "more_to_refresh": False}
+    assert created.to_pylist() == [row], "2 devices × 2 hours"
     hourly = lake.sql("SELECT device, hour, mean, n FROM iot.hourly ORDER BY device, hour").to_pylist()
     expected = [(0, 30.5, 60), (0, 90.5, 60), (1, 30.5, 60), (1, 90.5, 60)]
     assert [(r["device"], r["mean"], r["n"]) for r in hourly] == expected
     rollup = lake.table("iot.hourly").info()["rollup"]
-    assert rollup == {"source": "iot.readings", "bucket": "1h", "problem": None}
+    assert rollup == {"source": "iot.readings", "bucket": "1h", "kept_before_ms": None, "problem": None}
     assert table.info()["rollup"] is None
 
     # The same query on the raw table is answered from the rollup, with the same rows.
@@ -538,6 +563,26 @@ def test_rollups_from_sql(lake: timelake.Lake, table: timelake.Table) -> None:
     assert (report["rollups_refreshed"], report["rollup_rows"], report["rollup_rows_skipped"]) == (1, 2, 0)
     assert lake.sql("DROP MATERIALIZED ROLLUP iot.hourly").num_rows == 1
     assert lake.tables() == ["iot.readings"]
+
+
+def test_a_rollup_without_data_is_named_until_it_is_filled(lake: timelake.Lake, table: timelake.Table) -> None:
+    table.append(readings())
+    create = (
+        "CREATE MATERIALIZED ROLLUP IF NOT EXISTS iot.hourly AS "
+        "SELECT time_bucket(INTERVAL '1 hour', time) AS hour, count(*) AS n FROM iot.readings GROUP BY hour"
+    )
+    assert lake.sql(f"{create} WITH NO DATA").to_pylist()[0]["more_to_refresh"] is True
+    (unfinished,) = table.maintain(rollups=False)["rollups_unfinished"]
+    assert unfinished["rollup"] == "iot.hourly"
+    assert "left to maintenance" in unfinished["reason"]
+    (warning,) = table.info()["warnings"]
+    assert warning == f"rollup iot.hourly: {unfinished['reason']}"
+    assert table.maintain()["rollups_unfinished"] == []
+    assert lake.sql(create).to_pylist()[0]["more_to_refresh"] is False
+    daily = create.replace("hourly", "daily")
+    lake.sql(f"{daily} WITH NO DATA")
+    with pytest.raises(ValueError, match="another definition"):
+        lake.sql(daily.replace("1 hour", "1 day"))
 
 
 def test_a_rollup_that_cannot_be_refreshed(lake: timelake.Lake, table: timelake.Table) -> None:
@@ -558,6 +603,7 @@ def test_a_rollup_that_cannot_be_refreshed(lake: timelake.Lake, table: timelake.
     changed = text.replace(r"\"function\":\"count", r"\"function\":\"later")
     assert changed != text
     current.write_text(changed)
+    timelake.flush()
     (metadata / "timelake-head").unlink()
 
     table = timelake.Lake(str(warehouse)).table("iot.readings")
@@ -611,6 +657,7 @@ def test_a_rollup_that_cannot_be_refreshed_after_an_unknown_outcome(tmp_path: Pa
     changed = text.replace(r"\"function\":\"count", r"\"function\":\"later")
     assert changed != text
     current.write_text(changed)
+    timelake.flush()
     (rollup / "timelake-head").unlink()
     with pytest.raises(timelake.RollupError, match=r"iot\.hourly was not refreshed") as raised:
         table.maintain()
@@ -673,3 +720,97 @@ def test_cache_stats(tmp_path: Path, table: timelake.Table) -> None:
     assert stats["misses"] > 0
     assert stats["memory_hits"] > 0
     assert timelake.Lake(str(tmp_path / "other")).cache_stats() is None, "off on local disk"
+
+
+def hint_of(table: timelake.Table) -> Path:
+    return Path(urlparse(table.location).path) / "metadata" / "version-hint.text"
+
+
+def test_flush(table: timelake.Table) -> None:
+    table.append(readings())
+    assert timelake.flush() == {"complete": True, "unfinished": [], "failed": {}}
+    assert hint_of(table).read_text() == str(table.version)
+    assert timelake.flush(timeout=5)["complete"]
+    for timeout in (-1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="timeout"):
+            timelake.flush(timeout=timeout)
+
+
+def test_flush_reports_a_write_that_failed(table: timelake.Table) -> None:
+    """The commit is safe, and the next one writes the hint again."""
+    timelake.flush()
+    hint = hint_of(table)
+    hint.unlink()
+    (hint / "in the way").mkdir(parents=True)
+    assert table.append(readings())["rows"] == 300
+    report = timelake.flush()
+    assert (report["complete"], report["unfinished"]) == (False, [])
+    assert [uri.endswith("version-hint.text") for uri in report["failed"]] == [True], report
+    (hint / "in the way").rmdir()
+    hint.rmdir()
+    table.append(readings(minutes=1))
+    assert timelake.flush()["complete"]
+
+
+def test_a_commit_whose_hint_failed_warns_and_does_not_raise(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its rows are there: a program that saw an error and appended them again would double them."""
+    lake = timelake.Lake(str(tmp_path / "waits"), storage_options={"timelake_background_writes": "off"})
+    table = lake.create_table("iot.readings", SCHEMA, time_column="time", series_key=["device"], dedup=False)
+    hint = hint_of(table)
+    hint.unlink()
+    (hint / "in the way").mkdir(parents=True)
+    with pytest.warns(UserWarning, match=r"the commit is done, but .*version-hint\.text"):
+        assert table.append(readings())["rows"] == 300
+    raised: list[object] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda caught: raised.append(caught.exc_value))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert table.append(readings())["rows"] == 300
+    assert [type(error) for error in raised] == [UserWarning]
+    assert lake.sql("SELECT count(*) AS n FROM iot.readings").to_pylist() == [{"n": 600}]
+
+
+def test_commits_can_wait_for_their_hint(tmp_path: Path) -> None:
+    lake = timelake.Lake(str(tmp_path / "waits"), storage_options={"timelake_background_writes": "off"})
+    table = lake.create_table("iot.readings", SCHEMA, time_column="time", series_key=["device"])
+    for minutes in range(1, 6):
+        table.append(readings(minutes=minutes), maintain=False)
+        assert hint_of(table).read_text() == str(table.version)
+    with pytest.raises(ValueError, match="timelake_background_writes must be on or off"):
+        timelake.Lake(str(tmp_path / "other"), storage_options={"timelake_background_writes": "no"})
+
+
+@pytest.mark.parametrize(("on_conflict", "value"), [("existing", 0.0), ("loaded", -1.0)])
+def test_a_load_is_published_at_once(
+    lake: timelake.Lake, on_conflict: Literal["existing", "loaded"], value: float
+) -> None:
+    table = lake.create_table("iot.history", SCHEMA, time_column="time", series_key=["device"])
+    rows = readings()
+    values = pa.array([-1.0] * len(rows), rows.schema.field("value").type)
+    corrected = rows.set_column(rows.schema.get_field_index("value"), "value", values)
+    first = rows.slice(0, 1).set_column(rows.schema.get_field_index("value"), "value", pa.array([0.0], values.type))
+    table.append(first)
+    load = table.load("history", on_conflict)
+    assert load.add("0", corrected.slice(0, 200))["rows"] == 200
+    assert load.add("1", corrected.slice(200))["rows"] == len(rows) - 200
+    assert load.add("1", corrected.slice(200))["duplicate"]
+    assert load.parts() == ["0", "1"]
+    assert [(entry["id"], entry["rows"]) for entry in table.loads()] == [("history", len(rows))]
+    count = "SELECT count(*) AS n, max(value) AS t FROM iot.history"
+    assert lake.sql(count).to_pylist() == [{"n": 1, "t": 0.0}]
+    published = load.publish()
+    assert published["rows_left_out"] == (1 if on_conflict == "existing" else 0)
+    assert lake.sql(count).to_pylist() == [{"n": len(rows), "t": value}]
+    assert table.loads() == []
+    assert table.load("history").published
+
+
+def test_a_load_that_nobody_ends_is_discarded(table: timelake.Table) -> None:
+    load = table.load("abandoned")
+    load.add("0", readings())
+    assert table.discard_loads("1h") == []
+    assert [entry["id"] for entry in table.discard_loads("0s")] == ["abandoned"]
+    with pytest.raises(timelake.ConflictError, match="lacks 1 of the parts"):
+        load.publish()
+    with pytest.raises(ValueError, match="on-conflict"):
+        table.load("x", "newest")  # ty: ignore[invalid-argument-type]

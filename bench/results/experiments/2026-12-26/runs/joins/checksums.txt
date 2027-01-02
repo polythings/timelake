@@ -1,0 +1,6 @@
+sha256 of the Python package's library in each comparison with DuckDB (debug builds):
+ba32cce8fbf9f2c4d3c793d2eef50e019d301c3fce1a8c43032df9e6e4f2702a  first set, without the rules
+b84b8214ca29f86620246136558236d801bf21c1ec7fc61b33e14cb856b52dc0  first set, first version of the rules
+c72008a544ef77711bea777f0519f337de108d11af3b5a6886ddc4789c621708  second set, first version of the rules
+93236202d09fc26b13b78be29db88792cec84975d3b8612813a20c87a3fb7259  second set, the rules as they are
+The programs that compared with nested loops, and those of plain DataFusion 55.3.0 and 56.0.0, weren't kept. Each of the latter prints its version.

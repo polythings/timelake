@@ -53,6 +53,14 @@ enum Harm {
     Stands(Duration),
 }
 
+/// How a process has lost its way to the stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CutOff {
+    Entirely,
+    /// Only the shards can't be read, as with a role that has lost a part of its rights.
+    FromShards,
+}
+
 /// What a process does, one step after the other: each call to something outside is one step before it
 /// has an effect, and one before its answer is there.
 #[derive(Debug, Default)]
@@ -62,6 +70,8 @@ struct Steps {
     harms: Mutex<Vec<(usize, Harm)>>,
     until: Mutex<Option<Instant>>,
     ended: AtomicBool,
+    /// Which calls to the stream this process alone gets no answer to.
+    cut_off: Mutex<Option<CutOff>>,
     /// Whether a batch is between the last look at the files and the table, and whether the process stood still
     /// at such a moment.
     before_the_table: AtomicBool,
@@ -231,8 +241,22 @@ struct Way {
 
 impl Way {
     async fn call<T>(&self, call: impl FnOnce(&FakeStream) -> Result<T, Problem> + Send) -> Result<T, Problem> {
+        self.call_unless(&[CutOff::Entirely], call).await
+    }
+
+    /// A call to a shard.
+    async fn ask<T>(&self, call: impl FnOnce(&FakeStream) -> Result<T, Problem> + Send) -> Result<T, Problem> {
+        self.call_unless(&[CutOff::Entirely, CutOff::FromShards], call).await
+    }
+
+    async fn call_unless<T>(
+        &self,
+        cut_off: &[CutOff],
+        call: impl FnOnce(&FakeStream) -> Result<T, Problem> + Send,
+    ) -> Result<T, Problem> {
         self.steps.step().await;
-        let answer = call(&self.stream);
+        let is_cut_off = self.steps.cut_off.lock().unwrap().is_some_and(|now| cut_off.contains(&now));
+        let answer = if is_cut_off { Err(Problem::Other("no way there".into())) } else { call(&self.stream) };
         self.steps.step().await;
         answer
     }
@@ -249,15 +273,15 @@ impl Stream for Way {
     }
 
     async fn pointer(&self, shard: &str, from: &From) -> Result<String, Problem> {
-        self.call(|stream| stream.pointer(shard, from)).await
+        self.ask(|stream| stream.pointer(shard, from)).await
     }
 
     async fn read(&self, pointer: &str) -> Result<Read, Problem> {
-        self.call(|stream| stream.read(pointer)).await
+        self.ask(|stream| stream.read(pointer)).await
     }
 
     async fn has(&self, shard: &str, sequence_number: &str) -> Result<bool, Problem> {
-        self.call(|stream| stream.has(shard, sequence_number)).await
+        self.ask(|stream| stream.has(shard, sequence_number)).await
     }
 }
 
@@ -383,6 +407,13 @@ impl Table {
         self.known.lock().unwrap().push((id.into(), Instant::now()));
     }
 
+    /// Waits until it can be reached.
+    async fn is_there(&self) {
+        while self.is_away.load(Ordering::Relaxed) {
+            tokio::time::sleep(SECOND).await;
+        }
+    }
+
     fn knows(&self, id: &str) -> bool {
         let mut known = self.known.lock().unwrap();
         known.retain(|(_, since)| since.elapsed() < REMEMBERED);
@@ -412,9 +443,7 @@ impl Output for Writer {
         let (steps, table) = (self.steps.clone(), self.table.clone());
         async move {
             steps.step().await;
-            while table.is_away.load(Ordering::Relaxed) {
-                tokio::time::sleep(SECOND).await;
-            }
+            table.is_there().await;
             let last = table.last();
             steps.step().await;
             last
@@ -432,6 +461,7 @@ impl Output for Writer {
         }
         let (steps, table, name) = (self.steps.clone(), self.table.clone(), id.clone());
         let job = async move {
+            table.is_there().await;
             loop {
                 match claim.holds().await {
                     Ok(true) => break,
@@ -1458,7 +1488,8 @@ async fn a_shard_that_can_not_be_read_is_named() {
 /// to say.
 #[tokio::test(start_paused = true)]
 async fn a_reader_that_gets_nowhere_says_so() {
-    let world = World::new(2, Duration::from_hours(24), 1);
+    // It would let another one try otherwise.
+    let world = World { takeover_after: None, ..World::new(2, Duration::from_hours(24), 1) };
     let process = world.process(&[], None, 0.0);
     let stalled = || process.status.lock().stalled;
     world.put("a");
@@ -1519,6 +1550,95 @@ async fn the_next_process_goes_on_soon_after_a_stop() {
     }
     assert!(stopped.elapsed() <= TAKEOVER / 3 + SECOND, "{:?}", stopped.elapsed());
     world.stop(vec![second]).await;
+}
+
+/// A process that has lost its way to the stream lets another one read, and goes on itself once it can.
+#[tokio::test(start_paused = true)]
+async fn a_process_that_is_cut_off_gives_up_its_place() {
+    for how in [CutOff::Entirely, CutOff::FromShards] {
+        let world = World::new(3, Duration::from_hours(24), 1);
+        let first = world.process(&[], None, 0.0);
+        let put = || (0..20).for_each(|n| world.put(&format!("key-{n}")));
+        put();
+        world.settle().await;
+        let second = world.process(&[], None, 0.0);
+        let reads = |process: &Running| process.status.lock().reads;
+        // An outage that is shorter than that changes nothing.
+        *first.steps.cut_off.lock().unwrap() = Some(how);
+        put();
+        tokio::time::sleep(Duration::from_secs(25)).await;
+        *first.steps.cut_off.lock().unwrap() = None;
+        tokio::time::sleep(4 * TAKEOVER).await;
+        assert_eq!((reads(&first), reads(&second), world.missing()), (true, false, vec![]), "{how:?}");
+
+        *first.steps.cut_off.lock().unwrap() = Some(how);
+        put();
+        let since = Instant::now();
+        world.settle().await;
+        // The last call that fails can come up to 30 s later than that, as long as it waits between two.
+        let limit = TAKEOVER + 30 * SECOND + TAKEOVER / 3 + 15 * SECOND;
+        assert!(since.elapsed() < limit, "{how:?}: {:?}", since.elapsed());
+        assert_eq!((reads(&first), reads(&second)), (false, true), "{how:?}");
+
+        // It is there again for when the other one ends.
+        tokio::time::sleep(4 * TAKEOVER).await;
+        *first.steps.cut_off.lock().unwrap() = None;
+        *second.steps.cut_off.lock().unwrap() = Some(how);
+        put();
+        world.settle().await;
+        assert_eq!((reads(&first), reads(&second)), (true, false), "{how:?}");
+        world.stop(vec![first, second]).await;
+        world.check();
+    }
+}
+
+/// It first finishes the batch that is on its way to the table.
+#[tokio::test(start_paused = true)]
+async fn a_process_that_is_cut_off_keeps_its_place_for_a_batch() {
+    let world = World::new(2, Duration::from_hours(24), 1);
+    let first = world.process(&[], None, 0.0);
+    world.put("a");
+    world.settle().await;
+    let second = world.process(&[], None, 0.0);
+    world.table.is_away.store(true, Ordering::Relaxed);
+    world.put("b");
+    tokio::time::sleep(20 * SECOND).await;
+    assert!(!world.newest().await.unwrap()["state"]["batch"].is_null());
+    *first.steps.cut_off.lock().unwrap() = Some(CutOff::Entirely);
+    tokio::time::sleep(4 * TAKEOVER).await;
+    let reads = |process: &Running| process.status.lock().reads;
+    assert_eq!((reads(&first), reads(&second)), (true, false));
+    world.table.is_away.store(false, Ordering::Relaxed);
+    world.put("c");
+    world.settle().await;
+    assert_eq!((reads(&first), reads(&second)), (false, true));
+    world.stop(vec![first, second]).await;
+    assert_eq!(world.check(), 0);
+}
+
+/// Without another process, one that was cut off goes on soon after it finds the way. Until then, it says what is
+/// wrong.
+#[tokio::test(start_paused = true)]
+async fn a_process_that_was_cut_off_goes_on_by_itself() {
+    let world = World::new(2, Duration::from_hours(24), 1);
+    let process = world.process(&[], None, 0.0);
+    for how in [CutOff::Entirely, CutOff::FromShards] {
+        *process.steps.cut_off.lock().unwrap() = Some(how);
+        world.put("a");
+        let failing = || process.status.lock().failing.clone();
+        tokio::time::sleep(Duration::from_mins(2)).await;
+        for second in 0..1_200 {
+            assert!(failing().is_some(), "{how:?}, {second}");
+            tokio::time::sleep(SECOND).await;
+        }
+        *process.steps.cut_off.lock().unwrap() = None;
+        let since = Instant::now();
+        world.settle().await;
+        assert!(since.elapsed() < Duration::from_mins(1), "{how:?}: {:?}", since.elapsed());
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        assert_eq!(failing(), None, "{how:?}");
+    }
+    world.stop(vec![process]).await;
 }
 
 /// What the documentation says about the cost of the files, for a stream in which something arrives all the time: a
@@ -1583,6 +1703,23 @@ enum With {
     /// The stream is deleted and created again, some calls are denied for a while, and there are times in which nobody
     /// reads.
     Replacements,
+    /// Processes lose their way to the stream, each for itself, and can find it again.
+    CutOffs,
+}
+
+/// What befalls a process, and at which steps.
+fn harms(random: &mut StdRng) -> Vec<(usize, Harm)> {
+    let mut harms = vec![];
+    for _ in 0..random.random_range(0..3) {
+        let harm = match random.random_range(0..4) {
+            0 => Harm::Ends,
+            1 => Harm::Stands(Duration::from_secs(random.random_range(1..40))),
+            2 => Harm::Stands(Duration::from_secs(random.random_range(30..200))),
+            _ => Harm::Stands(2 * REMEMBERED),
+        };
+        harms.push((random.random_range(0..600), harm));
+    }
+    harms
 }
 
 /// Some minutes of up to four processes that come and go, with everything that can go wrong on the way.
@@ -1626,16 +1763,7 @@ async fn history(seed: u64, with: With) {
         }
         match random.random_range(0..10) {
             0 | 1 if processes.len() < 4 => {
-                let mut harms = vec![];
-                for _ in 0..random.random_range(0..3) {
-                    let harm = match random.random_range(0..4) {
-                        0 => Harm::Ends,
-                        1 => Harm::Stands(Duration::from_secs(random.random_range(1..40))),
-                        2 => Harm::Stands(Duration::from_secs(random.random_range(30..200))),
-                        _ => Harm::Stands(2 * REMEMBERED),
-                    };
-                    harms.push((random.random_range(0..600), harm));
-                }
+                let harms = harms(&mut random);
                 let process = world.process(&harms, Some(StdRng::seed_from_u64(random.random())), store_fails);
                 processes.push(process);
             }
@@ -1661,9 +1789,15 @@ async fn history(seed: u64, with: With) {
             _ => {}
         }
         match with {
-            With::Nothing => {}
+            With::Nothing | With::CutOffs => {}
             With::Changes => world.change(&mut changes, &mut processes).await,
             With::Replacements => world.replace(&mut changes, &mut processes).await,
+        }
+        if with == With::CutOffs
+            && let Some(process) = processes.choose(&mut changes)
+        {
+            let how = [None, None, Some(CutOff::Entirely), Some(CutOff::FromShards)].choose(&mut changes).unwrap();
+            *process.steps.cut_off.lock().unwrap() = *how;
         }
         tokio::time::sleep(Duration::from_millis(random.random_range(100..15_000))).await;
     }
@@ -1730,5 +1864,13 @@ async fn whatever_the_stream_deletes_is_reported_and_the_rest_is_stored() {
     for seed in histories(&TAUGHT_BY_CHANGES) {
         println!("history {seed} with changes");
         history(seed, With::Changes).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn whatever_a_process_can_not_reach_another_one_reads() {
+    for seed in histories(&[]) {
+        println!("history {seed} with cut-offs");
+        history(seed, With::CutOffs).await;
     }
 }

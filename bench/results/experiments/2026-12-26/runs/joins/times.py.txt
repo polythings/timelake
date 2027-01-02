@@ -1,0 +1,32 @@
+"""Time to plan queries (EXPLAIN), in ms: the median of rounds, and the least."""
+import sys, time, numpy as np, tempfile, statistics as st, pyarrow as pa, timelake
+with tempfile.TemporaryDirectory() as d:
+    lake = timelake.Lake(d)
+    t = pa.table({"k": [1, 2], "v": [1, 2]})
+    for i in range(12): lake.create_table(f"x.t{i}", t.schema).append(t)
+    chain = lambda n: "SELECT count(*) FROM x.t0 t0 " + " ".join(f"JOIN x.t{i} t{i} ON t{i}.k = t{i-1}.k" for i in range(1, n))
+    queries = {"no join": "SELECT k, sum(v) FROM x.t0 GROUP BY k", "2 tables": chain(2), "4 tables": chain(4), "12 tables": chain(12),
+               "group by 3": "SELECT k, v, k + v AS s, count(*), sum(v), min(v), max(v) FROM x.t0 GROUP BY 1, 2, 3",
+               "union of 4": " UNION ALL ".join(f"SELECT k, v FROM x.t{i} WHERE k = 1" for i in range(4)),
+               "grouped joins": "SELECT a.k, a.s, b.s FROM (SELECT k, sum(v) AS s FROM x.t0 GROUP BY k) a JOIN (SELECT k, sum(v) AS s FROM x.t1 GROUP BY k) b ON a.k = b.k WHERE a.k IN (SELECT k FROM x.t2)", "key of 3 tables": "SELECT count(*) FROM x.t0 t0 JOIN x.t1 t1 ON t1.k = t0.k JOIN x.t2 t2 ON t2.k = t0.k AND t2.v = t0.v + t1.v"}
+    for name, sql in queries.items():
+        times = []
+        for _ in range(400):
+            a = time.perf_counter(); lake.sql("EXPLAIN " + sql); times.append((time.perf_counter() - a) * 1000)
+        print(sys.argv[1], f"{name:16} {st.median(times):.3f} {min(times):.3f}", flush=True)
+
+with tempfile.TemporaryDirectory() as d:
+    lake = timelake.Lake(d); n = 5_000_000
+    T = {"readings": pa.table({"id": np.arange(n), "machine": np.arange(n) // 5000, "value": np.random.default_rng(1).random(n)}),
+         "machines": pa.table({"id": np.arange(1000), "site": np.arange(1000) // 10}), "sites": pa.table({"id": np.arange(100), "area": np.arange(100) // 50}),
+         "picked": pa.table({"id": np.arange(0, n, n // 50)})}
+    for name, t in T.items(): lake.create_table(f"x.{name}", t.schema).append(t)
+    J = "x.readings r JOIN x.machines m ON m.id = r.machine JOIN x.sites s ON s.id = m.site"
+    for name, sql in {"lookup, one site": f"SELECT s.area, avg(r.value) FROM {J} WHERE s.id = 7 GROUP BY 1", "lookup, all": f"SELECT s.area, avg(r.value) FROM {J} GROUP BY 1",
+                      "semi, same name": "SELECT r.machine, r.value FROM x.readings r WHERE r.machine IN (SELECT id FROM x.machines WHERE site = 7)",
+                      "grouped, joined": "SELECT m.id, m.site, r.a FROM (SELECT machine, avg(value) AS a FROM x.readings GROUP BY machine) r JOIN x.machines m ON m.id = r.machine WHERE m.site = 7",
+                      "union, joined": "SELECT m.id, r.value FROM (SELECT machine, value FROM x.readings WHERE value > 0.5 UNION ALL SELECT machine, value FROM x.readings WHERE value < 0.1) r JOIN x.machines m ON m.id = r.machine WHERE m.site = 7", "both ids": f"SELECT m.id, r.id, s.id, r.value FROM {J} WHERE s.id = 7", "both ids, picked": "SELECT m.id AS a, r.id AS b, p.id AS c, r.value FROM x.machines m JOIN (x.readings r JOIN x.picked p ON r.id = p.id) ON r.machine = m.id"}.items():
+        times = []
+        for _ in range(30):
+            a = time.perf_counter(); rows = pa.table(lake.sql(sql)).num_rows; times.append((time.perf_counter() - a) * 1000)
+        print(sys.argv[1], f"{name:16} {st.median(times):.1f} {min(times):.1f} rows {rows}", flush=True)

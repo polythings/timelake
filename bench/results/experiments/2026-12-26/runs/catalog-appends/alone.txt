@@ -1,0 +1,32 @@
+1 clients, 1 catalogs --rebase-appends none, beside them: 
+  appends: 93, p50 471 ms, p90 501 ms, max 685 ms, 2.0 a second, each row once
+  answers: {'200': 93}, version 94
+2 clients, 1 catalogs --rebase-appends none, beside them: 
+  appends: 89, p50 489 ms, p90 2437 ms, max 9258 ms, 1.9 a second, each row once
+  answers: {'200': 89, '409': 62, 'gave up': 1}, version 90
+8 clients, 1 catalogs --rebase-appends none, beside them: 
+  appends: 102, p50 2618 ms, p90 7713 ms, max 17875 ms, 2.0 a second, each row once
+  answers: {'200': 102, '409': 403, 'gave up': 37}, version 103
+16 clients, 1 catalogs --rebase-appends none, beside them: 
+  appends: 107, p50 5854 ms, p90 16025 ms, max 29978 ms, 2.0 a second, each row once
+  answers: {'409': 805, '200': 107, 'gave up': 113}, version 108
+1 clients, 1 catalogs , beside them: 
+  appends: 99, p50 451 ms, p90 469 ms, max 585 ms, 2.2 a second, each row once
+  answers: {'200': 99}, version 100
+2 clients, 1 catalogs , beside them: 
+  appends: 187, p50 472 ms, p90 539 ms, max 614 ms, 4.1 a second, each row once
+  answers: {'200': 187}, version 188
+8 clients, 1 catalogs , beside them: 
+  appends: 572, p50 631 ms, p90 785 ms, max 925 ms, 12.5 a second, each row once
+  answers: {'200': 572}, version 408
+16 clients, 1 catalogs , beside them: 
+  appends: 1000, p50 743 ms, p90 918 ms, max 1190 ms, 21.7 a second, each row once
+  answers: {'200': 1000}, version 382
+16 clients, 2 catalogs , beside them: 
+  appends: 774, p50 792 ms, p90 1103 ms, max 10457 ms, 16.9 a second, each row once
+  answers: {'200': 774}, version 248
+16 clients, 2 catalogs , beside them: maintain, writer
+  appends: 549, p50 982 ms, p90 2032 ms, max 12186 ms, 12.1 a second, each row once
+  answers: {'200': 549}, version 239
+  maintain: 6, p50 2908 ms, p90 3587 ms, max 3587 ms, {'done': 6}
+  writer: 63, p50 173 ms, p90 2965 ms, max 3373 ms, {'done': 63}

@@ -190,3 +190,50 @@ async fn refuses_a_table_of_a_newer_format() {
     };
     assert!(wrote.unwrap_err().to_string().contains("9.0.0"));
 }
+
+/// A rollup of an earlier release has no distributions: queries for them read the raw rows. One with them can be created
+/// beside it, and both take late rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn distributions_beside_the_rollup_of_every_release() {
+    for f in releases() {
+        let table = f.lake.table("iot.readings").await.unwrap();
+        if table.contract().rollups.is_empty() {
+            continue;
+        }
+        let of = |filter: &str| {
+            format!(
+                "SELECT device_id, time_bucket(INTERVAL '1 day', time) AS bucket, distribution(temp) AS d,
+                 time_weighted_distribution(time, temp) AS held FROM iot.readings {filter} GROUP BY device_id, bucket"
+            )
+        };
+        let (s, raw) = (session(f.lake.clone()), session(f.lake.clone()));
+        rows(&raw, "SET timelake.rollup_routing = false").await;
+        let same = async |when: &str, up_to_date: bool| {
+            let rollup = json(&rows(&s, "SELECT * FROM iot.with_distributions ORDER BY device_id, bucket").await);
+            let sorted = format!("{} ORDER BY device_id, bucket", of(""));
+            let want = json(&rows(&raw, &sorted).await);
+            assert_eq!(json(&rows(&s, &sorted).await), want, "{} {when}", f.version);
+            if !up_to_date {
+                return;
+            }
+            // The rollup has its columns in another order.
+            let by_name = |rows: Value| -> Vec<Vec<Value>> {
+                let names = ["device_id", "bucket", "d", "held"];
+                rows.as_array().unwrap().iter().map(|row| names.map(|n| row[n].clone()).to_vec()).collect()
+            };
+            assert_eq!(by_name(rollup), by_name(want), "{} {when}", f.version);
+        };
+        rows(&s, &format!("CREATE MATERIALIZED ROLLUP iot.with_distributions AS {}", of(""))).await;
+        same("created", true).await;
+        check(&f, "beside a rollup with distributions").await;
+        let table = f.lake.table("iot.readings").await.unwrap();
+        table.append(&[reading(&table.schema())], AppendOptions::default()).await.unwrap();
+        same("after a new reading", false).await;
+        rows(&s, "REFRESH MATERIALIZED ROLLUP iot.with_distributions").await;
+        same("refreshed", true).await;
+        let table = f.lake.table("iot.readings").await.unwrap();
+        table.maintain(MaintainOptions::default()).await.unwrap();
+        same("maintained", true).await;
+        timelake::flush().await;
+    }
+}

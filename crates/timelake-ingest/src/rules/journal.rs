@@ -25,9 +25,10 @@ use timelake::arrow::error::ArrowError;
 use timelake::arrow::ipc::reader::StreamReader;
 use timelake::arrow::ipc::writer::StreamWriter;
 use timelake_format::layout::ingest_dir;
+use tokio::sync::OwnedMutexGuard;
 
 use super::events::batch_id;
-use super::state::State;
+use super::state::{State, Whole};
 use crate::destination::AppendError;
 use crate::numbered::{Numbered, Version, number};
 use crate::stats::{Counters, add};
@@ -45,6 +46,17 @@ pub(super) trait EventLog: std::fmt::Debug + Send + Sync {
     async fn append(&self, id: &str, rows: &[RecordBatch]) -> Result<bool, AppendError>;
 }
 
+/// For whoever only reads.
+#[derive(Debug)]
+struct NoLog;
+
+#[async_trait]
+impl EventLog for NoLog {
+    async fn append(&self, _: &str, _: &[RecordBatch]) -> Result<bool, AppendError> {
+        Ok(false)
+    }
+}
+
 /// The state of one part, and the file it was read from or written to.
 #[derive(Debug, Default)]
 pub(super) struct Known {
@@ -52,6 +64,13 @@ pub(super) struct Known {
     version: Version,
     /// The events stored with it, unless they are known to be in their table.
     events: Vec<RecordBatch>,
+}
+
+impl Known {
+    /// The number of the state's file, or 0 if there is none.
+    pub(super) fn number(&self) -> u64 {
+        self.version.number()
+    }
 }
 
 /// A file with rows that a rule has to look at again.
@@ -73,6 +92,12 @@ pub(super) struct Journal {
     counters: Arc<Counters>,
     /// What this process has read or written last, by part. It counts only as long as it is the newest.
     known: Mutex<HashMap<String, Known>>,
+    /// The state of each part whose events this process has written to their table last. If the state itself is
+    /// forgotten, as after an error, it is read again, and these events aren't written once more: nobody knows whether
+    /// their table is still the same one.
+    told: Mutex<HashMap<String, Version>>,
+    /// See [`Self::hold`].
+    held: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl Journal {
@@ -84,7 +109,16 @@ impl Journal {
         log: Arc<dyn EventLog>,
         counters: Arc<Counters>,
     ) -> Self {
-        Self { objects, folder, table, log, counters, known: Mutex::default() }
+        Self {
+            objects,
+            folder,
+            table,
+            log,
+            counters,
+            known: Mutex::default(),
+            told: Mutex::default(),
+            held: Mutex::default(),
+        }
     }
 
     /// The states of `pipeline` for `table`, in `<table>/ingest/<pipeline>/rules/<table id>`. With the id, a
@@ -106,19 +140,45 @@ impl Journal {
         self.table == table.metadata().uuid().to_string()
     }
 
+    /// What the states of all parts have that isn't about a series, without doing anything with their events.
+    pub(super) async fn wholes(table: &Table, pipeline: &str) -> Result<Vec<Whole>, AppendError> {
+        let journal = Self::of(table, pipeline, Arc::new(NoLog), Arc::default())?;
+        let mut wholes = vec![];
+        for part in journal.parts().await?.into_keys() {
+            wholes.push(journal.newest(&part).await?.state.whole);
+        }
+        Ok(wholes)
+    }
+
     fn files(&self, part: &str) -> Numbered {
         Numbered::new(self.objects.clone(), self.folder.clone().join(part), EXTENSION)
+    }
+
+    /// Whoever works on the state of `part` holds it, from [`Self::read`] until it is kept or written, and others of this
+    /// process wait. Without that, they would find nothing in the memory meanwhile. They would read the file again, and
+    /// append its events once more, though these are in their table already.
+    pub(super) async fn hold(&self, part: &str) -> OwnedMutexGuard<()> {
+        let one = {
+            let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+            held.retain(|_, one| Arc::strong_count(one) > 1);
+            held.entry(part.into()).or_default().clone()
+        };
+        one.lock_owned().await
     }
 
     /// The newest state of `part`, whoever stored it. Its events are in their table then.
     pub(super) async fn read(&self, part: &str) -> Result<Known, AppendError> {
         let mut known = self.newest(part).await?;
+        if self.told().get(part).is_some_and(|told| told.is(&known.version)) {
+            known.events.clear();
+        }
         if !known.events.is_empty() {
             let rows = known.events.iter().map(RecordBatch::num_rows).sum();
             let id = batch_id(&known.events).map_err(timelake::Error::from)?;
             if self.log.append(&id, &known.events).await? {
                 add(&self.counters.events, rows);
             }
+            self.told().insert(part.into(), known.version.clone());
             known.events.clear();
         }
         Ok(known)
@@ -155,7 +215,7 @@ impl Journal {
 
     /// The number of the state of `part` that this process has read or written last, or 0.
     pub(super) fn number(&self, part: &str) -> u64 {
-        self.known().get(part).map_or(0, |known| known.version.number())
+        self.known().get(part).map_or(0, Known::number)
     }
 
     /// Gives back the memory of the state of `part`.
@@ -203,6 +263,7 @@ impl Journal {
 
     /// Writes the events of the newest state of `part` to their table, if they aren't there yet.
     pub(super) async fn publish(&self, part: &str) -> Result<(), AppendError> {
+        let _held = self.hold(part).await;
         let known = self.read(part).await?;
         self.keep(part, known);
         Ok(())
@@ -241,12 +302,21 @@ impl Journal {
     }
 
     /// Spares the next [`Self::read`] the file.
-    pub(super) fn keep(&self, part: &str, known: Known) {
-        self.known().insert(part.into(), known);
+    ///
+    /// Not if another look has gone on from it meanwhile.
+    pub(super) fn keep(&self, part: &str, new: Known) {
+        let mut known = self.known();
+        if known.get(part).is_none_or(|known| known.number() <= new.number()) {
+            known.insert(part.into(), new);
+        }
     }
 
     fn known(&self) -> MutexGuard<'_, HashMap<String, Known>> {
         self.known.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn told(&self) -> MutexGuard<'_, HashMap<String, Version>> {
+        self.told.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -310,6 +380,25 @@ mod tests {
         known.state.series.insert(series.into(), Series::default());
         let count = known.state.series.len();
         journal.write("one", known, event(series)).await.unwrap().then_some(count)
+    }
+
+    /// Whoever takes the state and doesn't put it back, as after an error or if nobody waits for them any more, costs one
+    /// more read. The events aren't written again, not even if their table is another one by now, which has none.
+    #[tokio::test]
+    async fn a_state_that_was_taken_and_lost_does_not_write_its_events_again() {
+        let (shared, log) = (Arc::new(InMemory::new()), Arc::new(Log::default()));
+        let journal = journal(&shared, "t", &log);
+        assert_eq!(add_series(&journal, "a").await, Some(1));
+        journal.publish("one").await.unwrap();
+        assert_eq!(std::mem::take(&mut *log.0.lock().unwrap()).len(), 1);
+        for _ in 0..2 {
+            assert_eq!(journal.read("one").await.unwrap().state.series.len(), 1);
+            assert_eq!(*log.0.lock().unwrap(), [""; 0]);
+        }
+        // Those of the next state are written.
+        assert_eq!(add_series(&journal, "b").await, Some(2));
+        drop(journal.read("one").await.unwrap());
+        assert_eq!(*log.0.lock().unwrap(), [batch_id(&event("b")).unwrap()]);
     }
 
     /// Of two processes with the same part, the one that comes second starts again from what the first

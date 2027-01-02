@@ -2,6 +2,7 @@
 //! its own, and settled in the order they came.
 
 use bytes::Bytes;
+use chrono::Utc;
 use futures::future::BoxFuture;
 use futures::stream::FuturesOrdered;
 use futures::{FutureExt, StreamExt, future};
@@ -68,14 +69,15 @@ impl<A: Send + 'static> Relay<A> {
         let (acks, messages) = (std::mem::take(&mut self.acks), std::mem::take(&mut self.messages));
         self.bytes = 0;
         self.waiting += acks.len();
-        let receipt = if messages.is_empty() {
-            None
-        } else {
-            Some(self.input.push_when_ready(messages.into_iter().collect::<Batch>()).await?)
-        };
-        self.pushed.push_back(match receipt.filter(|_| self.ack == Ack::Committed) {
-            Some(receipt) => async move { (acks, receipt.committed().await.map(drop)) }.boxed(),
-            None => future::ready((acks, Ok(()))).boxed(),
+        let stored = if messages.is_empty() { None } else { Some(store(self.input.clone(), messages).await?) };
+        self.pushed.push_back(match (stored, self.ack) {
+            (Some(stored), Ack::Committed) => stored.map(|stored| (acks, stored)).boxed(),
+            (Some(stored), Ack::Received) => {
+                // The broker won't send them again, so this goes on after a connection that ends.
+                tokio::spawn(stored);
+                future::ready((acks, Ok(()))).boxed()
+            }
+            (None, _) => future::ready((acks, Ok(()))).boxed(),
         });
         Ok(())
     }
@@ -97,6 +99,32 @@ impl<A: Send + 'static> Relay<A> {
     pub(crate) fn forget(&mut self) {
         *self = Self::new(self.input.clone(), self.ack);
     }
+}
+
+/// Hands `messages` to the pipeline, and returns what ends once they are in the table. If the table was changed and they
+/// don't fit it any more, they are handed over again, to be read by the new schema. They still count as inserted when
+/// they were the first time, so that a later message that is in the table by then isn't replaced by an earlier one.
+async fn store(
+    input: Input,
+    mut messages: Vec<Message>,
+) -> Result<impl Future<Output = Result<(), WaitError>> + Send + use<>, PushError> {
+    let now = Utc::now().timestamp_micros();
+    let mut receipt = input.push_when_ready(messages.iter().cloned().collect::<Batch>()).await?;
+    Ok(async move {
+        loop {
+            match receipt.committed().await {
+                Err(WaitError::SchemaChanged) => {}
+                done => return done.map(drop),
+            }
+            for message in &mut messages {
+                message.inserted.get_or_insert(now);
+            }
+            let again = input.push_when_ready(messages.iter().cloned().collect::<Batch>()).await;
+            receipt = again.map_err(|_| WaitError::Stopped)?;
+            // Whoever waits for a commit asked for one before, and a broker may send nothing until then.
+            input.commit_soon();
+        }
+    })
 }
 
 /// `message` with only its start, to be a dead letter in a batch of at most `limit` bytes.

@@ -1,0 +1,224 @@
+"""What a stopped CREATE MATERIALIZED ROLLUP costs. Arguments: two builds of `timelake`, and a folder."""
+
+import hashlib
+import json
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+SERIES, DAYS = 2000, 90
+START = datetime(2026, 9, 1)
+builds = {"before": Path(sys.argv[1]).resolve(), "after": Path(sys.argv[2]).resolve()}
+work = Path(sys.argv[3]).resolve()
+base = work / "base"
+FILES = work / "files"
+SELECT = (
+    "SELECT device, time_bucket(INTERVAL '1 hour', time) AS hour, sum(value) AS total, max(value) AS peak, "
+    "count(*) AS n FROM iot.r GROUP BY device, hour"
+)
+
+
+def say(**line: object) -> None:
+    print(json.dumps(line), flush=True)
+
+
+def readings(day: int, minutes: range, seed: int) -> pa.Table:
+    """A reading a minute of each device, with made-up values."""
+    first = np.datetime64(START + timedelta(days=day), "us")
+    times = np.repeat(first + np.array(minutes, dtype="timedelta64[m]"), SERIES)
+    devices = np.tile(np.arange(SERIES, dtype=np.int32), len(minutes))
+    values = np.random.default_rng(seed).integers(0, 1000, len(times)) / 10
+    return pa.table({"time": times, "device": devices, "value": values})
+
+
+def cli(build: str, lake: Path, *args: str) -> list[str]:
+    return [str(builds[build]), "--warehouse", str(lake), *args]
+
+
+def run(build: str, lake: Path, *args: str) -> tuple[str, float]:
+    begun = time.monotonic()
+    done = subprocess.run(cli(build, lake, *args), capture_output=True, text=True)
+    if done.returncode:
+        raise SystemExit(f"{args}: {done.stdout}{done.stderr}")
+    return done.stdout, time.monotonic() - begun
+
+
+def sql(build: str, lake: Path, query: str) -> tuple[list[dict], float]:
+    out, took = run(build, lake, "sql", "--format", "json", query)
+    return [json.loads(line) for line in out.splitlines() if line.startswith("{")], took
+
+
+def create(more: str = "", end: str = "") -> str:
+    return f"CREATE MATERIALIZED ROLLUP {more} iot.hourly AS {SELECT} {end}"
+
+
+def copy(name: str) -> Path:
+    lake = work / name
+    shutil.rmtree(lake, ignore_errors=True)
+    subprocess.run(["cp", "-r", "--reflink=auto", base, lake], check=True)
+    return lake
+
+
+def commits(lake: Path) -> int:
+    return len(list((lake / "iot" / "hourly" / "metadata").glob("v*.metadata.json")))
+
+
+def check(lake: Path) -> None:
+    """The rollup has what the raw rows give, and queries on the raw table do too."""
+    stored = "SELECT count(*) AS b, sum(n) AS n, sum(total) AS t, sum(peak) AS p FROM"
+    [has], _ = sql("after", lake, f"{stored} iot.hourly")
+    [want], _ = sql("after", lake, f"SET timelake.rollup_routing = false; {stored} ({SELECT})")
+    [routed], _ = sql("after", lake, f"{stored} ({SELECT})")
+    for got in (has, routed):
+        assert got["b"] == want["b"] and got["n"] == want["n"], (got, want)
+        assert abs(got["t"] - want["t"]) < 1e-6 * want["t"] and abs(got["p"] - want["p"]) < 1e-6 * want["p"]
+
+
+def killed(build: str, lake: Path, after: float) -> None:
+    process = subprocess.Popen(cli(build, lake, "sql", create()), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(after)
+    process.send_signal(signal.SIGKILL)
+    assert process.wait() == -signal.SIGKILL
+
+
+def main() -> None:
+    for build, path in builds.items():
+        say(what="build", build=build, sha256=hashlib.sha256(path.read_bytes()).hexdigest()[:16])
+    if not base.exists():
+        shutil.rmtree(FILES, ignore_errors=True)
+        FILES.mkdir(parents=True)
+        for day in range(DAYS):
+            pq.write_table(readings(day, range(1440), day), FILES / f"day-{day:03}.parquet")
+        table = ["import", "iot.r", str(FILES), "--time-column", "time", "--series-key", "device"]
+        run("before", base, *table)
+        shutil.rmtree(FILES)
+    [rows], _ = sql("before", base, "SELECT count(*) AS n FROM iot.r")
+    say(what="data", rows=rows["n"])
+
+    whole = {}
+    for repeat in range(3):
+        for build in builds:
+            lake = copy("whole")
+            _, whole[build] = sql(build, lake, create())
+            say(what="whole", build=build, repeat=repeat, seconds=round(whole[build], 2), commits=commits(lake))
+            check(lake)
+
+    for part in (0.5, 0.8):
+        lake = copy("killed")
+        killed("before", lake, part * whole["before"])
+        again = subprocess.run(cli("before", lake, "sql", create("IF NOT EXISTS")), capture_output=True, text=True)
+        [left], _ = sql("before", lake, "SELECT coalesce(sum(n), 0) AS n FROM iot.hourly")
+        report, _ = run("before", lake, "maintain", "iot.r")
+        [then], _ = sql("before", lake, "SELECT coalesce(sum(n), 0) AS n FROM iot.hourly")
+        _, drop = sql("before", lake, "DROP MATERIALIZED ROLLUP iot.hourly")
+        _, took = sql("before", lake, create())
+        say(
+            what="killed",
+            build="before",
+            part=part,
+            done=left["n"],
+            after_the_same_statement=again.stdout.split(),
+            done_after_maintain=then["n"],
+            maintain=report.strip(),
+            computed_again=rows["n"],
+            seconds=round(drop + took, 2),
+        )
+        check(lake)
+        for way in ("refresh", "maintain"):
+            lake = copy("killed")
+            killed("after", lake, part * whole["after"])
+            [left], _ = sql("after", lake, "SELECT coalesce(sum(n), 0) AS n FROM iot.hourly")
+            if way == "refresh":
+                _, took = sql("after", lake, "REFRESH MATERIALIZED ROLLUP iot.hourly")
+            else:
+                # Within rollup-create-timeout, maintenance leaves the rollup to the statement, and names it.
+                out, _ = run("after", lake, "maintain", "iot.r")
+                assert "isn't finished" in out, out
+                time.sleep(301)
+                _, took = run("after", lake, "maintain", "iot.r")
+            say(
+                what="killed",
+                build="after",
+                part=part,
+                way=way,
+                done=left["n"],
+                computed_again=rows["n"] - left["n"],
+                seconds=round(took, 2),
+            )
+            check(lake)
+
+    for limit in ("2s", "5s"):
+        lake = copy("limited")
+        sql("after", lake, create(end="WITH NO DATA"))
+        runs = []
+        while True:
+            out, took = run("after", lake, "maintain", "iot.r", "--max-refresh-time", limit)
+            runs.append(round(took, 2))
+            [state], _ = sql("after", lake, "SELECT coalesce(sum(n), 0) AS n FROM iot.hourly")
+            assert ("isn't finished" in out) == (state["n"] < rows["n"]), (out, state)
+            if "more to refresh" not in out:
+                break
+        say(what="limited", limit=limit, runs=runs, seconds=round(sum(runs), 2), commits=commits(lake))
+        check(lake)
+
+    mark, none = "WITH (rollup_create_timeout = '5m')", "WITH (rollup_create_timeout = '0s')"
+    ways = {
+        "create": ("", ["sql", create(end=mark)]),
+        "create, and others don't wait": ("", ["sql", create(end=none)]),
+        "refresh": (f"{mark} WITH NO DATA", ["sql", "REFRESH MATERIALIZED ROLLUP iot.hourly"]),
+        "maintain": (f"{mark} WITH NO DATA", ["maintain", "iot.r"]),
+    }
+    for pause in (0, 1):
+        for way, (before, command) in ways.items():
+            lake = copy("beside")
+            if before:
+                sql("after", lake, create(end=before))
+            stop, appends, failed = threading.Event(), [], []
+
+            def append(lake: Path, stop: threading.Event, appends: list[float], failed: list[str], pause: int) -> None:
+                one = work / "one.parquet"
+                try:
+                    while not stop.is_set():
+                        minute = len(appends)
+                        pq.write_table(readings(DAYS, range(minute, minute + 1), minute), one)
+                        _, took = run("after", lake, "append", "iot.r", str(one))
+                        appends.append(took)
+                        time.sleep(pause)
+                except (Exception, SystemExit) as e:  # the end of a thread shows nothing of it
+                    failed.append(repr(e))
+
+            writer = threading.Thread(target=append, args=(lake, stop, appends, failed, pause))
+            writer.start()
+            begun = time.monotonic()
+            done = subprocess.run(cli("after", lake, *command), capture_output=True, text=True)
+            took = time.monotonic() - begun
+            stop.set()
+            writer.join()
+            assert not failed, failed
+            out, _ = run("after", lake, "maintain", "iot.r", "--no-rollups")
+            say(
+                what="beside appends",
+                way=way,
+                pause=pause,
+                error=done.stderr.strip() if done.returncode else None,
+                seconds=round(took, 2),
+                finished="isn't finished" not in out,
+                appends=len(appends),
+                slowest=round(max(appends), 2),
+                median=round(float(np.median(appends)), 2),
+                commits=commits(lake),
+            )
+            run("after", lake, "maintain", "iot.r")
+            check(lake)
+
+
+main()

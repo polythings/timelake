@@ -6,7 +6,7 @@ status: in-progress
 updated: 2026-12-25
 versions: [0.1.0, 0.7.0, unreleased]
 related: [29, 30, 31, 33]
-issues: [124, 125, 126, 127]
+issues: [124, 126, 127]
 ---
 
 # 28. Function library
@@ -36,7 +36,7 @@ Every function has a plain, descriptive name. Where pandas uses a different name
 | Downsampling | `m4(time, value)`, a group's first, smallest, largest and last points ([spec 31](0031-m4.md)) | Built |
 | Gaps | `gap_count(time, threshold)` and `gap_seconds(time, threshold)`: how often and how long the readings stopped for longer than a threshold ([spec 30](0030-signal-aggregates.md)) | Built |
 | Selection | `first(time, value)`, `last(time, value)`, `value_at(time, value, at)`, the latest value at or before a time (`asof`); ASOF JOIN | Built: names for ordered `first_value` and `last_value`; ASOF JOIN in DuckDB's form (`ASOF [LEFT] JOIN … ON keys AND l.t >= r.t`) and Snowflake's (`MATCH_CONDITION`) |
-| Quantiles | `quantile` (exact, pandas' linear interpolation), `approx_quantile` (a t-digest: mergeable sketch state, so it could roll up across buckets) | Built; a rollup storing the digest is planned (#125) |
+| Quantiles | `quantile` (exact, pandas' linear interpolation), `approx_quantile` (a t-digest: mergeable sketch state, so it could roll up across buckets) | Built; for rollups there is `distribution` ([spec 49](0049-distributions.md)) |
 | Statistics | `mean`, `stddev` (`std`), `variance` (`var`), `skewness` (`skew`), `kurtosis` (`kurt`), `corr`, `covariance` (`cov`), `regr_slope`, `regr_intercept`, `regr_r2`, `histogram` | Built: DataFusion's, with the pandas names added; `skewness` and `kurtosis` from mergeable moments, as pandas defines them; `histogram(x, low, high, bins)` as numpy's |
 | Changes | `diff`, `percent_change` (`pct_change`), `rate(time, x)` (per second), window functions | Built |
 | Finance | `ohlc(time, price)` (a struct of open, high, low, close; volume is a `sum`) | Built |
@@ -60,7 +60,6 @@ Every function has a plain, descriptive name. Where pandas uses a different name
 ## Open questions and issues
 
 - [#124](https://github.com/polythings/timelake/issues/124) Functions: `value_at` (`asof`) and ASOF JOIN
-- [#125](https://github.com/polythings/timelake/issues/125) Functions: `quantile` and `approx_quantile` with a mergeable sketch
 - [#126](https://github.com/polythings/timelake/issues/126) Functions: the rest of the library (`ohlc`, `lttb`, rolling, `zscore`, flatline, changes, statistics aliases)
 - [#127](https://github.com/polythings/timelake/issues/127) DuckDB macro pack for the function library
 
@@ -87,3 +86,4 @@ Every function has a plain, descriptive name. Where pandas uses a different name
   can't read that form, so the word `ASOF` was taken out of the text, and the join looked up again by its position. The
   tokens get a `MATCH_CONDITION` instead now, which the parser reads. The word stays, so a join in a place that isn't
   handled is an error. Without keys, all rows are one series; that was a panic.
+- 2026-12-26: percentiles from rollups are in [spec 49](0049-distributions.md).

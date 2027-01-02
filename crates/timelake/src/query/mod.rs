@@ -2,12 +2,14 @@
 //! rules and SQL functions. The [Querying](https://timelake.dev/docs/querying) docs describe what it
 //! adds.
 
+pub(crate) mod among;
 mod asof;
 mod catalog;
 mod changes;
 mod decimal_literals;
 mod dedup;
 mod depth;
+mod distribution;
 mod flatline;
 mod functions;
 mod gapfill;
@@ -16,6 +18,7 @@ mod groups;
 mod histogram;
 mod in_list;
 mod in_time_order;
+mod join_keys;
 mod limits;
 mod lists;
 mod lttb;
@@ -28,6 +31,7 @@ mod ohlc;
 mod outside;
 #[cfg(test)]
 mod partitionings;
+mod planning;
 mod provider;
 mod quantile;
 mod query_stats;
@@ -38,22 +42,26 @@ mod rolling;
 mod rollup;
 mod route;
 mod runs;
+mod same_names;
 mod scan_files;
 mod selection;
 mod series_order;
+mod series_rows;
 mod session;
 mod settings;
 mod shared_state;
 mod signal;
+mod spill;
 mod statement;
 mod stats;
 pub(crate) mod time;
+mod true_keys;
 
 pub use depth::with_stack_for;
 pub use query_stats::{QueryResult, QueryStats, ScanStats};
 pub(crate) use rollup::{
-    all_rows, counted, has_time_in, last_time_in, readings_in, refresh_session, rollup_frame, rows_in, rows_older_than,
-    sure_readings,
+    all_rows, counted, has_time_in, keys_times_and, last_time_in, read_instead, readings_in, refresh_session,
+    rollup_frame, rows_in, rows_older_than, stored_rows, sure_readings,
 };
 pub use session::{Session, plan_query};
 pub use settings::{SessionSettings, session_key};

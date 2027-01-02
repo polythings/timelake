@@ -1,0 +1,126 @@
+"""Open files of a refresh of several rollups with the lake in S3, by kind. Linux only.
+python fds.py FOLDER BUILD WHAT...   env: SERIES, EVERY (s), DAYS, LAKE, MEMORY, PARTS"""
+import json, os, resource, subprocess, sys, threading, time, glob
+from collections import Counter
+from pathlib import Path
+import numpy as np, pyarrow as pa, pyarrow.parquet as pq
+
+E = os.environ.get
+SERIES, EVERY, DAYS = int(E("SERIES", "100000")), int(E("EVERY", "120")), int(E("DAYS", "3"))
+folder, build, lake = Path(sys.argv[1]), sys.argv[2], E("LAKE")
+LEVELS = {"1m": "1 minute", "5m": "5 minutes", "1h": "1 hour", "12h": "12 hours", "1d": "1 day"}
+LEVELS = {k: LEVELS[k] for k in E("LEVELS", "1m 5m 1h 12h 1d").split()}
+START = np.datetime64("2026-12-20T00:00:00", "us")
+STATES = {"01": "established", "02": "connecting", "06": "time_wait", "08": "close_wait"}
+
+def sockets(pid, inodes):
+    kinds = Counter()
+    for proto in ("tcp", "tcp6", "udp", "udp6"):
+        try:
+            for line in open(f"/proc/{pid}/net/{proto}").read().splitlines()[1:]:
+                f = line.split()
+                if f[9] in inodes:
+                    inodes.discard(f[9])
+                    kinds[f"{proto}:{int(f[2].rsplit(':')[-1], 16)}:{STATES.get(f[3], f[3])}"] += 1
+        except OSError: pass
+    kinds["other socket"] = len(inodes)
+    return kinds
+
+def watch(pid, out, begun):
+    most = 0; sec = 0; here = 0
+    while True:
+        kinds, inodes = Counter(), set()
+        try:
+            for fd in os.scandir(f"/proc/{pid}/fd"):
+                try: to = os.readlink(fd.path)
+                except OSError: continue
+                if to.startswith("socket:"):
+                    kinds["socket"] += 1; inodes.add(to[8:-1])
+                elif "timelake-" in to or "/.tmp" in to: kinds["temporary"] += 1
+                elif to.startswith("/"): kinds["file " + os.path.basename(to)[:20]] += 1
+                else: kinds[to.split(":")[0]] += 1
+        except OSError: return
+        n = sum(kinds.values()); here = max(here, n)
+        t = time.monotonic() - begun
+        if n > most and n >= most * 1.05 + 1:
+            most = n; kinds.update(sockets(pid, inodes)); out["most"] = n; out["at"] = round(t, 2); out["kinds"] = dict(kinds)
+        out["most"] = max(out.get("most", 0), n)
+        disk = os.statvfs(E("TMPDIR", "/tmp")); out["disk MB"] = max(out.get("disk MB", 0), (disk.f_blocks - disk.f_bfree) * disk.f_frsize // 1_000_000)
+        if t > sec + 5: out.setdefault("line", []).append(here); sec = t; here = 0
+        time.sleep(0.003)
+
+def run(*args, limits=True, cpus=6, options=(), env=None, show=3000):
+    def few():
+        if limits:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (1024, 1024))
+            os.sched_setaffinity(0, set(range(cpus)))
+    opts = [x for o in options for x in ("-o", o)]
+    begun, out = time.monotonic(), {}
+    p = subprocess.Popen([build, "-w", lake, *opts, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, preexec_fn=few, env={**os.environ, **(env or {})})
+    threading.Thread(target=watch, args=(p.pid, out, begun), daemon=True).start()
+    text = p.stdout.read().decode(); _, status, used = os.wait4(p.pid, 0); p.returncode = status
+    print(json.dumps({"cmd": " ".join(args)[:90], "s": round(time.monotonic() - begun, 2), "cpu s": round(used.ru_utime + used.ru_stime, 2), "MB": used.ru_maxrss // 1024, "status": status, "left behind": len(os.listdir(E("TMPDIR", "/tmp"))), **out}), flush=True)
+    if show: print("   ", text.strip()[-show:], flush=True)
+    return status, text
+
+def readings(day, name):
+    times = START + np.timedelta64(day, "D") + np.arange(0, 86400, EVERY) * np.timedelta64(1, "s")
+    path = folder / f"{name}.parquet"
+    if path.exists(): return str(path)
+    rng = np.random.default_rng(day)
+    schema = pa.schema([("time", pa.timestamp("us")), ("site", pa.int32()), ("fan", pa.int32()), ("speed", pa.float64())])
+    with pq.ParquetWriter(path, schema, compression="lz4") as w:
+        fan = np.arange(SERIES, dtype=np.int32)
+        for t in times:
+            w.write_table(pa.table({"time": np.repeat(t.astype("datetime64[us]"), SERIES), "site": fan % 997, "fan": fan, "speed": rng.integers(0, 4000, SERIES) / 8}, schema=schema))
+    return str(path)
+
+def rollup(level):
+    run("sql", f"CREATE MATERIALIZED ROLLUP iot.r_{level} AS SELECT fan, time_bucket(INTERVAL '{LEVELS[level]}', time) AS bucket, count(*) AS n, sum(speed) AS total, avg(speed) AS mean, min(speed) AS low, max(speed) AS high, first_value(speed ORDER BY time) AS oldest, last_value(speed ORDER BY time) AS newest FROM iot.r GROUP BY fan, bucket WITH (refresh_interval = 'off') WITH NO DATA", show=300, limits=False)
+
+MEMORY = E("MEMORY", "5000000000")
+def refresh(*more, **kw):
+    return run("maintain", "iot.r", *more, options=[f"timelake_refresh_memory_bytes={MEMORY}"], **kw)
+
+BY_DAY = "SELECT count(*), sum(s) FROM (SELECT fan, time_bucket(INTERVAL '1 day', time) AS b, sum(speed) AS s, last_value(speed ORDER BY time) AS l FROM iot.r GROUP BY fan, b)"
+
+if __name__ == "__main__":
+    folder.mkdir(parents=True, exist_ok=True)
+    for what in sys.argv[3:]:
+        print("==", what, flush=True)
+        if what == "load":
+            for d in range(DAYS):
+                run("import", "iot.r", readings(d, f"d{d}"), "--time-column", "time", "--series-key", "site,fan", "--chunk", "day", limits=False, show=300)
+        elif what == "manual": run("alter", "iot.r", "--set", "auto-maintain=false", limits=False, show=200)
+        elif what == "rollups":
+            for l in LEVELS: rollup(l)
+        elif what == "drop":
+            for l in LEVELS: run("sql", f"DROP MATERIALIZED ROLLUP IF EXISTS iot.r_{l}", limits=False, show=200)
+        elif what == "refresh": refresh("--max-refresh-time", "6m")
+        elif what == "refresh-only": refresh("--max-refresh-time", "6m", "--no-compact", "--no-retention", "--no-expire", "--no-index")
+        elif what == "check":  # all the same
+            for l in LEVELS: run("sql", f"SELECT '{l}' AS level, sum(n) AS n, sum(total) AS total FROM iot.r_{l}", limits=False, show=200)
+        elif what.startswith("query:"):
+            run("sql", "--set", f"memory-limit={what[6:]}", BY_DAY, show=700)
+        elif what.startswith("overlap:"):  # N files with a row of every series each, one commit each, all over the same day
+            fs = []
+            for i in range(int(what[8:])):
+                fan = np.arange(SERIES, dtype=np.int32)
+                times = START + np.timedelta64(i, "s") + (fan % 24) * np.timedelta64(3600, "s")
+                speed = np.random.default_rng(i).integers(0, 4000, SERIES) / 8
+                fs.append(str(folder / f"overlap{i}.parquet"))
+                pq.write_table(pa.table({"time": times.astype("datetime64[us]"), "site": fan % 997, "fan": fan, "speed": speed}), fs[-1])
+            run("import", "iot.r", fs[0], "--time-column", "time", "--series-key", "site,fan", "--chunk", "day", limits=False, show=200)
+            run("alter", "iot.r", "--set", "auto-maintain=false", limits=False, show=200)
+            run("append", "iot.r", "--rows-per-commit", "0", "--no-maintain", *fs[1:], limits=False, show=200)
+        elif what.startswith("small:"):  # N appends of a few rows each, K processes
+            n = int(what.split(":")[1]); d = folder / "small"; d.mkdir(exist_ok=True)
+            fs = []
+            for i in range(n):
+                p = d / f"{i}.parquet"; fs.append(p)
+                t = START + np.timedelta64(DAYS, "D") + np.timedelta64(i * 10, "s")
+                fan = np.arange(1000, dtype=np.int32)
+                pq.write_table(pa.table({"time": np.repeat(t.astype("datetime64[us]"), 1000), "site": fan % 997, "fan": fan, "speed": fan / 8.0}), p)
+            b = time.monotonic()
+            run("append", "iot.r", "--no-maintain", *map(str, fs), limits=False, show=200)
+            print(n, "appends", round(time.monotonic() - b, 1), "s", flush=True)

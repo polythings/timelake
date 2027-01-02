@@ -114,6 +114,14 @@ export interface MaintainReport {
   rollupsRefreshed: number
   /** Always 0 here, as `rollupsRefreshed`. */
   rollupRows: number
+  /** Always 0 here, as `rollupsRefreshed`. */
+  rollupRowsBySeries: number
+  /** Always 0 here, as `rollupsRefreshed`: rows computed for nothing, since another process finished first. */
+  rowsLost: number
+  /** Always false here, as `rollupsRefreshed`: whether a limit stopped the refresh before all rollups had all rows. */
+  moreToRefresh: boolean
+  /** Always empty here, as `rollupsRefreshed`: rollups whose creation hasn't ended, and how to go on. */
+  rollupsUnfinished: { rollup: string; reason: string }[]
   /** Rows that retention dropped and that rollups don't have, counted for each rollup. */
   rollupRowsSkipped: number
   /** Always false here: the engine builds a last-value index for a table without one, the WebAssembly writer doesn't. */
@@ -136,6 +144,11 @@ export interface MaintainReport {
    * count as new. Only a run by itself looks for them, not the maintenance after an append.
    */
   batchIdFilesLost: number
+  /**
+   * Whether other engines refused the table, since a machine whose clock was behind had changed it, and this run wrote a
+   * version that they read. An append does so by itself, and its maintenance doesn't report it.
+   */
+  timesPutInOrder: boolean
   /** Time the run took. */
   seconds: number
   /** The table version after maintenance. */
@@ -282,10 +295,16 @@ function rootOf(warehouse: string): string {
 /**
  * Rows as newline-delimited JSON: Dates as ISO strings (as JSON does), bigints as exact number
  * literals. `JSON.rawJSON` (ES2025) writes the digits; without it, a bigint beyond 2^53 is an error.
+ *
+ * JSON has no NaN, infinity, or invalid Date, and `JSON.stringify` makes them null. The numbers are written as their
+ * names, which a column of floats reads and other columns of numbers refuse. An invalid Date is an error.
  */
 function rowsJson(rows: readonly Record<string, unknown>[]): string {
   const { rawJSON } = JSON as { rawJSON?: (text: string) => unknown }
-  const replacer = (key: string, v: unknown) => {
+  // A function with `this`, since JSON has already turned a Date into its text when it calls this.
+  function replacer(this: Record<string, unknown>, key: string, v: unknown): unknown {
+    if (typeof v === "number" && !Number.isFinite(v)) return String(v)
+    if (v === null && this[key] instanceof Date) throw new RangeError(`${key}: invalid Date`)
     if (typeof v !== "bigint") return v
     if (rawJSON) return rawJSON(v.toString())
     const n = Number(v)

@@ -13,12 +13,12 @@ categories = ["database"]
 publish = false
 
 [features]
-default = ["kinesis", "mqtt", "service"]
+default = ["kinesis", "service"]
 # The HTTP input.
 http = ["dep:axum", "dep:timelake-service"]
 # The Kinesis input.
 kinesis = ["dep:http", "dep:md-5"]
-# The MQTT input.
+# The MQTT input. Not in the default, so that a build without it has no MQTT client.
 mqtt = ["dep:rumqttc", "_broker"]
 # What inputs that read from a broker share.
 _broker = []

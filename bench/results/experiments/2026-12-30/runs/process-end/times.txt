@@ -1,0 +1,121 @@
+before 7c469cb2a8a44eb5e906dceea41815bc2b48fa2a 5cedf591bd9b0a6a85e42809c23522e4906300f1f95af2171f5076434188493d 890M
+5cedf591bd9b0a6a85e42809c23522e4906300f1f95af2171f5076434188493d  target/ends/cli-before
+after 8244e65718ea35871a3e5432e257c672509ecac4 d4d4ab30f1d775a326d983c18418295707105b3e83d9e321ec53d8603f822c29 890M
+d4d4ab30f1d775a326d983c18418295707105b3e83d9e321ec53d8603f822c29  target/ends/cli-after
+query build run | answer s | process ended s | requests | connections opened | datagrams sent | look-ups dropped | answer
+export after   1 |  0.87 |  0.90 |   895 |   72 |   139 |    0 | 420480
+export before  1 |  0.81 |  0.85 |   904 |  461 |   916 |    0 | 420480
+sum    after   1 |  1.31 |  1.34 |  1097 |   68 |   130 |    0 | 25922829.969810314,25922708.763887543,25920843.57374113
+sum    before  1 |  1.14 |  5.24 |  1113 |  688 |  1388 |   85 | 25922829.969810314,25922708.763887532,25920843.573741134
+sum    before  2 |  1.03 |  5.24 |  1117 |  708 |  1535 |  140 | 25922829.969810314,25922708.763887532,25920843.573741127
+sum    after   2 |  1.00 |  1.03 |  1102 |   76 |   146 |    0 | 25922829.969810314,25922708.76388754,25920843.573741127
+export before  2 |  0.79 |  0.83 |   903 |  461 |   916 |    0 | 420480
+export after   2 |  0.58 |  0.61 |   893 |   70 |   134 |    0 | 420480
+export after   3 |  0.59 |  0.63 |   890 |   69 |   132 |    0 | 420480
+export before  3 |  0.94 |  0.98 |   917 |  461 |   918 |    0 | 420480
+sum    after   3 |  0.78 |  0.82 |  1098 |   73 |   140 |    0 | 25922829.96981032,25922708.76388754,25920843.573741127
+sum    before  3 |  1.27 |  5.27 |  1112 |  711 |  1372 |   68 | 25922829.969810322,25922708.763887532,25920843.57374112
+sum    before  4 |  0.97 |  5.22 |  1117 |  672 |  1422 |  118 | 25922829.96981032,25922708.763887536,25920843.573741127
+sum    after   4 |  0.81 |  0.84 |  1105 |   69 |   133 |    0 | 25922829.969810314,25922708.763887536,25920843.57374113
+export before  4 |  0.85 |  5.21 |   909 |  443 |   952 |    0 | 420480
+export after   4 |  0.57 |  0.61 |   886 |   73 |   134 |    0 | 420480
+export after   5 |  0.58 |  0.61 |   884 |   69 |   132 |    0 | 420480
+export before  5 |  0.76 |  0.80 |   896 |  461 |   916 |    0 | 420480
+sum    after   5 |  0.86 |  0.90 |  1106 |   78 |   151 |    0 | 25922829.96981032,25922708.763887543,25920843.57374113
+sum    before  5 |  1.16 |  5.34 |  1111 |  704 |  1322 |   20 | 25922829.969810314,25922708.763887536,25920843.573741127
+sum    before  6 |  1.00 |  5.25 |  1116 |  551 |  1680 |  128 | 25922829.969810314,25922708.76388754,25920843.573741127
+sum    after   6 |  0.76 |  0.80 |  1102 |   69 |   132 |    0 | 25922829.969810314,25922708.76388754,25920843.57374113
+export before  6 |  0.87 |  0.91 |   923 |  461 |   916 |    0 | 420480
+export after   6 |  0.54 |  0.57 |   887 |   68 |   130 |    0 | 420480
+export after   7 |  0.61 |  0.64 |   891 |  122 |   238 |    0 | 420480
+export before  7 |  0.79 |  0.83 |   894 |  461 |   916 |    0 | 420480
+sum    after   7 |  0.87 |  0.91 |  1104 |   67 |   128 |    0 | 25922829.969810314,25922708.76388754,25920843.57374113
+sum    before  7 |  1.15 |  5.21 |  1114 |  631 |  1427 |  123 | 25922829.969810314,25922708.763887543,25920843.573741127
+sum    before  8 |  1.14 |  5.30 |  1113 |  697 |  1338 |   35 | 25922829.96981031,25922708.763887532,25920843.573741123
+sum    after   8 |  0.82 |  0.85 |  1098 |   68 |   130 |    0 | 25922829.96981032,25922708.763887536,25920843.573741127
+export before  8 |  0.84 |  0.87 |   919 |  461 |   916 |    0 | 420480
+export after   8 |  0.61 |  0.63 |   883 |   69 |   132 |    0 | 420480
+export after   9 |  0.64 |  0.67 |   889 |   73 |   140 |    0 | 420480
+export before  9 |  0.75 |  0.79 |   890 |  461 |   916 |    0 | 420480
+sum    after   9 |  0.75 |  0.77 |  1096 |   73 |   134 |    0 | 25922829.969810314,25922708.76388754,25920843.57374113
+sum    before  9 |  1.13 |  5.26 |  1113 |  678 |  1380 |   77 | 25922829.969810322,25922708.763887536,25920843.57374112
+sum    before 10 |  1.08 |  5.22 |  1116 |  702 |  1509 |  157 | 25922829.969810314,25922708.763887536,25920843.573741123
+sum    after  10 |  0.76 |  0.79 |  1098 |   74 |   142 |    0 | 25922829.96981032,25922708.763887536,25920843.57374113
+export before 10 |  0.84 |  5.23 |   907 |  435 |   978 |    0 | 420480
+export after  10 |  0.55 |  0.59 |   893 |   69 |   132 |    0 | 420480
+export after  11 |  0.58 |  0.61 |   887 |   70 |   135 |    0 | 420480
+export before 11 |  0.75 |  0.79 |   896 |  461 |   916 |    0 | 420480
+sum    after  11 |  0.82 |  0.86 |  1108 |   69 |   132 |    0 | 25922829.969810314,25922708.763887536,25920843.57374113
+sum    before 11 |  1.14 |  5.21 |  1114 |  666 |  1422 |  119 | 25922829.969810314,25922708.76388754,25920843.573741127
+sum    before 12 |  0.96 |  5.30 |  1111 |  714 |  1833 |  259 | 25922829.969810314,25922708.763887532,25920843.57374113
+sum    after  12 |  0.75 |  0.77 |  1100 |   68 |   130 |    0 | 25922829.96981032,25922708.763887532,25920843.57374113
+export before 12 |  0.75 |  0.79 |   891 |  461 |   916 |    0 | 420480
+export after  12 |  0.59 |  0.62 |   892 |   69 |   132 |    0 | 420480
+export after  13 |  0.56 |  0.59 |   887 |   68 |   130 |    0 | 420480
+export before 13 |  0.82 |  0.85 |   894 |  461 |   916 |    0 | 420480
+sum    after  13 |  0.74 |  0.77 |  1099 |   83 |   160 |    0 | 25922829.969810314,25922708.763887532,25920843.573741127
+sum    before 13 |  0.99 |  5.28 |  1116 |  689 |  1366 |   62 | 25922829.96981032,25922708.763887536,25920843.57374113
+sum    before 14 |  1.01 |  5.23 |  1111 |  684 |  1394 |   92 | 25922829.96981032,25922708.763887536,25920843.57374113
+sum    after  14 |  0.77 |  0.80 |  1102 |   80 |   152 |    0 | 25922829.96981032,25922708.763887536,25920843.573741127
+export before 14 |  0.76 |  0.80 |   895 |  461 |   916 |    0 | 420480
+export after  14 |  0.53 |  0.57 |   888 |  106 |   206 |    0 | 420480
+export after  15 |  0.53 |  0.56 |   880 |  112 |   218 |    0 | 420480
+export before 15 |  0.79 |  0.82 |   895 |  461 |   916 |    0 | 420480
+sum    after  15 |  0.71 |  0.75 |  1104 |   68 |   130 |    0 | 25922829.969810314,25922708.76388754,25920843.573741127
+sum    before 15 |  1.07 |  5.28 |  1115 |  619 |  1639 |   95 | 25922829.96981032,25922708.763887536,25920843.573741123
+sum    before 16 |  1.04 |  5.28 |  1113 |  714 |  1358 |   56 | 25922829.96981031,25922708.76388754,25920843.573741127
+sum    after  16 |  0.77 |  0.81 |  1102 |   71 |   134 |    0 | 25922829.969810314,25922708.763887532,25920843.57374113
+export before 16 |  0.87 |  0.90 |   888 |  461 |   916 |    0 | 420480
+export after  16 |  0.91 |  0.94 |   890 |   69 |   132 |    0 | 420480
+export after  17 |  0.62 |  0.65 |   890 |   69 |   132 |    0 | 420480
+export before 17 |  0.84 |  0.88 |   904 |  461 |   916 |    0 | 420480
+sum    after  17 |  0.97 |  1.00 |  1105 |   69 |   132 |    0 | 25922829.96981032,25922708.763887536,25920843.57374113
+sum    before 17 |  1.06 |  5.28 |  1115 |  702 |  1356 |   56 | 25922829.96981031,25922708.763887536,25920843.573741127
+sum    before 18 |  1.10 |  5.16 |  1117 |  685 |  1521 |  169 | 25922829.96981032,25922708.763887536,25920843.573741134
+sum    after  18 |  0.75 |  0.79 |  1100 |   69 |   132 |    0 | 25922829.96981032,25922708.76388754,25920843.57374113
+export before 18 |  0.80 |  0.84 |   921 |  461 |   916 |    0 | 420480
+export after  18 |  0.55 |  0.59 |   887 |   69 |   132 |    0 | 420480
+export after  19 |  0.64 |  0.67 |   892 |   70 |   134 |    0 | 420480
+export before 19 |  0.81 |  0.84 |   924 |  461 |   916 |    0 | 420480
+sum    after  19 |  0.77 |  0.81 |  1096 |   73 |   135 |    0 | 25922829.96981032,25922708.763887536,25920843.57374113
+sum    before 19 |  1.15 |  5.24 |  1113 |  697 |  1450 |   82 | 25922829.969810314,25922708.76388754,25920843.57374112
+sum    before 20 |  1.13 |  5.21 |  1116 |  662 |  1476 |  123 | 25922829.969810322,25922708.76388754,25920843.573741127
+sum    after  20 |  0.75 |  0.78 |  1101 |   71 |   136 |    0 | 25922829.969810314,25922708.76388753,25920843.573741123
+export before 20 |  0.76 |  0.79 |   892 |  461 |   916 |    0 | 420480
+export after  20 |  0.54 |  0.57 |   880 |   69 |   132 |    0 | 420480
+
+median (least to most), s
+export after  20 runs: answer  0.58 (0.53 to 0.91), over 4 s 0; from the answer to the end  0.03 (0.03 to 0.04), over 4 s 0; whole process  0.61 (0.56 to 0.94); connections 69, dropped 0
+export before 20 runs: answer  0.81 (0.75 to 0.94), over 4 s 0; from the answer to the end  0.04 (0.03 to 4.39), over 4 s 2; whole process  0.84 (0.79 to 5.23); connections 461, dropped 0
+sum    after  20 runs: answer  0.77 (0.71 to 1.31), over 4 s 0; from the answer to the end  0.03 (0.03 to 0.04), over 4 s 0; whole process  0.81 (0.75 to 1.34); connections 70, dropped 0
+sum    before 20 runs: answer  1.09 (0.96 to 1.27), over 4 s 0; from the answer to the end  4.17 (4.00 to 4.33), over 4 s 19; whole process  5.25 (5.16 to 5.34); connections 688, dropped 94
+
+the resolver asks again after 1 s instead of 5 (RES_OPTIONS=timeout:1), before
+asked again after 5 s: answer  0.96, ended  5.23, dropped 100
+asked again after 1 s: answer  1.18, ended  1.25, dropped 80
+asked again after 5 s: answer  0.99, ended  5.20, dropped 129
+asked again after 1 s: answer  1.01, ended  1.22, dropped 100
+asked again after 5 s: answer  1.00, ended  5.22, dropped 115
+asked again after 1 s: answer  1.26, ended  1.30, dropped 45
+asked again after 5 s: answer  1.22, ended  5.29, dropped 29
+asked again after 1 s: answer  1.11, ended  1.21, dropped 115
+asked again after 5 s: answer  1.20, ended  5.27, dropped 64
+asked again after 1 s: answer  1.08, ended  1.27, dropped 60
+
+1.95 s after the start, 1 s after the answer: threads by name and what the kernel says they wait in
+    55 tokio-rt-worker      poll_schedule_timeout.constprop.0 system call 73
+    20                                                     system call 
+     1 cli-before           futex_do_wait                  system call 98
+     1 tokio-rt-worker      poll_schedule_timeout.constprop.0 system call 
+watched: answer 0.95, ended 6.39, dropped 150
+
+2.16 s after the start, 1 s after the answer: threads by name and what the kernel says they wait in
+    33 tokio-rt-worker      poll_schedule_timeout.constprop.0 system call 73
+     1 cli-before           futex_do_wait                  system call 98
+watched: answer 1.16, ended 6.89, dropped 63
+
+1.93 s after the start, 1 s after the answer: threads by name and what the kernel says they wait in
+    58 tokio-rt-worker      poll_schedule_timeout.constprop.0 system call 73
+    17                                                     system call 
+     1 cli-before           futex_do_wait                  system call 98
+watched: answer 0.93, ended 6.13, dropped 148

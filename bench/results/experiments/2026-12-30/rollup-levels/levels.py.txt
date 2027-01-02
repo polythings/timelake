@@ -1,0 +1,58 @@
+"""Seven levels of rollups over a table with one large partition, refreshed while a writer appends each second. Made-up fans."""
+import argparse, hashlib, json, multiprocessing as mp, resource, subprocess, sys, time
+import numpy as np, pyarrow as pa
+import timelake
+
+p = argparse.ArgumentParser()
+p.add_argument("root"); p.add_argument("--name", default=""); p.add_argument("--series", type=int, default=5000)
+p.add_argument("--hours", type=int, default=20); p.add_argument("--step", type=int, default=10); p.add_argument("--rounds", type=int, default=5)
+p.add_argument("--pause", type=float, default=20); p.add_argument("--refresh", default="")
+a = p.parse_args()
+DAY = 86_400_000_000
+WIDTHS = {"1m": "1 minute", "5m": "5 minutes", "15m": "15 minutes", "1h": "1 hour", "6h": "6 hours", "1d": "1 day", "7d": "7 days"}
+START = 20_440 * DAY  # a Thursday, on which a week of rollups begins, so that no other partition is read
+schema = pa.schema([("time", pa.timestamp("us", "UTC")), ("fan", pa.string()), ("speed", pa.float64()), ("load", pa.float64())])
+names = pa.array([f"fan-{i:05}" for i in range(a.series)]).dictionary_encode()
+
+def rows(times, rng):
+    n = len(times) * a.series
+    return pa.table([pa.array(np.repeat(times, a.series), pa.timestamp("us", "UTC")), pa.DictionaryArray.from_arrays(np.tile(np.arange(a.series, dtype=np.int32), len(times)), names.dictionary).cast(pa.string()), pa.array(np.round(rng.normal(900, 50, n), 1)), pa.array(np.round(rng.normal(40, 5, n), 1))], schema=schema)
+
+def write(root, first, stop):
+    t, rng, i, began = timelake.Lake(root).table("iot.fans"), np.random.default_rng(2), 0, time.perf_counter()
+    while not stop.is_set():
+        t.append(rows(np.array([first + i * 1_000_000]), rng), maintain=False); i += 1
+        time.sleep(max(0, began + i - time.perf_counter()))
+
+def refresh(lake, what, t):
+    before, began = lake.request_stats(), time.perf_counter()
+    r = t.maintain(compact=False, retention=False, expire=False, index=False)
+    s, after = time.perf_counter() - began, lake.request_stats()
+    print(json.dumps({"name": a.name, "what": what, "s": round(s, 2), "read MB": round((after["bytes_read"] - before["bytes_read"]) / 1e6, 1), "GET": after["get"] - before["get"], "rollups": r["rollups_refreshed"], "rollup rows": r["rollup_rows"], "peak MB": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024}), flush=True)
+
+if __name__ == "__main__" and a.refresh:
+    lake = timelake.Lake(a.root); t = lake.table("iot.fans")
+    for i in range(a.rounds):
+        if i: time.sleep(a.pause)
+        refresh(lake, a.refresh, t)
+elif __name__ == "__main__":
+    mp.set_start_method("spawn")
+    lake, rng = timelake.Lake(a.root), np.random.default_rng(1)
+    t = lake.create_table("iot.fans", schema, time_column="time", series_key=["fan"], chunk="day")
+    per_hour = 3600 // a.step
+    for h in range(a.hours):
+        t.append(rows(START + (h * per_hour + np.arange(per_hour)) * a.step * 1_000_000, rng), maintain=False)
+    t.maintain()
+    for name, width in WIDTHS.items():
+        lake.sql(f"CREATE MATERIALIZED ROLLUP iot.fans_{name} AS SELECT fan, time_bucket(INTERVAL '{width}', time) AS bucket, count(*) AS n, sum(speed) AS total, max(speed) AS high, sum(load) AS load FROM iot.fans GROUP BY fan, bucket WITH (refresh_interval = 'off')")
+    timelake.flush()
+    print(json.dumps({"rows": a.series * a.hours * per_hour, "files": t.info()["files"], "MB": round(t.info()["bytes"] / 1e6), "stats": list(lake.request_stats())}), flush=True)
+    first = START + a.hours * 3_600_000_000
+    for what in ("no writer", "a writer"):
+        stop = mp.Event(); w = mp.Process(target=write, args=(a.root, first, stop)); w.start(); time.sleep(a.pause)
+        if what == "no writer": stop.set(); w.join()
+        # In a process of its own, so that its peak memory is that of the refreshes.
+        subprocess.run([sys.executable, __file__, a.root, "--name", a.name, "--rounds", str(a.rounds if what == "a writer" else 1), "--pause", str(a.pause), "--refresh", what], check=True)
+        stop.set(); w.join(); first += 3_600_000_000
+    t.maintain()
+    print(json.dumps({"name": a.name, "equal": len({tuple(lake.sql(f"SELECT sum(n), max(high) FROM iot.fans_{n}").to_pylist()[0].values()) for n in WIDTHS}) == 1, "program": hashlib.sha256(open(timelake._timelake.__file__, "rb").read()).hexdigest()[:12]}), flush=True)

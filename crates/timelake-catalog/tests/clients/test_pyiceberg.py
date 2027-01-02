@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pyarrow as pa
@@ -23,11 +26,13 @@ from pyiceberg.exceptions import (
     UnauthorizedError,
     ValidationException,
 )
+from pyiceberg.table import StaticTable
 from pyiceberg.types import StringType
 from requests.adapters import HTTPAdapter
 
 if TYPE_CHECKING:
     from conftest import Warehouse
+    from pyiceberg.table import Table
     from requests import PreparedRequest, Response
     from urllib3 import BaseHTTPResponse
 
@@ -39,6 +44,9 @@ SCHEMA = pa.schema(
         pa.field("value", pa.float64()),
     ]
 )
+
+# In the configuration of a client that does nothing but add rows.
+REBASE = {"header.Timelake-Rebase-Appends": "true"}
 
 
 def readings(*rows: tuple[int, int, float]) -> pa.Table:
@@ -92,6 +100,30 @@ def test_appends_between_timelakes_own(client: RestCatalog, warehouse: Warehouse
     warehouse.timelake("maintain", "iot.readings")
     assert warehouse.rows("SELECT count(*) AS n FROM iot.readings") == [("7",)]
     assert table.refresh().scan(row_filter="device = 4").to_arrow()["value"].to_pylist() == [2.0]
+
+
+def test_a_client_whose_clock_is_behind_writes(
+    client: RestCatalog, warehouse: Warehouse, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its snapshots get the catalog's time, so that every reader takes the table."""
+    table = client.load_table("iot.readings")
+    updated = table.metadata.last_updated_ms
+    behind = SimpleNamespace(time=lambda: time.time() - 7_200)
+    monkeypatch.setattr("pyiceberg.table.snapshots.time", behind)
+    table.append(readings((2, 1, 4.0)))
+    assert table.metadata.last_updated_ms > updated
+    table.append(readings((0, 3, 7.0)))
+    assert table.scan().to_arrow().num_rows == 6
+    with client.create_table_transaction("iot.copied", schema=SCHEMA) as transaction:
+        transaction.append(readings((0, 1, 1.0)))
+    assert client.load_table("iot.copied").scan().to_arrow().num_rows == 1
+    assert warehouse.rows("SELECT count(*) AS n FROM iot.readings") == [("6",)]
+    assert warehouse.rows("SELECT count(*) AS n FROM iot.copied") == [("1",)]
+    for name in ("iot.readings", "iot.copied"):
+        metadata = client.load_table(name).metadata
+        times = [entry.timestamp_ms for entry in metadata.snapshot_log] + [metadata.last_updated_ms]
+        assert times == sorted(times)
+        assert len(set(times[:-1])) == len(times[:-1])
 
 
 def test_insertion_times_are_the_clients_to_write(client: RestCatalog, warehouse: Warehouse) -> None:
@@ -213,6 +245,65 @@ def test_appends_while_timelake_appends_and_maintains(client: RestCatalog, wareh
     assert [(str(r["device"]), str(r["time"].minute), str(r["value"])) for r in rows] == expected
 
 
+def test_many_writers_with_one_try_each(catalog: str, warehouse: Warehouse) -> None:
+    """They say that their appends can go on top of others. Otherwise most of these commits are refused."""
+    writers, commits = 6, 5
+    once = RestCatalog("timelake", uri=catalog).load_table("iot.readings").transaction()
+    once.set_properties({"commit.retry.num-retries": "0"}).commit_transaction()
+
+    def write(device: int) -> None:
+        client = RestCatalog("timelake", uri=catalog, **REBASE)
+        table = client.load_table("iot.readings")
+        for minute in range(commits):
+            table.append(readings((minute, device, float(minute))))
+        with table.transaction() as change:
+            for minute in (commits, commits + 1):
+                change.append(readings((minute, device, float(minute))))
+
+    devices = range(10, 10 + writers)
+    with ThreadPoolExecutor(writers) as threads:
+        assert list(threads.map(write, devices)) == [None] * writers
+    expected = [(str(d), str(m), f"{m}.0") for d in devices for m in range(commits + 2)]
+    columns = "device, date_part('minute', time) AS minute, value"
+    query = f"SELECT {columns} FROM iot.readings WHERE device >= 10 ORDER BY device, time"  # noqa: S608  # no input
+    assert warehouse.rows(query) == expected
+    table = RestCatalog("timelake", uri=catalog).load_table("iot.readings")
+    assert table.current_snapshot().summary["total-records"] == str(4 + len(expected))
+    assert len(table.scan(row_filter="device >= 10").to_arrow()) == len(expected)
+    warehouse.timelake("maintain", "iot.readings")
+    assert warehouse.rows(query) == expected
+
+
+def test_two_load_the_same_day(client: RestCatalog, warehouse: Warehouse) -> None:
+    """Each replaces the rows of a day that has none yet. PyIceberg commits that as an append."""
+    day = "time >= '2026-01-03T00:00:00+00:00' and time < '2026-01-04T00:00:00+00:00'"
+    midnight = 2 * 24 * 60
+    first, second = client.load_table("iot.readings"), client.load_table("iot.readings")
+    first.overwrite(readings((midnight, 7, 1.0)), day)
+    # After the 409 it looks for rows that it would have had to replace.
+    with pytest.raises(ValidationException, match="Added data files were found"):
+        second.overwrite(readings((midnight + 1, 7, 2.0)), day)
+    assert warehouse.rows("SELECT value FROM iot.readings WHERE device = 7") == [("1.0",)]
+    second.refresh().overwrite(readings((midnight + 1, 7, 2.0)), day)
+    assert warehouse.rows("SELECT value FROM iot.readings WHERE device = 7") == [("2.0",)]
+
+
+@pytest.mark.parametrize(
+    ("setting", "says"), [("rebasing_all", {}), ("catalog", REBASE)], ids=["for everybody", "since it asked"]
+)
+def test_two_load_the_same_day_on_top_of_each_other(
+    warehouse: Warehouse, request: pytest.FixtureRequest, setting: str, says: dict[str, str]
+) -> None:
+    """Nobody looks, and the day has the rows of both. So the catalog doesn't do this unless it is asked to."""
+    day = "time >= '2026-01-03T00:00:00+00:00' and time < '2026-01-04T00:00:00+00:00'"
+    midnight = 2 * 24 * 60
+    client = RestCatalog("timelake", uri=request.getfixturevalue(setting), **says)
+    first, second = client.load_table("iot.readings"), client.load_table("iot.readings")
+    first.overwrite(readings((midnight, 7, 1.0)), day)
+    second.overwrite(readings((midnight + 1, 7, 2.0)), day)
+    assert warehouse.rows("SELECT value FROM iot.readings WHERE device = 7 ORDER BY time") == [("1.0",), ("2.0",)]
+
+
 def test_deletes_by_rewriting_files(client: RestCatalog, warehouse: Warehouse) -> None:
     table = client.load_table("iot.readings")
     table.delete("device = 1")
@@ -222,6 +313,45 @@ def test_deletes_by_rewriting_files(client: RestCatalog, warehouse: Warehouse) -
     with pytest.raises(BadRequestError, match="timelake maintain"):
         table.delete("device = 1")
     assert warehouse.rows("SELECT value FROM iot.readings WHERE device = 2 ORDER BY time") == [("12.0",), ("11.0",)]
+
+
+def test_merges_manifests(client: RestCatalog, warehouse: Warehouse) -> None:
+    """The client writes what older manifests say into its own, which replaces them. No file may get lost that way."""
+    before = warehouse.rows(COUNTS)
+    table = client.load_table("iot.readings")
+    with table.transaction() as transaction:
+        transaction.set_properties({"commit.manifest-merge.enabled": "true", "commit.manifest.min-count-to-merge": "2"})
+    for minute in range(3):
+        table.append(readings((minute, 3, 1.0)))
+    snapshot = table.current_snapshot()
+    assert snapshot is not None
+    (merged,) = snapshot.manifests(table.io)
+    assert merged.existing_files_count, "files that others wrote are kept"
+    assert warehouse.rows(COUNTS) == [*before, ("3", "3", "3.0")]
+
+
+def test_rollups_lose_the_rows_that_it_deletes(client: RestCatalog, warehouse: Warehouse) -> None:
+    grouped = "FROM iot.readings GROUP BY device, bucket"
+    buckets = (
+        f"SELECT device, time_bucket(INTERVAL '1 day', time) AS bucket, count(*) AS n, sum(value) AS total {grouped}"
+    )
+    warehouse.timelake("sql", f"CREATE MATERIALIZED ROLLUP iot.readings_1d AS {buckets}")
+    by_rollup = f"SELECT device, date_part('day', bucket) AS day, n, total FROM ({buckets}) ORDER BY 1, 2"  # noqa: S608  # no input
+    stored = "SELECT device, date_part('day', bucket) AS day, n, total FROM iot.readings_1d ORDER BY 1, 2"
+    table = client.load_table("iot.readings")
+    day_two = "time >= '2026-01-02T00:00:00+00:00'"
+    changes = [
+        (lambda: table.delete("device = 1"), [("2", "1", "1", "10.0"), ("2", "2", "1", "11.0")]),
+        (lambda: table.overwrite(readings((1440, 2, 7.0)), day_two), [("2", "1", "1", "10.0"), ("2", "2", "1", "7.0")]),
+        (lambda: table.delete(day_two), [("2", "1", "1", "10.0")]),
+    ]
+    for change, expected in changes:
+        change()
+        assert warehouse.rows(by_rollup) == expected
+        warehouse.timelake("maintain", "iot.readings")
+        assert warehouse.rows(stored) == expected
+        assert warehouse.rows(by_rollup) == expected
+        table.refresh()
 
 
 def test_creates_tables(client: RestCatalog, warehouse: Warehouse) -> None:
@@ -313,3 +443,92 @@ def test_what_timelake_relies_on_stays(client: RestCatalog, warehouse: Warehouse
         ("2.5", ""),
         ("9.0", "new"),
     ]
+
+
+def test_scans_planned_by_the_catalog(client: RestCatalog, warehouse: Warehouse, catalog: str) -> None:
+    """PyIceberg plans a scan itself, or asks the catalog (`scan-planning-mode`). It gets the same rows."""
+    old = client.load_table("iot.readings").metadata.current_snapshot_id
+    for minute in range(3):
+        warehouse.append(
+            "iot.readings", f"time,device,value\n2026-01-0{minute + 2}T00:00:00Z,{minute + 5},{minute}.5\n"
+        )
+    own = client.load_table("iot.readings")
+    asking = RestCatalog("timelake", uri=catalog, **{"scan-planning-mode": "server"}).load_table("iot.readings")
+    order = [("time", "ascending"), ("device", "ascending")]
+    filters = {
+        "device = 2": 2,
+        "device != 2": 5,
+        "device in (1, 5)": 2,
+        "value > 1.0 and value < 3": 3,
+        "not (value > 1.0)": 1,
+        "value is null or device = 6": 1,
+        "time >= '2026-01-03T00:00:00+00:00'": 2,
+        "device > 100": 0,
+    }
+    for row_filter, most in filters.items():
+        planned = {task.file.file_path for task in asking.scan(row_filter=row_filter).plan_files()}
+        assert planned <= {task.file.file_path for task in own.scan().plan_files()}
+        assert len(planned) <= most, row_filter
+        rows = own.scan(row_filter=row_filter).to_arrow().sort_by(order)
+        assert asking.scan(row_filter=row_filter).to_arrow().sort_by(order) == rows
+        # It takes a file that comes without a filter for one whose rows all count.
+        assert asking.scan(row_filter=row_filter).count() == rows.num_rows
+    assert asking.scan(snapshot_id=old).to_arrow().num_rows == 4
+    assert asking.scan(row_filter="device = 2", snapshot_id=old, selected_fields=("value",)).to_arrow().num_rows == 2
+
+
+def test_plans_of_a_table_with_two_partitionings(client: RestCatalog, catalog: str) -> None:
+    """A table of PyIceberg's own: each file is planned with the partitioning that it was written in."""
+    table = client.create_table("iot.plain", SCHEMA)
+    table.append(readings((0, 1, 1.0), (1, 2, 2.0)))
+    with table.update_spec() as spec:
+        spec.add_identity("device")
+    table.append(readings((2, 1, 3.0), (3, 2, 4.0)))
+    asking = RestCatalog("timelake", uri=catalog, **{"scan-planning-mode": "server"}).load_table("iot.plain")
+
+    def files(table: Table, row_filter: str) -> set[tuple[str, int, str, int]]:
+        tasks = [task.file for task in table.scan(row_filter=row_filter).plan_files()]
+        return {(file.file_path, file.spec_id, str(file.partition), file.record_count) for file in tasks}
+
+    assert files(asking, "value > 0") == files(client.load_table("iot.plain"), "value > 0")
+    assert len(files(asking, "device = 2")) == 2
+    assert asking.scan(row_filter="device = 2").to_arrow()["value"].to_pylist() == [4.0, 2.0]
+
+
+def test_reads_a_table_that_maintenance_repaired(warehouse: Warehouse) -> None:
+    """A machine whose clock was behind made the table's newest version, as Timelake 0.7.0 let it."""
+    warehouse.append("iot.readings", "time,device,value\n2024-01-02 00:00:00,2,3.0\n")
+    directory = warehouse.path / "iot" / "readings" / "metadata"
+    history = StaticTable.from_metadata(versions(directory)[-1].as_uri()).history()
+    for ahead_ms in (120_000, 0):
+        newest = versions(directory)[-1]
+        metadata = json.loads(newest.read_text())
+        before = {"timestamp-ms": metadata["last-updated-ms"], "metadata-file": newest.as_uri()}
+        metadata["metadata-log"] = [*metadata.get("metadata-log", []), before]
+        metadata["last-updated-ms"] = metadata["snapshots"][-1]["timestamp-ms"] + ahead_ms
+        (directory / f"v{len(versions(directory)) + 1}.metadata.json").write_text(json.dumps(metadata))
+    rows = warehouse.rows(COUNTS)
+
+    warehouse.timelake("maintain", "iot.readings", "--no-compact", "--no-expire")
+    table = StaticTable.from_metadata(versions(directory)[-1].as_uri())
+    times = [entry.timestamp_ms for entry in table.metadata.metadata_log] + [table.metadata.last_updated_ms]
+    assert times == sorted(times)
+    found = table.scan().to_arrow().group_by("device").aggregate([("value", "count"), ("value", "sum")])
+    assert [tuple(map(str, row.values())) for row in found.sort_by("device").to_pylist()] == rows
+    assert warehouse.rows(COUNTS) == rows
+    # The rows of each snapshot are still found, by its id and by its time.
+    first, second = history
+    assert table.history() == history
+    for entry, expected in ((first, 4), (second, 5)):
+        assert table.scan(snapshot_id=entry.snapshot_id).count() == expected
+        found_then = table.snapshot_as_of_timestamp(entry.timestamp_ms)
+        assert found_then is not None
+        assert found_then.snapshot_id == entry.snapshot_id
+    warehouse.timelake("rollback", "iot.readings", str(first.snapshot_id))
+    assert StaticTable.from_metadata(versions(directory)[-1].as_uri()).scan().count() == 4
+    assert warehouse.rows(COUNTS) != rows
+
+
+def versions(directory: Path) -> list[Path]:
+    """The metadata files of a table, by their number."""
+    return sorted(directory.glob("v*.metadata.json"), key=lambda file: int(file.name.split(".")[0][1:]))

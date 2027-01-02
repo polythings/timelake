@@ -4,7 +4,8 @@
 //! reads, so memory is a window per input and the row group being written; a cap on the bytes one
 //! run rewrites keeps a run within a request's CPU time. Rollups are left to the engine.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,10 +22,13 @@ use parquet::file::reader::{ChunkReader, Length};
 use crate::append::PartitionFiles;
 use crate::batch_ids::{Committed, IdFiles, Leaving, Limits, Lost, NextRecord, Sources};
 use crate::bounds::{self, Bound};
+use crate::changed_rows::{ChangedRows, OldRows, changed_times};
 use crate::commit::{Attempts, Change, MAX_ATTEMPTS, Published, commit, find, publish, reload, still_there};
 use crate::error::{WriteError, WriteResult};
 use crate::footer;
-use crate::iceberg::{DataFile, Entry, ManifestFile, read_manifest, read_manifest_list, time_partition};
+use crate::iceberg::{
+    DataFile, Entry, ManifestFile, Status, is_deletes, read_manifest, read_manifest_list, time_partition,
+};
 use crate::layout::{batch_ids_prefix, expired_files_prefix, in_store, metadata_uri, table_location};
 use crate::merge::{Merge, MergeOptions, Step};
 use crate::metadata::{Snapshot, SnapshotRef, TimelakeMetadata};
@@ -32,10 +36,12 @@ use crate::name::TableName;
 use crate::rows::{align_batch, stable_sort};
 use crate::store::{Host, uuid_v4};
 use crate::table::{TableState, commits, live};
-use crate::{property, summary};
+use crate::times::after;
+use crate::{Chunk, property, summary};
 
 mod expired;
 mod plan;
+mod times;
 mod turn;
 
 pub use expired::*;
@@ -64,13 +70,17 @@ pub async fn maintain<H: Host>(
     table: TableState,
     opts: &MaintainOptions,
 ) -> WriteResult<(TableState, MaintainReport)> {
+    let started = host.now_ms();
+    let (table, times_put_in_order) = Box::pin(times::put_in_order(host, table)).await?;
     let lost = if opts.expire { replace_lost_ids(host, &table).await? } else { 0 };
     let (table, mut report) = Box::pin(maintain_this(host, table, opts)).await?;
-    report.batch_id_files_lost = lost;
+    (report.batch_id_files_lost, report.times_put_in_order) = (lost, times_put_in_order);
+    report.duration = since(host, started);
     Ok((table, report))
 }
 
-/// Like [`maintain`], after an append: without a look at files that nothing but another program deletes.
+/// Like [`maintain`], after an append: without a look at files that nothing but another program deletes, or at the
+/// table's times, which the append has put in order.
 pub(crate) async fn maintain_this<H: Host>(
     host: &H,
     table: TableState,
@@ -89,8 +99,12 @@ pub(crate) async fn maintain_this<H: Host>(
     if opts.expire {
         table = Box::pin(expire(host, table, &mut report)).await?;
     }
-    report.duration = Duration::from_millis(u64::try_from(host.now_ms().saturating_sub(started)).unwrap_or(0));
+    report.duration = since(host, started);
     Ok((table, report))
+}
+
+fn since<H: Host>(host: &H, started_ms: i64) -> Duration {
+    Duration::from_millis(u64::try_from(host.now_ms().saturating_sub(started_ms)).unwrap_or(0))
 }
 
 /// Drops whole time partitions entirely older than the retention period.
@@ -412,14 +426,23 @@ async fn input_footer<H: Host>(host: &H, table: &TableState, e: &Entry) -> Write
     }
 }
 
-/// A live file as planning sees it, before anything looked at its columns and its order; `time_id` is the time column's
-/// field id.
-fn plan_file(e: &Entry, time_id: Option<i32>) -> PlanFile<'_> {
+/// The oldest and the newest time in a file, as its entry records them; `time_id` is the time column's field id.
+fn time_bounds(file: &DataFile, time_id: Option<i32>) -> (Option<i64>, Option<i64>) {
     // Every timestamp bound is a long in Iceberg's encoding, whatever its unit.
-    let time = |bound: Option<&Vec<u8>>| match bounds::decode(&crate::IcebergType::Timestamptz, bound?) {
+    let time = |bounds: &BTreeMap<i32, Vec<u8>>| match bounds::decode(
+        &crate::IcebergType::Timestamptz,
+        bounds.get(&time_id?)?,
+    ) {
         Some(Bound::Int(t)) => Some(t),
         _ => None,
     };
+    (time(&file.lower_bounds), time(&file.upper_bounds))
+}
+
+/// A live file as planning sees it, before anything looked at its columns and its order; `time_id` is the time column's
+/// field id.
+fn plan_file(e: &Entry, time_id: Option<i32>) -> PlanFile<'_> {
+    let (oldest_time, newest_time) = time_bounds(&e.file, time_id);
     PlanFile {
         path: &e.file.path,
         partition: time_partition(&e.file),
@@ -427,8 +450,8 @@ fn plan_file(e: &Entry, time_id: Option<i32>) -> PlanFile<'_> {
         sequence_number: e.sequence_number,
         added_by: e.file_sequence_number,
         sorted: true,
-        oldest_time: time_id.and_then(|id| time(e.file.lower_bounds.get(&id))),
-        newest_time: time_id.and_then(|id| time(e.file.upper_bounds.get(&id))),
+        oldest_time,
+        newest_time,
         matches: true,
     }
 }
@@ -713,7 +736,8 @@ async fn read_footer<H: Host>(host: &H, path: &str, size: u64) -> WriteResult<Ar
 async fn expire<H: Host>(host: &H, table: TableState, report: &mut MaintainReport) -> WriteResult<TableState> {
     let mut table = table;
     let lists = RunLists::new(&table.location, &table.id().table_uuid);
-    let mut run = ExpiryRun { lists, manifests: Manifests::default() };
+    let manifests = Manifests { times: FileTimes::of(&table), ..Manifests::default() };
+    let mut run = ExpiryRun { lists, manifests };
     // Built again on the newer version when another writer publishes first, as a commit is.
     let mut attempts = Attempts::new(host, &table);
     loop {
@@ -756,8 +780,9 @@ enum Expiry {
 /// down the files only those use.
 async fn publish_expiry<H: Host>(host: &H, table: &TableState, run: &mut ExpiryRun) -> WriteResult<Expiry> {
     let snapshots = table.metadata.snapshot_list();
-    let times: Vec<SnapshotTime> =
-        snapshots.iter().map(|s| SnapshotTime { id: s.id, timestamp_ms: s.timestamp_ms }).collect();
+    let time =
+        |s: &SnapshotRef| SnapshotTime { id: s.id, sequence_number: s.sequence_number, timestamp_ms: s.timestamp_ms };
+    let times: Vec<SnapshotTime> = snapshots.iter().map(time).collect();
     let (current, referenced) = (table.metadata.current_snapshot_id(), table.metadata.referenced_snapshots());
     let now_ms = host.now_ms();
     let ids = run.lists.snapshots(expired_snapshots(&table.contract, &times, current, &referenced, now_ms));
@@ -793,7 +818,8 @@ async fn publish_expiry<H: Host>(host: &H, table: &TableState, run: &mut ExpiryR
         host.put(&uri, bytes).await?;
     }
     let previous = metadata_uri(&table.location, table.version);
-    let mut metadata = table.metadata.without_snapshots(&ids, &previous, host.now_ms())?;
+    let at = after(table.metadata.last_updated_ms(), host.now_ms());
+    let mut metadata = table.metadata.without_snapshots(&ids, &previous, at)?;
     if record.replaces() {
         metadata = metadata.with_property(property::BATCH_ID_RECORD, record.uri())?;
     }
@@ -806,6 +832,13 @@ async fn publish_expiry<H: Host>(host: &H, table: &TableState, run: &mut ExpiryR
     if rolled_back != table.contract.rolled_back {
         metadata = metadata.with_property(property::ROLLED_BACK, Some(&rolled_back.to_string()))?;
     }
+    // Or that another program changed rows.
+    let (known, history) = (table.contract.changed_rows.as_ref(), table.metadata.past_commits());
+    let ids: HashSet<i64> = ids.into_iter().collect();
+    let times = run.manifests.changed_times(table, ChangedRows::needed(&history, &ids));
+    if let Some(changed) = ChangedRows::updated(known, &history, &ids, &times) {
+        metadata = metadata.with_property(property::CHANGED_ROWS, Some(&changed.to_string()))?;
+    }
     // Loaded first: metadata this Timelake can't load is never committed.
     let next = TableState::from_metadata(&table.location, table.version + 1, metadata)?;
     // Without a snapshot of its own, one that was refused and is in the table all the same does no harm: what it expired
@@ -813,16 +846,8 @@ async fn publish_expiry<H: Host>(host: &H, table: &TableState, run: &mut ExpiryR
     if !matches!(publish(host, table, &next).await?, Published::Yes) {
         return Ok(Expiry::Lost);
     }
-    // Expiry keeps the current snapshot: its files, index and footers stay.
-    let table = Box::new(TableState {
-        files: table.files.clone(),
-        earlier: table.earlier.clone(),
-        manifest_list: table.manifest_list.clone(),
-        last_values: table.last_values.clone(),
-        footers: table.footers.clone(),
-        batch_ids,
-        ..next
-    });
+    // Expiry keeps the current snapshot.
+    let table = Box::new(TableState { batch_ids, ..next.with_rows_of(table) });
     Ok(Expiry::Published { table, snapshots: ids.len(), outside })
 }
 
@@ -1106,8 +1131,71 @@ async fn waiting_lists<H: Host>(host: &H, table: &TableState) -> WriteResult<Vec
 struct Manifests {
     /// The manifests of a manifest list.
     lists: HashMap<String, Vec<ManifestFile>>,
-    /// The data files of a manifest.
-    files: HashMap<String, Vec<String>>,
+    /// What a manifest has.
+    files: HashMap<String, ManifestFiles>,
+    times: FileTimes,
+}
+
+/// What a manifest says of data files.
+struct ManifestFiles {
+    /// Those it has.
+    live: Vec<String>,
+    /// The start of the partition of each of those, with the file's sequence number.
+    partitions: Vec<(i64, i64)>,
+    /// The time of the rows in each file that the manifest's own commit added or removed, `None` if it isn't known, and
+    /// the file's sequence number.
+    changed: Vec<(Option<Range<i64>>, i64)>,
+}
+
+impl ManifestFiles {
+    /// Reads manifest `m`. Entries marked deleted only record a removal.
+    fn read(m: &ManifestFile, bytes: &[u8], times: &FileTimes) -> WriteResult<Self> {
+        let entries = read_manifest(m, bytes)?;
+        let changed = entries.iter().filter(|e| e.status != Status::Existing);
+        Ok(Self {
+            live: live(&entries).map(|e| e.file.path.clone()).collect(),
+            partitions: live(&entries)
+                .filter_map(|e| Some((times.partition(m, &e.file)?.start, e.sequence_number)))
+                .collect(),
+            changed: changed.map(|e| (times.rows(m, &e.file), e.sequence_number)).collect(),
+        })
+    }
+}
+
+/// Finds out the time (µs since the epoch) that a table's files have rows of.
+#[derive(Default)]
+struct FileTimes {
+    time_id: Option<i32>,
+    chunk: Option<Chunk>,
+    /// The partition spec that `chunk` stands for.
+    spec: Option<i32>,
+    /// Whether the partition of every file is [that of its rows' times](crate::contract::Contract::partitions_tell_times).
+    all_told: bool,
+}
+
+impl FileTimes {
+    fn of(table: &TableState) -> Self {
+        let spec = table.metadata.partition_spec_json().ok().map(|(id, _)| id);
+        let all_told = table.contract.partitions_tell_times();
+        Self { time_id: time_field_id(table), chunk: table.contract.chunk, spec, all_told }
+    }
+
+    /// The time of the partition that `file`, one of manifest `m`, is in.
+    fn partition(&self, m: &ManifestFile, file: &DataFile) -> Option<Range<i64>> {
+        let (chunk, value) = (self.chunk?, time_partition(file).filter(|_| Some(m.partition_spec_id) == self.spec)?);
+        let times = chunk.start_micros(value).ok()?..chunk.end_micros(value).ok()?;
+        let (oldest, newest) = time_bounds(file, self.time_id);
+        let has_all = || oldest.is_some_and(|t| times.start <= t) && newest.is_some_and(|t| t < times.end);
+        (self.all_told || has_all()).then_some(times)
+    }
+
+    /// The time of the rows in `file`, one of manifest `m`. A file with deletes applies to the rows of its partition.
+    fn rows(&self, m: &ManifestFile, file: &DataFile) -> Option<Range<i64>> {
+        match time_bounds(file, self.time_id) {
+            (Some(oldest), Some(newest)) if !is_deletes(file.content) => Some(oldest..newest.saturating_add(1)),
+            _ => self.partition(m, file),
+        }
+    }
 }
 
 impl Manifests {
@@ -1153,17 +1241,29 @@ impl Manifests {
         let mut read_files = vec![];
         while let Some((m, bytes)) = bytes.next().await {
             if let Some(bytes) = bytes? {
-                read_files.push((m.path.clone(), live_files(m, &bytes)?));
+                read_files.push((m.path.clone(), ManifestFiles::read(m, &bytes, &self.times)?));
             }
         }
         drop(bytes);
         self.files.extend(read_files);
-        out.extend(manifests.iter().filter_map(|(_, m)| self.files.get(&m.path)).flatten().cloned());
+        let files = manifests.iter().filter_map(|(_, m)| self.files.get(&m.path));
+        out.extend(files.flat_map(|files| files.live.iter().cloned()));
         Ok(out)
     }
-}
 
-/// The data files manifest `m` has.
-fn live_files(m: &ManifestFile, bytes: &[u8]) -> WriteResult<Vec<String>> {
-    Ok(live(&read_manifest(m, bytes)?).map(|e| e.file.path.clone()).collect())
+    /// The time of the rows that each of `snapshots` changed, by the manifests [`Self::reachable`] has read. One it
+    /// can't be told for is left out.
+    fn changed_times(&self, table: &TableState, snapshots: Vec<(i64, OldRows)>) -> HashMap<i64, Vec<Range<i64>>> {
+        let uris: HashMap<i64, String> =
+            table.metadata.snapshot_list().into_iter().map(|s| (s.id, s.manifest_list)).collect();
+        let times = |(id, rows)| {
+            let manifests = self.lists.get(uris.get(&id)?)?;
+            let of = |m: &ManifestFile| Some((m.added_snapshot_id == id, self.files.get(&m.path)?));
+            let files = manifests.iter().map(of).collect::<Option<Vec<_>>>()?;
+            let own = files.iter().filter(|(own, _)| *own).flat_map(|(_, f)| f.changed.iter().cloned());
+            let left = files.iter().flat_map(|(_, f)| f.partitions.iter().copied());
+            Some((id, changed_times(rows, own, left)?))
+        };
+        snapshots.into_iter().filter_map(times).collect()
+    }
 }

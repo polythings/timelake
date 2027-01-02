@@ -20,12 +20,20 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # Pull requests read main's caches of Cargo and uv, but store none. Only their own later runs could read theirs, a set
+  # takes about 3.5 GB, and above 10 GB for the repository GitHub deletes caches, main's among them. The price: a pull
+  # request that changes Cargo.lock compiles the dependencies in each of its runs.
+  SAVE_CACHES: ${{ github.ref == 'refs/heads/main' }}
 
 jobs:
   rust:
     name: Rust (engine, CLI, Python bindings)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
+    env:
+      # Most of the tests' time is spent in the dependencies, which come from the cache. Timelake's own crates would take
+      # longer to optimize at each change than their tests gain. Debug assertions and overflow checks stay on in both.
+      OPTIMIZE_DEPENDENCIES: profile.test.package."*".opt-level=1
     services:
       rustfs: # an S3-compatible server on localhost, for the tests of commits on S3
         image: rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
@@ -46,6 +54,9 @@ jobs:
           python-version-file: .python-version
       - run: rustup toolchain install   # from rust-toolchain.toml
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: optimized-dependencies   # the cache's name doesn't have the profile of the tests in it
+          save-if: ${{ env.SAVE_CACHES }}
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: timelake-format by itself, with the features that others turn on
@@ -58,7 +69,12 @@ jobs:
           for features in "" http mqtt kinesis; do
             cargo clippy -p timelake-ingest --all-targets --no-default-features --features "$features" -- -D warnings
           done
-      - run: cargo test --workspace
+      - run: cargo test --workspace --config "$OPTIMIZE_DEPENDENCIES"
+      - name: The MQTT input, which isn't in the default features
+        run: |
+          cargo clippy -p timelake-ingest --features mqtt --all-targets -- -D warnings
+          cargo test -p timelake-ingest --features mqtt --config "$OPTIMIZE_DEPENDENCIES" --lib of_a_broker
+          cargo test -p timelake-ingest --features mqtt --config "$OPTIMIZE_DEPENDENCIES" --test mqtt
       - name: Commits on an S3-compatible server
         env:
           AWS_ACCESS_KEY_ID: testkey
@@ -68,7 +84,8 @@ jobs:
           TIMELAKE_TEST_S3_BUCKET: timelake-test
         run: |
           aws s3api create-bucket --endpoint-url "$TIMELAKE_TEST_S3_ENDPOINT" --bucket "$TIMELAKE_TEST_S3_BUCKET"
-          cargo test --workspace --test s3_compatible -- --ignored   # --workspace: what the step before built
+          # The same options as in the step before, so that nothing is built again.
+          cargo test --workspace --config "$OPTIMIZE_DEPENDENCIES" --test s3_compatible -- --ignored
 
   wasm:
     name: WASM reader
@@ -86,6 +103,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: crates/timelake-wasm
+          save-if: ${{ env.SAVE_CACHES }}
       - run: cargo fmt --manifest-path crates/timelake-wasm/Cargo.toml --check
       - run: cargo clippy --manifest-path crates/timelake-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
       - run: cargo clippy --manifest-path crates/timelake-wasm/Cargo.toml --all-targets -- -D warnings
@@ -99,12 +117,18 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: ${{ env.SAVE_CACHES }}
       - run: rustup toolchain install   # from rust-toolchain.toml
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ env.SAVE_CACHES }}
       - run: uv sync --locked
       - run: uv run --no-sync ruff format --check .
       - run: uv run --no-sync ruff check .
       - run: uv run --no-sync ty check
+      - name: Specs and decision records match their indexes, and no number is used twice
+        run: uv run --no-sync python scripts/spec_index.py --check
       - run: uv run --no-sync pytest crates/timelake-py/tests
       # PyIceberg and DuckDB on the REST catalog, compared with the CLI's reads. DuckDB's package has no extensions.
       # They are for one version of it: a download is kept until that changes, and tried a few times.
@@ -114,11 +138,11 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.duckdb/extensions
-          key: duckdb-extensions-${{ steps.duckdb.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
+          key: duckdb-extensions-3-${{ steps.duckdb.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
       - if: steps.extensions.outputs.cache-hit != 'true'
         run: |
           for wait in 5 15 45 0; do
-            uv run --no-sync python -c "import duckdb; duckdb.execute('INSTALL httpfs; INSTALL avro; INSTALL iceberg')" && exit 0
+            uv run --no-sync python -c "import duckdb; duckdb.execute('INSTALL httpfs; INSTALL avro; INSTALL iceberg; INSTALL ducklake; INSTALL sqlite; INSTALL delta')" && exit 0
             sleep "$wait"
           done
           exit 1
@@ -151,6 +175,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: ${{ env.SAVE_CACHES }}
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: bench/tools/s3proxy/go.mod
@@ -158,6 +184,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true # a count that differs isn't a reason to compile everything again
+          save-if: ${{ env.SAVE_CACHES }}
       - run: cargo build -p timelake-cli
       - run: uv sync --locked
       - name: The counting proxy
@@ -216,6 +243,8 @@ jobs:
           bun-version-file: dashboard/package.json
       - run: rustup toolchain install   # from rust-toolchain.toml
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ env.SAVE_CACHES }}
       - run: cargo build -p timelake-cli
       - run: bun install --frozen-lockfile
       - run: bun test
@@ -253,6 +282,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: bench/rust-reader
+          save-if: ${{ env.SAVE_CACHES }}
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
 

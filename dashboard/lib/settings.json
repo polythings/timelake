@@ -111,13 +111,25 @@
     "default": {
       "value": "1h"
     },
-    "description": "Inline maintenance rewrites a partition whole (sorted, duplicates removed) once the table holds data newer than the partition's end by this much and the partition has two small files, whether the append touched it or not. `off` leaves it to the size tiers.",
+    "description": "Inline maintenance rewrites a partition whole (sorted, duplicates removed) once the table holds data newer than the partition's end by this much and the partition has two small files, whether the append touched it or not. Rows from the future count as rows of now. `off` leaves it to the size tiers.",
     "kind": "duration or off",
     "levels": ["table", "call"],
     "name": "compact-cold-after",
     "property": "timelake.compact-cold-after",
     "since": "0.5.0",
     "sql": "timelake.compact_cold_after"
+  },
+  {
+    "default": {
+      "value": "15000000"
+    },
+    "description": "The maintenance after one append stops refreshing rollups once it has read about this many values of the table, which are rows times its columns, for all rollups together. The next appends go on, without waiting for the refresh interval. Only a single bucket that has more is computed at once. So an append after a load of history doesn't wait until all its buckets are computed. Until they are, queries read the table's rows for them. `off` refreshes all at once.",
+    "kind": "count or off",
+    "levels": ["table"],
+    "name": "inline-maintenance-values",
+    "property": "timelake.inline-maintenance-values",
+    "since": "0.8.0",
+    "sql": "timelake.inline_maintenance_values"
   },
   {
     "default": {
@@ -217,6 +229,18 @@
   },
   {
     "default": {
+      "value": "true"
+    },
+    "description": "For a query of some series, `tag = 'a'` or `tag IN (…)`, the Timelake reader reads the columns of the series key first and finds the rows of these series. Of the other columns, it then reads only those rows.",
+    "kind": "boolean",
+    "levels": ["table", "session"],
+    "name": "series-row-lookup",
+    "property": "timelake.series-row-lookup",
+    "since": "0.8.0",
+    "sql": "timelake.series_row_lookup"
+  },
+  {
+    "default": {
       "value": "0"
     },
     "description": "The most memory the session's queries may use together for sorts, aggregations, and joins; 0 is no limit. A query that needs more writes to temporary files (`spill-to-disk`), and fails where it can't. Leaves out the block and metadata caches, which have limits of their own, the batches a scan is decoding, and the rows that a window function holds. A limit under 16 MiB per core also lowers the number of partitions a query runs in.",
@@ -238,6 +262,18 @@
     "property": "timelake.spill-to-disk",
     "since": "0.8.0",
     "sql": "timelake.spill_to_disk"
+  },
+  {
+    "default": {
+      "value": "256"
+    },
+    "description": "How many temporary files (`spill-to-disk`) a query merges at the same time, about, all its partitions together. Each needs a buffer. With more files than that, it merges some of them into larger ones first, which writes their rows once more. 0 is no limit: then a large sort can run out of memory. Files are only open while a block of them is written or read, whatever this is set to.",
+    "kind": "count",
+    "levels": ["session"],
+    "name": "max-merged-spill-files",
+    "property": "timelake.max-merged-spill-files",
+    "since": "0.8.0",
+    "sql": "timelake.max_merged_spill_files"
   },
   {
     "default": {
@@ -445,6 +481,42 @@
   },
   {
     "default": {
+      "value": "auto"
+    },
+    "description": "On a rollup: what a refresh computes again. `series`: the series that got, lost, or changed rows, in the buckets in which they did. `time`: all series, in all buckets from the oldest to the newest row of each new file. `auto`: like `series`, but all series of a bucket in which at least a quarter of them changed. The rollup is the same either way.",
+    "kind": "auto, series, or time",
+    "levels": ["table"],
+    "name": "rollup-refresh-by",
+    "property": "timelake.rollup-refresh-by",
+    "since": "unreleased",
+    "sql": "timelake.rollup_refresh_by"
+  },
+  {
+    "default": {
+      "value": "false"
+    },
+    "description": "On a rollup: a refresh reads the stored rows of what it computes, and writes only those that differ. Worth it if many readings arrive more than once, since a refresh then often gives what is there already.",
+    "kind": "boolean",
+    "levels": ["table"],
+    "name": "rollup-skip-equal-rows",
+    "property": "timelake.rollup-skip-equal-rows",
+    "since": "unreleased",
+    "sql": "timelake.rollup_skip_equal_rows"
+  },
+  {
+    "default": {
+      "value": "5m"
+    },
+    "description": "On a rollup: maintenance and `CREATE` statements leave its first computation to the statement that is at it, until that hasn't committed anything for this long. Then it counts as stopped, and they go on. Set it above the time that one step takes. `0s` doesn't wait, `off` leaves a stopped one to `REFRESH`.",
+    "kind": "duration or off",
+    "levels": ["table"],
+    "name": "rollup-create-timeout",
+    "property": "timelake.rollup-create-timeout",
+    "since": "unreleased",
+    "sql": "timelake.rollup_create_timeout"
+  },
+  {
+    "default": {
       "value": "dictionary"
     },
     "description": "How data files encode float columns. `dictionary`: a dictionary of each column chunk's values, falling back to byte-stream-split once it outgrows its page. Sensor readings repeat values: a third of the size on the IIoT benchmark and up to twice as fast to scan on TSBS DevOps; random doubles cost 5% more space and 6% more scan time. `byte-stream-split`: byte-stream-split only. Applies to files written from then on.",
@@ -531,6 +603,18 @@
     "default": {
       "unset": "none"
     },
+    "description": "Which commits deleted or overwrote rows, and the time of those rows. The first rollup or the first maintenance begins it, and snapshot expiry adds the snapshots it removes. A rollup last refreshed before such a commit isn't used, and its next refresh computes its buckets of that time again.",
+    "kind": "JSON",
+    "levels": [],
+    "name": "changed-rows",
+    "property": "timelake.changed-rows",
+    "since": "0.8.0",
+    "sql": "timelake.changed_rows"
+  },
+  {
+    "default": {
+      "unset": "none"
+    },
     "description": "On a rollup: the raw table it summarises.",
     "kind": "table name",
     "levels": [],
@@ -574,6 +658,42 @@
     "property": "timelake.rollup-created-after",
     "since": "0.8.0",
     "sql": "timelake.rollup_created_after"
+  },
+  {
+    "default": {
+      "unset": "none"
+    },
+    "description": "On a rollup: `true` once a refresh has taken more than one step. Its snapshots say then how far that has come. If one doesn't, a release without that has committed.",
+    "kind": "boolean",
+    "levels": [],
+    "name": "rollup-in-parts",
+    "property": "timelake.rollup-in-parts",
+    "since": "0.8.0",
+    "sql": "timelake.rollup_in_parts"
+  },
+  {
+    "default": {
+      "unset": "none"
+    },
+    "description": "On a rollup: which run of `CREATE` or `REFRESH MATERIALIZED ROLLUP` computes it for the first time. Others leave that to it for as long as `rollup-create-timeout` says. It means nothing once the rollup has all of its buckets.",
+    "kind": "UUID",
+    "levels": [],
+    "name": "rollup-creating",
+    "property": "timelake.rollup-creating",
+    "since": "0.8.0",
+    "sql": "timelake.rollup_creating"
+  },
+  {
+    "default": {
+      "unset": "none"
+    },
+    "description": "On a rollup: the UUID of the raw table it was made from. If that is dropped, a new table with its name isn't taken for it.",
+    "kind": "UUID",
+    "levels": [],
+    "name": "rollup-source-uuid",
+    "property": "timelake.rollup-source-uuid",
+    "since": "0.8.0",
+    "sql": "timelake.rollup_source_uuid"
   },
   {
     "default": {

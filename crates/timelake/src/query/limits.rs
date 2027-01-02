@@ -3,6 +3,7 @@
 //! returns a part of its answer.
 
 use std::fmt;
+use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -10,7 +11,7 @@ use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, Tr
 use datafusion::config::ConfigOptions;
 use datafusion::error::{DataFusionError, Result as DfResult};
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
-use datafusion::execution::memory_pool::FairSpillPool;
+use datafusion::execution::memory_pool::{FairSpillPool, MemoryPool};
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::execution::{SessionStateBuilder, TaskContext};
 use datafusion::logical_expr::utils::{grouping_set_to_exprlist, split_conjunction_owned};
@@ -31,56 +32,106 @@ use super::provider::{Kind, TimelakeProvider, scan_under};
 use super::rollup::{bucket, unalias};
 use super::route::time_bounds;
 use super::settings::session;
+use super::spill::SpillFiles;
 use crate::error::{Error, Result};
 use crate::property;
 
 /// With a memory limit, a query runs in at most one partition per this much of it: every partition of a sort or an
 /// aggregation needs some memory before it can spill.
 const PARTITION_MEMORY: usize = 16 << 20;
+/// The default of `max-merged-spill-files`. Each of these files needs a buffer, so a sort with more can run out of memory.
+const MERGED_SPILL_FILES: u64 = 256;
 
 /// The memory of a session's queries, which they share.
-#[derive(Clone, Default)]
-pub(super) struct SessionMemory(Arc<Mutex<Option<LimitedRuntime>>>);
+#[derive(Clone)]
+pub(super) struct SessionMemory {
+    runtime: Arc<Mutex<Option<LimitedRuntime>>>,
+    /// At most one partition per this much of a limit.
+    per_partition: usize,
+}
 
-/// The runtime made for a limit.
-type LimitedRuntime = (MemoryLimit, Arc<RuntimeEnv>);
+impl Default for SessionMemory {
+    fn default() -> Self {
+        Self::with_partitions_of(PARTITION_MEMORY)
+    }
+}
 
-/// The settings `memory-limit` and `spill-to-disk`.
+/// The runtime made for a limit, and for queries with so many partitions.
+type LimitedRuntime = ((MemoryLimit, usize), Arc<RuntimeEnv>);
+
+/// The settings `memory-limit`, `spill-to-disk`, and `max-merged-spill-files`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MemoryLimit {
     bytes: usize,
     spill: bool,
+    /// How many temporary files a query may merge at once. 0 for any number.
+    merged_files: usize,
+}
+
+/// What the system says if a process can't have another open file.
+const NONE_LEFT: i32 = if cfg!(windows) { 4 } else { 24 };
+
+/// The errors of the system that `e` comes from. Arrow wraps those of a file that it writes, and others add the path.
+fn io_causes(e: &DataFusionError) -> impl Iterator<Item = &io::Error> {
+    std::iter::successors(Some(e as &dyn std::error::Error), |e| e.source()).filter_map(|e| e.downcast_ref())
 }
 
 impl MemoryLimit {
     fn of(options: &ConfigOptions) -> Option<Self> {
         let bytes = session::<u64>(options, property::MEMORY_LIMIT).filter(|&b| b > 0)?;
         let spill = session(options, property::SPILL_TO_DISK).unwrap_or(true);
-        Some(Self { bytes: usize::try_from(bytes).unwrap_or(usize::MAX), spill })
+        let merged_files = session::<u64>(options, property::MAX_MERGED_SPILL_FILES).unwrap_or(MERGED_SPILL_FILES);
+        let [bytes, merged_files] = [bytes, merged_files].map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+        Some(Self { bytes, spill, merged_files })
     }
 
     /// `config` with partitions and sort buffers that fit the limit.
-    fn fit(self, config: &mut SessionConfig) {
+    fn fit(self, partition_memory: usize, config: &mut SessionConfig) {
         let options = &mut config.options_mut().execution;
-        options.target_partitions = options.target_partitions.min(self.bytes / PARTITION_MEMORY).max(1);
+        options.target_partitions = self.partitions(partition_memory, options.target_partitions);
         let per_partition = self.bytes / options.target_partitions;
         options.sort_spill_reservation_bytes = options.sort_spill_reservation_bytes.min(per_partition / 4);
+    }
+
+    fn partitions(self, partition_memory: usize, most: usize) -> usize {
+        most.min(self.bytes / partition_memory).max(1)
+    }
+
+    /// Where queries with this many partitions write what doesn't fit. Each partition merges files of its own, and
+    /// takes several rounds for more than its part of them.
+    fn disk(self, partitions: usize) -> DiskManagerBuilder {
+        let disk = DiskManagerBuilder::default();
+        if !self.spill {
+            return disk.with_mode(DiskManagerMode::Disabled);
+        }
+        let merged = if self.merged_files == 0 { 0 } else { (self.merged_files / partitions).max(2) };
+        disk.with_temp_file_factory(Arc::new(SpillFiles::default())).with_max_spill_merge_fan_in(merged)
     }
 }
 
 impl SessionMemory {
-    /// The runtime of queries under `limit`: `base` with a pool of that size, kept until the limit changes.
-    fn runtime(&self, limit: MemoryLimit, base: &RuntimeEnv) -> DfResult<Arc<RuntimeEnv>> {
-        let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((_, runtime)) = current.as_ref().filter(|(l, _)| *l == limit) {
+    /// That of a session whose queries have at most one partition per `bytes` of a limit.
+    pub(super) fn with_partitions_of(bytes: usize) -> Self {
+        Self { runtime: Arc::default(), per_partition: bytes }
+    }
+
+    /// The runtime of queries under `limit` with this many `partitions`: `base` with a pool of that size, kept until one of
+    /// them changes.
+    fn runtime(&self, limit: MemoryLimit, partitions: usize, base: &RuntimeEnv) -> DfResult<Arc<RuntimeEnv>> {
+        let mut current = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, runtime)) = current.as_ref().filter(|(made_for, _)| *made_for == (limit, partitions)) {
             return Ok(runtime.clone());
         }
-        let mode = if limit.spill { DiskManagerMode::OsTmpDirectory } else { DiskManagerMode::Disabled };
+        // Queries that began under the same limit may still run, and go on sharing it.
+        let pool: Arc<dyn MemoryPool> = match current.as_ref() {
+            Some(((made_for, _), runtime)) if made_for.bytes == limit.bytes => runtime.memory_pool.clone(),
+            _ => Arc::new(FairSpillPool::new(limit.bytes)),
+        };
         let runtime = RuntimeEnvBuilder::from_runtime_env(base)
-            .with_memory_pool(Arc::new(FairSpillPool::new(limit.bytes)))
-            .with_disk_manager_builder(DiskManagerBuilder::default().with_mode(mode))
+            .with_memory_pool(pool)
+            .with_disk_manager_builder(limit.disk(partitions))
             .build_arc()?;
-        *current = Some((limit, runtime.clone()));
+        *current = Some(((limit, partitions), runtime.clone()));
         Ok(runtime)
     }
 
@@ -93,9 +144,10 @@ impl SessionMemory {
             return Ok(DataFrame::new(state, plan));
         }
         if let Some(limit) = memory {
-            let runtime = self.runtime(limit, state.runtime_env())?;
+            let partitions = limit.partitions(self.per_partition, state.config().target_partitions());
+            let runtime = self.runtime(limit, partitions, state.runtime_env())?;
             state = SessionStateBuilder::from(state).with_runtime_env(runtime).build();
-            limit.fit(state.config_mut());
+            limit.fit(self.per_partition, state.config_mut());
         }
         let optimizing = Optimizing::default();
         if timeout.is_some() {
@@ -188,9 +240,28 @@ impl QueryLimits {
         Ok(Arc::new(LimitedExec { input, limits: self, deadline }))
     }
 
-    /// `e`, saying which setting it comes from if memory ran out.
+    /// `e`, saying which setting it comes from if memory ran out, or the disk for what doesn't fit, or the files that a
+    /// process may have open.
     fn explain(&self, e: DataFusionError) -> DataFusionError {
-        let (Some(memory), DataFusionError::ResourcesExhausted(cause)) = (self.memory, e.find_root()) else { return e };
+        let Some(memory) = self.memory else { return e };
+        if io_causes(&e).any(|cause| cause.kind() == io::ErrorKind::StorageFull) {
+            return Error::LimitExceeded(format!(
+                "the disk of {} is full. A query writes there what doesn't fit into timelake.memory_limit, {} bytes. Raise \
+                 the limit, give temporary files another folder (TMPDIR), or read less: a shorter time range, fewer \
+                 columns, or fewer groups ({e})",
+                std::env::temp_dir().display(),
+                memory.bytes
+            ))
+            .into();
+        }
+        if io_causes(&e).any(|cause| cause.raw_os_error() == Some(NONE_LEFT)) {
+            return e.context(format!(
+                "the process has as many open files as it may, connections included. Let it have more (ulimit -n). Without \
+                 a memory limit, here {} bytes, queries open none for what doesn't fit",
+                memory.bytes
+            ));
+        }
+        let DataFusionError::ResourcesExhausted(cause) = e.find_root() else { return e };
         let spill = if memory.spill { "" } else { ", or allow timelake.spill_to_disk" };
         Error::LimitExceeded(format!(
             "the query needs more memory than timelake.memory_limit, {} bytes. Raise the limit{spill}, or read less: a \
@@ -457,6 +528,64 @@ mod tests {
         assert!(answer(&fails, "SELECT 1").await.is_ok());
         let lifted = session_with(fails, &[("memory_limit", "0")]).await;
         assert_eq!(answer(&lifted, GROUPS).await.unwrap(), unlimited);
+    }
+
+    #[test]
+    fn a_disk_without_room_and_too_many_open_files_say_what_to_change() {
+        let memory = Some(MemoryLimit { bytes: 1000, spill: true, merged_files: 256 });
+        let limits = QueryLimits { memory, ..Default::default() };
+        let in_a_writer = |e: io::Error| DataFusionError::from(arrow::error::ArrowError::from(e));
+        let at_a_path = |e: io::Error| io::Error::new(e.kind(), DataFusionError::IoError(e)).into();
+        for wrap in [DataFusionError::IoError, in_a_writer, at_a_path] {
+            let full = limits.explain(wrap(io::ErrorKind::StorageFull.into()));
+            let full = limit_of(Err(full.into()));
+            assert!(full.contains("TMPDIR") && full.contains("1000 bytes"), "{full}");
+            let none_left = || wrap(io::Error::from_raw_os_error(NONE_LEFT));
+            let said = Error::from(limits.explain(none_left())).to_string();
+            assert!(said.contains("ulimit -n") && said.contains("1000 bytes"), "{said}");
+            for (limits, e) in
+                [(limits.clone(), wrap(io::ErrorKind::NotFound.into())), (QueryLimits::default(), none_left())]
+            {
+                let said = limits.explain(e).to_string();
+                assert!(!said.contains("ulimit") && !said.contains("TMPDIR"), "{said}");
+            }
+        }
+    }
+
+    /// A query writes more temporary files than its process may have open, in a process of its own.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_query_writes_more_files_than_may_be_open() {
+        const OPEN: usize = 64;
+        const GROUPS: &str = "SELECT count(*), sum(n) FROM (SELECT value % 2000000 AS g, count(*) AS n \
+                              FROM generate_series(1, 2500000) GROUP BY g)";
+        if !crate::testing::has_few_open_files(OPEN, "query::limits::tests::a_query_writes_more_files_than_may_be_open")
+        {
+            return;
+        }
+        let limits = [("memory_limit", "2097152"), ("max_merged_spill_files", "16")];
+        let session = session_with(Session::new(faulty_lake().0), &limits).await;
+        let plan = answer(&session, &format!("EXPLAIN ANALYZE {GROUPS}")).await.unwrap();
+        let written = plan.split("spill_count=").skip(1).filter_map(|rest| {
+            let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+            rest[..digits].parse::<usize>().ok()
+        });
+        let written: usize = written.sum();
+        assert!(written > OPEN, "{written} files: {plan}");
+    }
+
+    #[test]
+    fn partitions_share_the_files_that_may_be_open() {
+        let memory = SessionMemory::default();
+        let limit = MemoryLimit { bytes: 1 << 30, spill: true, merged_files: 256 };
+        let runtime = |limit, partitions: usize| memory.runtime(limit, partitions, &RuntimeEnv::default()).unwrap();
+        let merged = |limit, partitions| runtime(limit, partitions).disk_manager.max_spill_merge_fan_in();
+        assert_eq!([1, 32, 200].map(|partitions| merged(limit, partitions)), [256, 8, 2]);
+        assert_eq!(merged(MemoryLimit { merged_files: 0, ..limit }, 32), 0);
+        // And the memory, until the limit is another.
+        let pool = runtime(limit, 1).memory_pool.clone();
+        assert!(Arc::ptr_eq(&pool, &runtime(MemoryLimit { merged_files: 16, ..limit }, 32).memory_pool));
+        assert!(!Arc::ptr_eq(&pool, &runtime(MemoryLimit { bytes: 1 << 20, ..limit }, 32).memory_pool));
     }
 
     /// An ASOF join keeps its whole right side, about 150 MB here. A second run finds the memory of the first free.

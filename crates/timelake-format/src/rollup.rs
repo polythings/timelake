@@ -153,6 +153,25 @@ impl FunctionFamily for GapFunction {
     }
 }
 
+/// What a value counts in a distribution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Weight {
+    /// Each row counts once.
+    Rows,
+    /// How long it held, until the next reading.
+    Time,
+}
+
+impl Weight {
+    /// The aggregate function that makes a distribution with this weight.
+    pub fn function(self) -> &'static str {
+        match self {
+            Self::Rows => "distribution",
+            Self::Time => "time_weighted_distribution",
+        }
+    }
+}
+
 /// An aggregate function a rollup stores: a bucket's rows give each exactly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -173,6 +192,8 @@ pub enum RollupFunction {
     LastValue,
     /// `m4`: the first, last, smallest and largest points.
     M4,
+    /// `distribution` or `time_weighted_distribution`: how the values are distributed.
+    Distribution(Weight),
     /// A signal aggregate's state, by its method; aggregates that don't depend on the method are
     /// always [`Method::ForwardFill`] (see [`RollupFunction::signal`]).
     Signal(SignalFunction, Method),
@@ -181,8 +202,18 @@ pub enum RollupFunction {
 }
 
 impl RollupFunction {
-    const PLAIN: [Self; 8] =
-        [Self::Count, Self::Sum, Self::Min, Self::Max, Self::Avg, Self::FirstValue, Self::LastValue, Self::M4];
+    const PLAIN: [Self; 10] = [
+        Self::Count,
+        Self::Sum,
+        Self::Min,
+        Self::Max,
+        Self::Avg,
+        Self::FirstValue,
+        Self::LastValue,
+        Self::M4,
+        Self::Distribution(Weight::Rows),
+        Self::Distribution(Weight::Time),
+    ];
 
     /// Signal aggregate `function` by `method`, which only the mean, the integral and the state
     /// depend on.
@@ -200,6 +231,7 @@ impl RollupFunction {
             Self::FirstValue => "first_value",
             Self::LastValue => "last_value",
             Self::M4 => "m4",
+            Self::Distribution(by) => by.function(),
             Self::Signal(..) | Self::Gap(..) => return None,
         })
     }
@@ -296,6 +328,8 @@ mod tests {
             ("count", RollupFunction::Count),
             ("first_value", RollupFunction::FirstValue),
             ("m4", RollupFunction::M4),
+            ("distribution", RollupFunction::Distribution(Weight::Rows)),
+            ("time_weighted_distribution", RollupFunction::Distribution(Weight::Time)),
             ("time_weighted_mean", RollupFunction::Signal(SignalFunction::Mean, Method::ForwardFill)),
             ("integral:linear", RollupFunction::Signal(SignalFunction::Integral, Method::Linear)),
             ("time_weighted_state:linear", RollupFunction::Signal(SignalFunction::State, Method::Linear)),

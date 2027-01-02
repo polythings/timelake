@@ -18,8 +18,8 @@ use timelake_format::{FORMAT_VERSION, FormatVersion, duration_millis};
 
 use crate::alter::update_properties;
 use crate::commit::{
-    Outcome, back_off, batch_ids, commit_index, gave_up, has_expired, operations_since, publish_retrying, rebase,
-    rows_writable,
+    Outcome, Wanted, back_off, batch_ids, commit_index, gave_up, has_expired, operations_since, publish_retrying,
+    rebase, rows_writable,
 };
 use crate::error::{Error, Result};
 use crate::maintain::{MaintainOptions, compaction_plan};
@@ -279,7 +279,7 @@ pub(crate) async fn build_index(table: &Table) -> Result<(Table, u64)> {
     let mut table = table.clone();
     // The newest rows but for those of the files `unread`.
     let (mut known, mut unread) = (None, table.clone());
-    let mut bytes = 0;
+    let (mut bytes, wanted) = (0, Wanted::default());
     for attempt in 1..=MAX_ATTEMPTS {
         let rows = match newest_rows(&unread).await {
             Ok((rows, read)) => {
@@ -298,7 +298,7 @@ pub(crate) async fn build_index(table: &Table) -> Result<(Table, u64)> {
             Some(known) => merge_latest(&table.schema(), table.contract(), &[known, rows.clone()])?.unwrap_or(rows),
             None => rows,
         };
-        let newer = match commit_index(&table, latest.clone()).await? {
+        let newer = match commit_index(&table, latest.clone(), &wanted).await? {
             Outcome::Committed(table, _) => return Ok((table, bytes)),
             Outcome::Outdated(newer) => newer,
         };
@@ -314,7 +314,7 @@ pub(crate) async fn build_index(table: &Table) -> Result<(Table, u64)> {
 
 /// The newest row of every series among the files of `table`, sorted as an index is. Of a row that was written twice it
 /// takes the later write, as appends and compaction do, also if queries on the table see both. And the bytes read.
-async fn newest_rows(table: &Table) -> Result<(RecordBatch, u64)> {
+pub(crate) async fn newest_rows(table: &Table) -> Result<(RecordBatch, u64)> {
     let Some(time_column) = &table.contract().time_column else {
         return Err(Error::invalid(format!("{} has no time column", table.name())));
     };

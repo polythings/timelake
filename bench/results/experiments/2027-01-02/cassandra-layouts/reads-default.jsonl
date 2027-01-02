@@ -1,0 +1,32 @@
+{"kind": "run", "started": "2027-01-02T06:32:18+00:00", "workload": "iiot", "scale": "tiny", "params": {"days": 2, "tags": 500, "seed": 20261015, "late": "20:6:uniform"}, "target": "local", "tuning": "default", "state": "maintained", "tables": {"reference": {"run": "20270102T062943Z-iiot-tiny-late-20pct-6h-uniform-local-default", "state": "maintained", "tables": null}, "cassandra": {"run": "20270102T062943Z-iiot-tiny-late-20pct-6h-uniform-local-default", "state": "maintained", "tables": null}}, "commit": "041d1153ff6f893cf5e6160818c28b84b893d8a5", "dirty": false, "machine": "aarch64 8 cores", "versions": {"duckdb": "2.0.1", "cassandra-driver": "3.30.1", "cassandra": "5.0.9"}, "mix": {"latest": 30.0, "alarms": 5.0, "latest-all": 5.0, "hour": 30.0, "range": 10.0, "day": 10.0, "days": 10.0}, "zipf": 1.1, "seed": 1, "clock": 2}
+{"kind": "reads", "system": "reference", "reader": "duckdb", "process": "kept", "read": "all", "reads": 200, "p50_ms": 34.22, "p90_ms": 55.62, "p99_ms": 275.1, "max_ms": 283.62}
+{"kind": "reads", "system": "reference", "reader": "duckdb", "process": "kept", "read": "alarms", "reads": 10, "p50_ms": 35.99, "p90_ms": 38.13, "p99_ms": 39.22, "max_ms": 39.34}
+{"kind": "reads", "system": "reference", "reader": "duckdb", "process": "kept", "read": "day", "reads": 19, "p50_ms": 29.45, "p90_ms": 36.92, "p99_ms": 38.29, "max_ms": 38.52}
+{"kind": "reads", "system": "reference", "reader": "duckdb", "process": "kept", "read": "days", "reads": 23, "p50_ms": 41.4, "p90_ms": 54.23, "p99_ms": 64.39, "max_ms": 66.29}
+{"kind": "reads", "system": "reference", "reader": "duckdb", "process": "kept", "read": "hour", "reads": 59, "p50_ms": 16.74, "p90_ms": 19.58, "p99_ms": 44.46, "max_ms": 49.92}
+{"kind": "reads", "system": "reference", "reader": "duckdb", "process": "kept", "read": "latest", "reads": 52, "p50_ms": 41.04, "p90_ms": 48.37, "p99_ms": 74.46, "max_ms": 80.34}
+{"kind": "reads", "system": "reference", "reader": "duckdb", "process": "kept", "read": "latest-all", "reads": 15, "p50_ms": 268.26, "p90_ms": 276.0, "p99_ms": 282.64, "max_ms": 283.62}
+{"kind": "reads", "system": "reference", "reader": "duckdb", "process": "kept", "read": "range", "reads": 22, "p50_ms": 42.47, "p90_ms": 51.6, "p99_ms": 124.62, "max_ms": 143.02}
+{"kind": "reads", "system": "reference", "reader": "duckdb", "process": "fresh", "read": "all", "reads": 10, "p50_ms": 144.72, "p90_ms": 188.19, "p99_ms": 344.58, "max_ms": 361.96}
+{"kind": "reads", "system": "reference", "reader": "duckdb", "process": "fresh", "read": "alarms", "reads": 1, "p50_ms": 135.14, "p90_ms": 135.14, "p99_ms": 135.14, "max_ms": 135.14}
+{"kind": "reads", "system": "reference", "reader": "duckdb", "process": "fresh", "read": "days", "reads": 1, "p50_ms": 144.6, "p90_ms": 144.6, "p99_ms": 144.6, "max_ms": 144.6}
+{"kind": "reads", "system": "reference", "reader": "duckdb", "process": "fresh", "read": "hour", "reads": 4, "p50_ms": 128.16, "p90_ms": 150.44, "p99_ms": 152.6, "max_ms": 152.84}
+{"kind": "reads", "system": "reference", "reader": "duckdb", "process": "fresh", "read": "latest", "reads": 2, "p50_ms": 160.99, "p90_ms": 167.31, "p99_ms": 168.73, "max_ms": 168.89}
+{"kind": "reads", "system": "reference", "reader": "duckdb", "process": "fresh", "read": "latest-all", "reads": 1, "p50_ms": 361.96, "p90_ms": 361.96, "p99_ms": 361.96, "max_ms": 361.96}
+{"kind": "reads", "system": "reference", "reader": "duckdb", "process": "fresh", "read": "range", "reads": 1, "p50_ms": 132.43, "p90_ms": 132.43, "p99_ms": 132.43, "max_ms": 132.43}
+{"kind": "reads", "system": "cassandra", "reader": "cassandra", "process": "kept", "read": "all", "reads": 200, "p50_ms": 5.62, "p90_ms": 16.1, "p99_ms": 283.2, "max_ms": 451.38}
+{"kind": "reads", "system": "cassandra", "reader": "cassandra", "process": "kept", "read": "alarms", "reads": 10, "p50_ms": 5.9, "p90_ms": 7.41, "p99_ms": 15.72, "max_ms": 16.65}
+{"kind": "reads", "system": "cassandra", "reader": "cassandra", "process": "kept", "read": "day", "reads": 19, "p50_ms": 7.5, "p90_ms": 16.36, "p99_ms": 114.05, "max_ms": 135.26}
+{"kind": "reads", "system": "cassandra", "reader": "cassandra", "process": "kept", "read": "days", "reads": 23, "p50_ms": 8.87, "p90_ms": 34.88, "p99_ms": 414.36, "max_ms": 451.38}
+{"kind": "reads", "system": "cassandra", "reader": "cassandra", "process": "kept", "read": "hour", "reads": 59, "p50_ms": 5.43, "p90_ms": 8.06, "p99_ms": 9.79, "max_ms": 9.88}
+{"kind": "reads", "system": "cassandra", "reader": "cassandra", "process": "kept", "read": "latest", "reads": 52, "p50_ms": 3.81, "p90_ms": 4.7, "p99_ms": 6.1, "max_ms": 7.35}
+{"kind": "reads", "system": "cassandra", "reader": "cassandra", "process": "kept", "read": "latest-all", "reads": 15, "p50_ms": 12.16, "p90_ms": 14.94, "p99_ms": 28.41, "max_ms": 30.5}
+{"kind": "reads", "system": "cassandra", "reader": "cassandra", "process": "kept", "read": "range", "reads": 22, "p50_ms": 9.93, "p90_ms": 50.57, "p99_ms": 254.32, "max_ms": 290.82}
+{"kind": "reads", "system": "cassandra", "reader": "cassandra", "process": "fresh", "read": "all", "reads": 10, "p50_ms": 47.77, "p90_ms": 53.34, "p99_ms": 57.3, "max_ms": 57.74}
+{"kind": "reads", "system": "cassandra", "reader": "cassandra", "process": "fresh", "read": "alarms", "reads": 1, "p50_ms": 48.16, "p90_ms": 48.16, "p99_ms": 48.16, "max_ms": 48.16}
+{"kind": "reads", "system": "cassandra", "reader": "cassandra", "process": "fresh", "read": "days", "reads": 1, "p50_ms": 47.6, "p90_ms": 47.6, "p99_ms": 47.6, "max_ms": 47.6}
+{"kind": "reads", "system": "cassandra", "reader": "cassandra", "process": "fresh", "read": "hour", "reads": 4, "p50_ms": 46.61, "p90_ms": 47.66, "p99_ms": 47.91, "max_ms": 47.94}
+{"kind": "reads", "system": "cassandra", "reader": "cassandra", "process": "fresh", "read": "latest", "reads": 2, "p50_ms": 46.6, "p90_ms": 49.6, "p99_ms": 50.28, "max_ms": 50.35}
+{"kind": "reads", "system": "cassandra", "reader": "cassandra", "process": "fresh", "read": "latest-all", "reads": 1, "p50_ms": 52.86, "p90_ms": 52.86, "p99_ms": 52.86, "max_ms": 52.86}
+{"kind": "reads", "system": "cassandra", "reader": "cassandra", "process": "fresh", "read": "range", "reads": 1, "p50_ms": 57.74, "p90_ms": 57.74, "p99_ms": 57.74, "max_ms": 57.74}
+{"kind": "end", "differing": []}

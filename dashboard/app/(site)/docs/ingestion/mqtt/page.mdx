@@ -25,6 +25,12 @@ outputs:
       series_key: [site, device]
 ```
 
+The input is behind the feature `mqtt`, which is off by default. So name it when you install the service, or add it to the features of the library:
+
+```bash
+cargo install --git https://github.com/polythings/timelake timelake-ingest --features mqtt
+```
+
 Run it [as a service](/docs/ingestion#as-a-service), or in a program of your own:
 
 ```rust
@@ -64,6 +70,7 @@ The broker sends a message again if it wasn’t acknowledged when the connection
 
 - **With `ack: committed`**, a crash loses nothing that was published with QoS 1 or 2. Messages that were committed just before, and whose acknowledgement didn’t arrive, are written again. They have no id that could tell, so only a table with `dedup` on returns them once ([Where the guarantee ends](/docs/ingestion#where-the-guarantee-ends)). Messages are acknowledged in the order in which they came, so a correction that came after a repeated reading is repeated too, and still counts.
 - **With `ack: received`**, a crash loses what isn’t committed yet, up to `buffer.max_age`.
+- **When another program changes the table’s columns**, messages that don’t fit any more are read again by the new schema ([When the table changes](/docs/ingestion#when-the-table-changes)). The input keeps them until they are stored, also with `ack: received`.
 - **Messages that were published with QoS 0** are sent once and never acknowledged, whatever `ack` says. Those that are on their way when a connection ends are lost, and so is what the pipeline has of them when it crashes. While the input isn’t connected, brokers keep none of them, or only if they are told to. Publish with QoS 1 what must arrive.
 
 While the input isn’t connected, the broker keeps messages with QoS 1 and 2 for its `client_id`, in a queue with a limit of its own.

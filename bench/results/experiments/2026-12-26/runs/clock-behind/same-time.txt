@@ -1,0 +1,371 @@
+old: timelake 0.7.0 c43212267b99cce4
+main: timelake 0.7.0 4cc70cb9bd6d17f4
+new: timelake 0.7.0 f10c7409624e2eb2
+
+alter by Timelake 0.7.0 after a setting: v8 -> v9, done
+    Timelake 0.7.0: ERROR Error: External error: DataInvalid => Invalid update timestamp 1798335377437: before last metadata log entry at 1798335497375: DataInvalid => Invalid update timestamp 1798335377437: before last metada
+    Timelake main: ERROR Error: External error: invalid: v9.metadata.json: DataInvalid => Invalid update timestamp 1798335377437: before last metadata log entry at 1798335497375
+    Timelake new: 4
+    PyIceberg 0.12.0: 4
+    DuckDB 2.0.1: 4
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: ERROR Invalid update timestamp 1798335377437: before the latest metadata log entry timestamp 1798335497375
+
+alter by Timelake 0.7.0 after rows: v8 -> v8, refused: Error: DataInvalid => Invalid update timestamp 1798335379967: before last snapshot log entry at 1798335499908
+    Timelake 0.7.0: 4
+    Timelake main: 4
+    Timelake new: 4
+    PyIceberg 0.12.0: 4
+    DuckDB 2.0.1: 4
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 4, by snapshot [1, 2, 3, 4], by time [1, 2, 3, 4]
+
+maintain by Timelake 0.7.0 after a setting: v8 -> v8, refused: Error: DataInvalid => Invalid snapshot timestamp 1798335386363: before last updated timestamp 1798335506308
+    Timelake 0.7.0: 4
+    Timelake main: 4
+    Timelake new: 4
+    PyIceberg 0.12.0: 4
+    DuckDB 2.0.1: 4
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 4, by snapshot [1, 2, 3, 4], by time [1, 2, 3, 4]
+
+maintain by Timelake 0.7.0 after rows: v8 -> v8, refused: Error: DataInvalid => Invalid snapshot timestamp 1798335389538: before last snapshot timestamp 1798335509477
+    Timelake 0.7.0: 4
+    Timelake main: 4
+    Timelake new: 4
+    PyIceberg 0.12.0: 4
+    DuckDB 2.0.1: 4
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 4, by snapshot [1, 2, 3, 4], by time [1, 2, 3, 4]
+
+maintain --no-compact by Timelake 0.7.0 after a setting: v8 -> v9, done
+    Timelake 0.7.0: ERROR Error: External error: DataInvalid => Invalid update timestamp 1798335391547: before last metadata log entry at 1798335511529: DataInvalid => Invalid update timestamp 1798335391547: before last metada
+    Timelake main: ERROR Error: External error: invalid: v9.metadata.json: DataInvalid => Invalid update timestamp 1798335391547: before last metadata log entry at 1798335511529
+    Timelake new: 4
+    PyIceberg 0.12.0: 4
+    DuckDB 2.0.1: 4
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: ERROR Invalid update timestamp 1798335391547: before the latest metadata log entry timestamp 1798335511529
+
+maintain --no-compact by Timelake 0.7.0 after rows: v8 -> v8, refused: Error: DataInvalid => Invalid update timestamp 1798335392522: before last snapshot log entry at 1798335512476
+    Timelake 0.7.0: 4
+    Timelake main: 4
+    Timelake new: 4
+    PyIceberg 0.12.0: 4
+    DuckDB 2.0.1: 4
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 4, by snapshot [1, 2, 3, 4], by time [1, 2, 3, 4]
+
+rollback by Timelake 0.7.0 after a setting: v8 -> v9, done
+    Timelake 0.7.0: ERROR Error: External error: DataInvalid => Invalid update timestamp 1798335394392: before last metadata log entry at 1798335514368: DataInvalid => Invalid update timestamp 1798335394392: before last metada
+    Timelake main: ERROR Error: External error: invalid: v9.metadata.json: DataInvalid => Invalid update timestamp 1798335394392: before last metadata log entry at 1798335514368
+    Timelake new: 1
+    PyIceberg 0.12.0: 1
+    DuckDB 2.0.1: 1
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: ERROR Invalid update timestamp 1798335394392: before the latest metadata log entry timestamp 1798335514368
+
+rollback by Timelake 0.7.0 after rows: v8 -> v8, refused: Error: DataInvalid => Expected sorted snapshot log entries
+    Timelake 0.7.0: 4
+    Timelake main: 4
+    Timelake new: 4
+    PyIceberg 0.12.0: 4
+    DuckDB 2.0.1: 4
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 4, by snapshot [1, 2, 3, 4], by time [1, 2, 3, 4]
+
+append by Timelake 0.7.0 after a setting: v8 -> v8, refused: Error: DataInvalid => Invalid snapshot timestamp 1798335397607: before last updated timestamp 1798335517578
+    Timelake 0.7.0: 4
+    Timelake main: 4
+    Timelake new: 4
+    PyIceberg 0.12.0: 4
+    DuckDB 2.0.1: 4
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 4, by snapshot [1, 2, 3, 4], by time [1, 2, 3, 4]
+
+append by Timelake 0.7.0 after rows: v8 -> v8, refused: Error: DataInvalid => Invalid snapshot timestamp 1798335399748: before last snapshot timestamp 1798335519720
+    Timelake 0.7.0: 4
+    Timelake main: 4
+    Timelake new: 4
+    PyIceberg 0.12.0: 4
+    DuckDB 2.0.1: 4
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 4, by snapshot [1, 2, 3, 4], by time [1, 2, 3, 4]
+
+alter by Timelake main after a setting: v8 -> v9, done
+    Timelake 0.7.0: ERROR Error: External error: DataInvalid => Invalid update timestamp 1798335401683: before last metadata log entry at 1798335521629: DataInvalid => Invalid update timestamp 1798335401683: before last metada
+    Timelake main: ERROR Error: External error: invalid: v9.metadata.json: DataInvalid => Invalid update timestamp 1798335401683: before last metadata log entry at 1798335521629
+    Timelake new: 4
+    PyIceberg 0.12.0: 4
+    DuckDB 2.0.1: 4
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: ERROR Invalid update timestamp 1798335401683: before the latest metadata log entry timestamp 1798335521629
+
+alter by Timelake main after rows: v8 -> v8, refused: Error: DataInvalid => Invalid update timestamp 1798335402571: before last snapshot log entry at 1798335522517
+    Timelake 0.7.0: 4
+    Timelake main: 4
+    Timelake new: 4
+    PyIceberg 0.12.0: 4
+    DuckDB 2.0.1: 4
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 4, by snapshot [1, 2, 3, 4], by time [1, 2, 3, 4]
+
+maintain by Timelake main after a setting: v8 -> v9, refused: Error: DataInvalid => Invalid snapshot timestamp 1798335404582: before last updated timestamp 1798335524451
+    Timelake 0.7.0: ERROR Error: External error: DataInvalid => Invalid update timestamp 1798335404587: before last metadata log entry at 1798335524451: DataInvalid => Invalid update timestamp 1798335404587: before last metada
+    Timelake main: ERROR Error: External error: invalid: v9.metadata.json: DataInvalid => Invalid update timestamp 1798335404587: before last metadata log entry at 1798335524451
+    Timelake new: 4
+    PyIceberg 0.12.0: 4
+    DuckDB 2.0.1: 4
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: ERROR Invalid update timestamp 1798335404587: before the latest metadata log entry timestamp 1798335524451
+
+maintain by Timelake main after rows: v8 -> v8, refused: Error: DataInvalid => Invalid snapshot timestamp 1798335405567: before last snapshot timestamp 1798335525452
+    Timelake 0.7.0: 4
+    Timelake main: 4
+    Timelake new: 4
+    PyIceberg 0.12.0: 4
+    DuckDB 2.0.1: 4
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 4, by snapshot [1, 2, 3, 4], by time [1, 2, 3, 4]
+
+maintain --no-compact by Timelake main after a setting: v8 -> v9, done
+    Timelake 0.7.0: ERROR Error: External error: DataInvalid => Invalid update timestamp 1798335407529: before last metadata log entry at 1798335527443: DataInvalid => Invalid update timestamp 1798335407529: before last metada
+    Timelake main: ERROR Error: External error: invalid: v9.metadata.json: DataInvalid => Invalid update timestamp 1798335407529: before last metadata log entry at 1798335527443
+    Timelake new: 4
+    PyIceberg 0.12.0: 4
+    DuckDB 2.0.1: 4
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: ERROR Invalid update timestamp 1798335407529: before the latest metadata log entry timestamp 1798335527443
+
+maintain --no-compact by Timelake main after rows: v8 -> v8, refused: Error: DataInvalid => Invalid update timestamp 1798335408423: before last snapshot log entry at 1798335528349
+    Timelake 0.7.0: 4
+    Timelake main: 4
+    Timelake new: 4
+    PyIceberg 0.12.0: 4
+    DuckDB 2.0.1: 4
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 4, by snapshot [1, 2, 3, 4], by time [1, 2, 3, 4]
+
+rollback by Timelake main after a setting: v8 -> v9, done
+    Timelake 0.7.0: ERROR Error: External error: DataInvalid => Invalid update timestamp 1798335410421: before last metadata log entry at 1798335530388: DataInvalid => Invalid update timestamp 1798335410421: before last metada
+    Timelake main: ERROR Error: External error: invalid: v9.metadata.json: DataInvalid => Invalid update timestamp 1798335410421: before last metadata log entry at 1798335530388
+    Timelake new: 1
+    PyIceberg 0.12.0: 1
+    DuckDB 2.0.1: 1
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: ERROR Invalid update timestamp 1798335410421: before the latest metadata log entry timestamp 1798335530388
+
+rollback by Timelake main after rows: v8 -> v8, refused: Error: DataInvalid => Expected sorted snapshot log entries
+    Timelake 0.7.0: 4
+    Timelake main: 4
+    Timelake new: 4
+    PyIceberg 0.12.0: 4
+    DuckDB 2.0.1: 4
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 4, by snapshot [1, 2, 3, 4], by time [1, 2, 3, 4]
+
+append by Timelake main after a setting: v8 -> v8, refused: Error: DataInvalid => Invalid snapshot timestamp 1798335413310: before last updated timestamp 1798335533247
+    Timelake 0.7.0: 4
+    Timelake main: 4
+    Timelake new: 4
+    PyIceberg 0.12.0: 4
+    DuckDB 2.0.1: 4
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 4, by snapshot [1, 2, 3, 4], by time [1, 2, 3, 4]
+
+append by Timelake main after rows: v8 -> v8, refused: Error: DataInvalid => Invalid snapshot timestamp 1798335414999: before last snapshot timestamp 1798335534945
+    Timelake 0.7.0: 4
+    Timelake main: 4
+    Timelake new: 4
+    PyIceberg 0.12.0: 4
+    DuckDB 2.0.1: 4
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 4, by snapshot [1, 2, 3, 4], by time [1, 2, 3, 4]
+
+alter by Timelake new after a setting: v8 -> v9, done
+    Timelake 0.7.0: 4
+    Timelake main: 4
+    Timelake new: 4
+    PyIceberg 0.12.0: 4
+    DuckDB 2.0.1: 4
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 4, by snapshot [1, 2, 3, 4], by time [1, 2, 3, 4]
+
+alter by Timelake new after rows: v8 -> v9, done
+    Timelake 0.7.0: 4
+    Timelake main: 4
+    Timelake new: 4
+    PyIceberg 0.12.0: 4
+    DuckDB 2.0.1: 4
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 4, by snapshot [1, 2, 3, 4], by time [1, 2, 3, 4]
+
+maintain by Timelake new after a setting: v8 -> v10, done
+    Timelake 0.7.0: 4
+    Timelake main: 4
+    Timelake new: 4
+    PyIceberg 0.12.0: 4
+    DuckDB 2.0.1: 4
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 4, by snapshot [3, 4, 4], by time [3, 4, 4]
+
+maintain by Timelake new after rows: v8 -> v10, done
+    Timelake 0.7.0: 4
+    Timelake main: 4
+    Timelake new: 4
+    PyIceberg 0.12.0: 4
+    DuckDB 2.0.1: 4
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 4, by snapshot [3, 4, 4], by time [3, 4, 4]
+
+maintain --no-compact by Timelake new after a setting: v8 -> v9, done
+    Timelake 0.7.0: 4
+    Timelake main: 4
+    Timelake new: 4
+    PyIceberg 0.12.0: 4
+    DuckDB 2.0.1: 4
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 4, by snapshot [2, 3, 4], by time [2, 3, 4]
+
+maintain --no-compact by Timelake new after rows: v8 -> v9, done
+    Timelake 0.7.0: 4
+    Timelake main: 4
+    Timelake new: 4
+    PyIceberg 0.12.0: 4
+    DuckDB 2.0.1: 4
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 4, by snapshot [2, 3, 4], by time [2, 3, 4]
+
+rollback by Timelake new after a setting: v8 -> v9, done
+    Timelake 0.7.0: 1
+    Timelake main: 1
+    Timelake new: 1
+    PyIceberg 0.12.0: 1
+    DuckDB 2.0.1: 1
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 1, by snapshot [1, 2, 3, 4], by time [1, 2, 3, 4]
+
+rollback by Timelake new after rows: v8 -> v9, done
+    Timelake 0.7.0: 1
+    Timelake main: 1
+    Timelake new: 1
+    PyIceberg 0.12.0: 1
+    DuckDB 2.0.1: 1
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 1, by snapshot [1, 2, 3, 4], by time [1, 2, 3, 4]
+
+append by Timelake new after a setting: v8 -> v9, done
+    Timelake 0.7.0: 5
+    Timelake main: 5
+    Timelake new: 5
+    PyIceberg 0.12.0: 5
+    DuckDB 2.0.1: 5
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 5, by snapshot [1, 2, 3, 4, 5], by time [1, 2, 3, 4, 5]
+
+append by Timelake new after rows: v8 -> v9, done
+    Timelake 0.7.0: 5
+    Timelake main: 5
+    Timelake new: 5
+    PyIceberg 0.12.0: 5
+    DuckDB 2.0.1: 5
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 5, by snapshot [1, 2, 3, 4, 5], by time [1, 2, 3, 4, 4]
+
+alter by Timelake new, of the table that `alter` by Timelake 0.7.0 left: v9 -> v10, done
+    Timelake 0.7.0: 4
+    Timelake main: 4
+    Timelake new: 4
+    PyIceberg 0.12.0: 4
+    DuckDB 2.0.1: 4
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 4, by snapshot [1, 2, 3, 4], by time [1, 2, 3, 4]
+
+maintain by Timelake new, of the table that `alter` by Timelake 0.7.0 left: v9 -> v12, done
+    Timelake 0.7.0: 4
+    Timelake main: 4
+    Timelake new: 4
+    PyIceberg 0.12.0: 4
+    DuckDB 2.0.1: 4
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 4, by snapshot [3, 4, 4], by time [3, 4, 4]
+
+maintain --no-compact by Timelake new, of the table that `alter` by Timelake 0.7.0 left: v9 -> v11, done
+    Timelake 0.7.0: 4
+    Timelake main: 4
+    Timelake new: 4
+    PyIceberg 0.12.0: 4
+    DuckDB 2.0.1: 4
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 4, by snapshot [2, 3, 4], by time [2, 3, 4]
+
+rollback by Timelake new, of the table that `alter` by Timelake 0.7.0 left: v9 -> v10, done
+    Timelake 0.7.0: 1
+    Timelake main: 1
+    Timelake new: 1
+    PyIceberg 0.12.0: 1
+    DuckDB 2.0.1: 1
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 1, by snapshot [1, 2, 3, 4], by time [1, 2, 3, 4]
+
+append by Timelake new, of the table that `alter` by Timelake 0.7.0 left: v9 -> v10, done
+    Timelake 0.7.0: 5
+    Timelake main: 5
+    Timelake new: 5
+    PyIceberg 0.12.0: 5
+    DuckDB 2.0.1: 5
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 5, by snapshot [1, 2, 3, 4, 5], by time [1, 2, 3, 4, 5]
+
+alter by Timelake new, of the table that `alter` by Timelake main left: v9 -> v10, done
+    Timelake 0.7.0: 4
+    Timelake main: 4
+    Timelake new: 4
+    PyIceberg 0.12.0: 4
+    DuckDB 2.0.1: 4
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 4, by snapshot [1, 2, 3, 4], by time [1, 2, 3, 4]
+
+maintain by Timelake new, of the table that `alter` by Timelake main left: v9 -> v12, done
+    Timelake 0.7.0: 4
+    Timelake main: 4
+    Timelake new: 4
+    PyIceberg 0.12.0: 4
+    DuckDB 2.0.1: 4
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 4, by snapshot [3, 4, 4], by time [3, 4, 4]
+
+maintain --no-compact by Timelake new, of the table that `alter` by Timelake main left: v9 -> v11, done
+    Timelake 0.7.0: 4
+    Timelake main: 4
+    Timelake new: 4
+    PyIceberg 0.12.0: 4
+    DuckDB 2.0.1: 4
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 4, by snapshot [2, 3, 4], by time [2, 3, 4]
+
+rollback by Timelake new, of the table that `alter` by Timelake main left: v9 -> v10, done
+    Timelake 0.7.0: 1
+    Timelake main: 1
+    Timelake new: 1
+    PyIceberg 0.12.0: 1
+    DuckDB 2.0.1: 1
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 1, by snapshot [1, 2, 3, 4], by time [1, 2, 3, 4]
+
+append by Timelake new, of the table that `alter` by Timelake main left: v9 -> v10, done
+    Timelake 0.7.0: 5
+    Timelake main: 5
+    Timelake new: 5
+    PyIceberg 0.12.0: 5
+    DuckDB 2.0.1: 5
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 5, by snapshot [1, 2, 3, 4, 5], by time [1, 2, 3, 4, 5]
+
+PyIceberg 0.12.0 adds a row through the catalog after a setting: v8 -> v9, done
+    Timelake 0.7.0: 5
+    Timelake main: 5
+    Timelake new: 5
+    PyIceberg 0.12.0: 5
+    DuckDB 2.0.1: 5
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 5, by snapshot [1, 2, 3, 4, 5], by time [1, 2, 3, 4, 5]
+
+PyIceberg 0.12.0 adds a row through the catalog after rows: v8 -> v9, done
+    Timelake 0.7.0: 5
+    Timelake main: 5
+    Timelake new: 5
+    PyIceberg 0.12.0: 5
+    DuckDB 2.0.1: 5
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 5, by snapshot [1, 2, 3, 4, 5], by time [1, 2, 3, 4, 4]
+
+DuckDB 2.0.1 adds a row through the catalog after a setting: v8 -> v9, done
+    Timelake 0.7.0: 5
+    Timelake main: 5
+    Timelake new: 5
+    PyIceberg 0.12.0: 5
+    DuckDB 2.0.1: 5
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 5, by snapshot [1, 2, 3, 4, 5], by time [1, 2, 3, 4, 5]
+
+DuckDB 2.0.1 adds a row through the catalog after rows: v8 -> v9, done
+    Timelake 0.7.0: 5
+    Timelake main: 5
+    Timelake new: 5
+    PyIceberg 0.12.0: 5
+    DuckDB 2.0.1: 5
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 5, by snapshot [1, 2, 3, 4, 5], by time [1, 2, 3, 4, 4]
+
+Iceberg for Java, Spark 4.1_2.13:1.12.0 adds a row through the catalog after a setting: v8 -> v8, ERROR Invalid update timestamp 1798335463139: before the latest metadata log entry timestamp 1798335580822
+    Timelake 0.7.0: 4
+    Timelake main: 4
+    Timelake new: 4
+    PyIceberg 0.12.0: 4
+    DuckDB 2.0.1: 4
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 4, by snapshot [1, 2, 3, 4], by time [1, 2, 3, 4]
+
+Iceberg for Java, Spark 4.1_2.13:1.12.0 adds a row through the catalog after rows: v8 -> v8, ERROR [BUG] Expected sorted snapshot log entries.
+    Timelake 0.7.0: 4
+    Timelake main: 4
+    Timelake new: 4
+    PyIceberg 0.12.0: 4
+    DuckDB 2.0.1: 4
+    Iceberg for Java, Spark 4.1_2.13:1.12.0: 4, by snapshot [1, 2, 3, 4], by time [1, 2, 3, 4]

@@ -70,6 +70,7 @@ class Iiot(Workload):
     dashboard: ClassVar[tuple[str, ...]] = ("latest-area", "recent-machines", "trend-30d")
     reads_suite = "iiot_reads"
     live_table = "readings"
+    live_column = "quality"
 
     def __init__(self, scale: str | None = None, *, days: int = 0, machines: int = 0, late: str = "") -> None:
         super().__init__(scale)

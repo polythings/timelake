@@ -3,24 +3,25 @@ number: 32
 title: REST catalog
 area: Integrations
 status: in-progress
-updated: 2026-12-25
+updated: 2026-12-26
 versions: [unreleased]
-related: [2, 3, 27, 34, 35]
+related: [2, 3, 7, 27, 34, 35]
 issues: [129]
 ---
 
 # 32. REST catalog
 
-**In progress** · updated 2026-12-25 · versions unreleased · milestones: [Any engine can attach](milestones/any-engine.md), [Technical preview](milestones/technical-preview.md)
-· related: [spec 2](0002-commits.md), [spec 3](0003-object-store-catalog.md), [spec 27](0027-rollups.md), [spec 34](0034-snowflake.md), [spec 35](0035-multitenancy.md)
+**In progress** · updated 2026-12-26 · versions unreleased · milestones: [Any engine can attach](milestones/any-engine.md), [Technical preview](milestones/technical-preview.md)
+· related: [spec 2](0002-commits.md), [spec 3](0003-object-store-catalog.md), [spec 7](0007-table-head.md), [spec 27](0027-rollups.md), [spec 34](0034-snowflake.md), [spec 35](0035-multitenancy.md)
+· decision records: [The REST catalog is a crate of its own, not an extension of another one](decisions/0022-own-rest-catalog.md), [A writer that comes too late asks the catalog to wait](decisions/0050-a-writer-asks-a-catalog-to-wait.md), [The catalog puts an append on top of others only if its client asks for it](decisions/0051-a-client-asks-for-its-appends-to-go-on-top.md), [The catalog plans a scan for a client that asks, and doesn't tell clients to ask](decisions/0060-the-catalog-plans-scans-if-asked.md), [The catalog doesn't announce commits](decisions/0061-the-catalog-announces-no-commits.md), [A version is never older than the one before it](decisions/0071-times-that-go-back.md)
 
 ## Summary
 
 `timelake-catalog`, an Iceberg REST catalog that is optional and can scale to zero, so Snowflake, Trino, Athena and
 Spark attach to Timelake tables in place. Beyond the standard API it queues commits, caches metadata and plans scans
 with Timelake's indexes. Built: the part of the API for reading and changing tables, as a library and a program over the
-object-store catalog ([spec 3](0003-object-store-catalog.md)). To come: a metadata cache, commit queueing, scan
-planning, and commit events.
+object-store catalog ([spec 3](0003-object-store-catalog.md)), with the metadata of tables cached, and appends that wait
+for each other committed together. It plans scans by the bounds of columns. To come: planning with more than those.
 
 ## Design
 
@@ -32,7 +33,7 @@ catalog. What a catalog we control *does* optimize is everything around those:
 | **Commit throughput** | Queues commits per table server-side and can coalesce concurrent append-only commits into one snapshot. No retry storms from optimistic concurrency (OCC) conflicts. | Writers retry on conflict; need a single committer per table |
 | **Metadata latency** | Caches table metadata, manifests, and Puffin indexes in memory | Every reader re-fetches from object storage |
 | **Server-side scan planning** | Implements the Iceberg REST scan-planning endpoints using our series/time indexes, so any engine that delegates planning gets Timelake pruning | Engines only use min/max statistics |
-| **Maintenance triggers** | Emits commit events that drive compaction and rollup refresh as work arrives, with no polling or schedules | Cron schedules |
+| **Maintenance triggers** | None: it doesn't see the commits of Timelake's own writers ([why](decisions/0061-the-catalog-announces-no-commits.md)) | The same: maintenance after appends, notifications of the bucket, or a schedule |
 | **Timelake state** | Stores hot-tier watermarks, retention policies, delete audit log, tenant configuration; keeps rollup definitions in memory (below) | Stored in table properties / snapshot summaries (works, but slower to query) |
 | **Security / multitenancy** | AuthN/Z, scoped credential vending (STS / presigned URLs), per-tenant quotas ([spec 35](0035-multitenancy.md)); not in the first versions (below) | Whatever the third-party catalog offers |
 
@@ -91,21 +92,22 @@ Timelake's tables can be registered there, with the reduced capabilities in the 
 ### The REST API
 
 The crate `timelake-catalog` has `Catalog`, a method per operation over a `Lake`, `router`, the API as an `axum` router to
-call in-process or to put into another server, and `serve`, which serves it (below). It keeps no state, so any number of
-them can serve one warehouse, next to writers that commit to the bucket directly: every request looks at the bucket, as
-any other Timelake process does.
+call in-process or to put into another server, and `serve`, which serves it (below). It keeps no state but copies in
+memory, so any number of them can serve one warehouse, next to writers that commit to the bucket directly: every request
+looks at the bucket, as any other Timelake process does, unless it is told not to (below).
 
 | Served | Not served, and what a client is told |
 |---|---|
 | The configuration, with the list of endpoints and no settings. A `warehouse` other than the catalog's is 400 | |
 | Namespaces: list, load, exists, create with properties, drop | A namespace inside one: 404, and 400 when it is created. Changing the properties: 406 |
-| Tables: list, load, exists. `snapshots=refs` leaves out snapshots that no branch or tag names | `If-None-Match`: ignored, the whole table is sent |
+| Tables: list, load, exists. `snapshots=refs` leaves out snapshots that no branch or tag names. A client that has the newest version is told so (`If-None-Match`) | |
 | | Paging of lists: `pageToken` is ignored, and the answer is always complete, as the API allows |
 | Commits to a table, also as a transaction over one | A transaction over several tables: 406. It would take one place that has every table's version |
 | | Idempotency keys: not offered. A repeated commit is recognized by its snapshots |
 | Creating a table, also with its first commit (`stage-create`) | |
 | Dropping a table, with its files or without | |
-| | Renaming, views, functions, scan planning, metrics reports, `oauth/tokens`: not listed, 406 |
+| Planning a scan, in one answer | An incremental scan (`start-snapshot-id`): 406 |
+| | Renaming, views, functions, metrics reports, `oauth/tokens`: not listed, 406 |
 | | Credentials for clients (`X-Iceberg-Access-Delegation`): none are sent. A client brings its own ([spec 35](0035-multitenancy.md)) |
 
 - **What isn't supported** is 406 `UnsupportedOperationException`, the API's answer for an operation that a server doesn't
@@ -116,6 +118,24 @@ any other Timelake process does.
   key and the signature. Only its error code is kept.
 - **Names from a path are checked** against what a table's name can be before they become a path in the bucket. A name
   that no table can have is 404.
+
+### Loading a table again
+
+A table's metadata is loaded more often than anything else, by some engines for every query, and it grows with the
+number of snapshots. There are three copies of it that a load can use:
+
+- **The engine's, in the catalog's memory.** A load asks the bucket whether there is a newer version, and reads metadata
+  only if there is, from the head if it can ([spec 7](0007-table-head.md)).
+- **The client's.** The answers that have a table (load, create, commit) name it in the `ETag` header, by its UUID,
+  version, and time, and by whether it has all snapshots. A client that sends the name back (`If-None-Match`) gets 304
+  without a body as long as it is the newest version. The name is the same from every catalog of a warehouse. DuckDB does
+  so; PyIceberg 0.12 doesn't.
+- **The catalog's, without a look at the bucket,** for as long as `--max-age` says (`Catalog::with_max_age`). It is 0 by
+  default, so what is committed or dropped is there at the next request. With `10s`, a load or an existence check within
+  10 seconds of the last look costs no request to the bucket, and others' commits and drops are seen up to 10 seconds
+  later. With more than one catalog behind an address, that holds for what a client did through another one, too.
+  Commits, creates, and drops always start from the newest version, and what this catalog saw or did is there at once: a
+  client whose commit was refused finds the version that it has to build on.
 
 ### Namespaces
 
@@ -201,7 +221,8 @@ as after any other commit.
 - **A lost race** is looked at again: requirements, updates, and the checks below are made anew on the newest version,
   until `commit-timeout` has passed, a minute by default ([spec 2](0002-commits.md)). What still holds is committed
   there, such as a change of settings. What doesn't is 409 `CommitFailedException`, on which engines make the change
-  again. So requirements always hold for the version that the new one is built on.
+  again. So requirements always hold for the version that the new one is built on. Appends to Timelake tables are the one
+  exception (below).
 - **An unknown outcome is never 409**, since engines delete their files after that. If the store's answer is lost, the
   version is read back. If that fails too, the answer is 500 `CommitStateUnknownException`. Every other error means that
   nothing was committed.
@@ -221,14 +242,16 @@ as after any other commit.
   with a commit that creates a table, every error of a commit with snapshots goes through one place, which first finds
   out whether they ever were in the table. If they may have been, the answer is 500 `CommitStateUnknownException`.
 - **How that can be told:** a table gives each sequence number to one snapshot only. If another snapshot has the number,
-  or the table hasn't got that far, the commit was never in the table. That is so in an ordinary lost race, for which the
-  version that the commit failed on is enough: no request more.
+  or the table hasn't got that far, the commit was never in the table. That is so in an ordinary lost race, for which
+  the version that the commit failed on is enough: no request more. An append can have got a higher number than the one
+  that its client gave it, from a catalog that puts appends on top of others (below). So for an append, other snapshots
+  must have all numbers from its own to the table's last one.
 - **If the snapshot with that number has expired**, times that the store gave tell: those of the client's manifest list
-  and manifest, and that of the newest metadata file that is older than both, by more than 10 seconds. If that version
-  already had the number, somebody else had got it before the client wrote its files, so the commit was never there. This
-  is an engine that has had the table open for longer than its snapshots are kept (`snapshot-retention`,
-  `max-snapshots`). It gets 409, as for any lost race. Iceberg for Java then appends to the newest version. PyIceberg
-  can't try again without the snapshot that it began with, and says so. It costs five requests, only in this case.
+  and manifest, and that of the newest metadata file that is older than both, by more than 10 seconds. The numbers up to
+  the last one of that version were given before the client wrote its files, so the commit had none of them. This is an
+  engine that has had the table open for longer than its snapshots are kept (`snapshot-retention`, `max-snapshots`). It
+  gets 409, as for any lost race. Iceberg for Java then appends to the newest version. PyIceberg can't try again without
+  the snapshot that it began with, and says so. It costs five requests, only in this case.
 - **Where the metadata files don't go back that far**, the answer is 500. Its text says to load the table again, look for
   the rows, and write them again if they aren't there. An expiry leaves the 20 metadata files before the newest
   (`write.metadata.previous-versions-max`), which are 20 seconds of a table that gets a commit each second. So the 10
@@ -247,7 +270,86 @@ as after any other commit.
   again, by their IDs and by their numbers, `latest` has the new rows, and rollups start over. The layout has to stay, as
   in any other commit.
 - **The table was dropped** meanwhile: 404. If there is another one under its name, that one isn't touched: 409.
+- **A client's clock that is behind:** a snapshot that isn't later than the table's last change gets the time of the
+  catalog's clock, or one just after that change if this clock is behind, too, and the answer to the commit has it. The
+  times of a table don't go back ([spec 2](0002-commits.md)), and refusing the commit would lose the rows of a device
+  with a wrong clock. The format says of a snapshot's time only that it is for expiry and for people to look at. The
+  first snapshot of a new table is older than the table as the catalog makes it, and gets the time of the commit, too.
+  Clients that use Iceberg for Java refuse such a snapshot themselves, before they send it.
 - A commit runs to its end when the client hangs up.
+
+**Appends on top of others.** An engine makes its snapshot on top of the newest one that it has seen, and requires that
+this is still the newest (`assert-ref-snapshot-id`). With many writers it mostly isn't. The engine gets 409, loads the
+table, writes a manifest list again, and commits again, after a wait that gets longer: PyIceberg and DuckDB give up
+after 4 more tries, and then the rows aren't in the table. If all that a client does is to add rows, it doesn't matter
+what came before them, and the catalog can do the same with fewer steps:
+
+- **It puts the snapshot on top of the newest one:** with a manifest list of what that one has and of the client's own
+  manifests, the next sequence number, and the row counts of both. The snapshot keeps its id, and its data files and
+  manifests aren't written again. The summary names the list that the client wrote
+  (`timelake.rebased-manifest-list`), by which a client that repeats its commit is found to be done.
+- **Appends that wait go together.** While one is committed, others to the same table wait. The next version has all of
+  them (64 at most), each with a snapshot of its own, for one conditional write. If one can't be, only its client is
+  told. An unknown outcome is that of all.
+- **Only if the client says so (2026-12-26),** with the header `Timelake-Rebase-Appends: true`. It is Timelake's own,
+  and not part of the Iceberg REST API. Clients have it in their configuration (`header.…` in PyIceberg and in Iceberg
+  for Java, `EXTRA_HTTP_HEADERS` in DuckDB). `GET /v1/config`, which can configure clients, never sends it, so nobody
+  has it without having asked. Nothing in a commit tells whether it can go on top of others, since these all send a
+  snapshot with the operation `append`:
+
+  | What a client does | It asserts | After a 409 it |
+  |---|---|---|
+  | PyIceberg 0.12: `append`, or `upsert` with only new rows | UUID, `main` | makes the same again, without another look |
+  | PyIceberg 0.12: `overwrite` with a filter that no row matches | UUID, `main` | looks for rows that match by now, and stops if there are any |
+  | Iceberg for Java: `AppendFiles`, as for `INSERT` in Spark, or a `MERGE` that only inserts | UUID, `main` | makes the same again |
+  | Iceberg for Java: `OverwriteFiles` (since 1.6) and `RowDelta` (since 1.11) that remove nothing, as for a `MERGE` in Spark that also updates | UUID, `main` | looks for rows that came in between, and stops if there are any |
+  | DuckDB 2.0: `INSERT` | UUID, `main`, columns | makes the same again |
+  | DuckDB 2.0: `MERGE` that only inserts | UUID, `main`, columns | stops with an error |
+
+  If two clients load the same day at once with an `overwrite` each, the second stops with an error after its 409. On
+  top of the first, the day would have the rows of both, and nobody would know. That is why it isn't the default
+  ([decision 51](decisions/0051-a-client-asks-for-its-appends-to-go-on-top.md)).
+- **What counts as an append:** new snapshots with the operation `append`, whose manifests only have new files, and
+  `main` moved to them. It asserts the table's UUID and the snapshot that `main` was at, and nothing else: without the
+  first it could be meant for another table, and without the second, to replace all rows. DuckDB asserts the columns as
+  well. From a client that asks for it, that is fine as long as the table still has those columns. From one that doesn't
+  (`--rebase-appends all`) it isn't, since its `MERGE` asserts the same. Any other commit is 409 if others came before
+  it, whatever its client says.
+- **It goes on top of whatever is there,** also if the snapshot that the client saw was rolled back or has expired, or
+  if the table has other columns by now, as when an engine tries again after a 409. Readers find the columns of its
+  files by their ids. The snapshot names the table's current schema.
+- **It never gets 409 as long as the table is there.** After one, a client deletes its files or writes its rows again,
+  and another request with the same commit, which a proxy repeated, could still be put on top of others. If the catalog
+  can't commit it, or can't tell whether the table had it before, the answer is 500 `CommitStateUnknownException`. A
+  repeated append is never written twice: its snapshot is in the table, or the numbers since its own don't all belong to
+  others. So this is what a client with the header sees where it got 409 before:
+
+  | What came before the append | Answer | Iceberg for Java 1.12 | Iceberg for Java 1.10 | PyIceberg 0.12 |
+  |---|---|---|---|---|
+  | Commits of others | 200 | its rows are in the table | the same | the same |
+  | So many that it got no version for `commit-timeout`, a minute by default | 500 | looks for its snapshot, then `CommitStateUnknownException`; keeps its files | `CommitStateUnknownException`; keeps its files | `CommitStateUnknownException`; keeps its files |
+  | An expiry, after which the table can't tell whether it had the append | 500 | the same | the same | the same |
+  | A drop | 404 | an error, as before | the same | the same |
+  | A drop, and a new table under the name | 409 | as before | the same | the same |
+
+  After a 500 somebody has to look for the rows, and write them again if they aren't there. No client got one in
+  the 7,650 appends of the measurements.
+- **Only in Timelake tables,** since the client's manifests have to be read for it, as they are there anyway.
+- **Others go first.** The next version is ready as soon as the last one is there, so somebody who writes to the table
+  without the catalog, such as `timelake maintain`, would come too late nearly each time. They ask the catalog to wait
+  ([spec 2](0002-commits.md)), which it does between two versions, for 5 seconds at most.
+- **`--rebase-appends`** says what the catalog does: `asked`, the default, listens to the header. `none` refuses every
+  append that others came before. `all` puts those of clients that don't say on top as well, for clients that can't send
+  a header. Then two programs that load the same day can both be in the table, as above, so it is only for a warehouse
+  whose clients do nothing but add rows. With `Timelake-Rebase-Appends: false` a client is left out.
+- **All catalogs of a warehouse need the same setting.** One with `none` says 409 to a request that another one can
+  still commit when it is repeated.
+- A client's manifest list that isn't used stays in the table's directory, some KB for each such commit, until a search
+  for files that nothing uses deletes it ([#50](https://github.com/polythings/timelake/issues/50)).
+
+What it brings with 1 to 16 clients, and for those that write to the table without the catalog, is in decisions
+[51](decisions/0051-a-client-asks-for-its-appends-to-go-on-top.md) and
+[50](decisions/0050-a-writer-asks-a-catalog-to-wait.md).
 
 **What another engine can't do** to a table with `timelake.*` settings ([spec 4](0004-table-contract.md)) is refused with
 400 and what is wrong, before anything is written:
@@ -261,15 +363,32 @@ as after any other commit.
 - mark rows as deleted (merge-on-read), or add data files that aren't Parquet, are outside the table's directory, are in
   another partitioning or in the partition of another time, or have rows without a required column, as far as the
   manifests say;
+- lose files of the table without saying so (below);
 - with `dedup`, remove or rewrite a file while other files may have versions of its rows. Rows that stay in a rewritten
   file are committed again and would win over later ones, and without a row's newest version an older one would show. In a
   table with insertion times that can also be one committed later: of two writers at once, the first to insert may be the
   last to commit. After a compaction there is one version of each row, and the change is accepted. What another engine
   wrote twice in one commit isn't seen (#502);
-- delete or replace rows of a table with rollups, which would keep them, or write to a rollup;
+- write to a rollup, which says what version of its table it reflects;
 - write Timelake's keys into a snapshot's summary, such as a last-value index that doesn't have the new rows;
 - call a snapshot an append that removes files, since rollups and the last-value index go by what a snapshot says it does;
 - expire snapshots that an upgrade keeps for a rollback ([spec 8](0008-format-versions.md)).
+
+**Files of the table that a commit doesn't mention.** A snapshot's manifest list says which files the table has after it,
+the older ones included. An engine that makes the list from an older snapshot than the one it names as its parent, or
+that merges manifests and forgets one, takes rows out of the table, and nothing in its commit says so. So the catalog
+compares the list with that of the parent:
+
+- a manifest that the snapshot didn't write itself has to be in the parent's list, with the same sequence number;
+- if a manifest of the parent isn't in the list, each file in it has to be in one that the snapshot wrote, as kept, with
+  its sequence number, or as removed. No other file can be;
+- the parent has to be in the table, or in the same commit.
+
+An engine that rewrites or merges manifests, or replaces files, says all this, and its commit is accepted. A snapshot
+without a parent, which replaces all rows, has only manifests of its own. An append that goes on top of others gets a
+list from the catalog in any case, so what its own leaves out isn't lost, and it isn't refused. The parent's list and
+manifests are in memory if this process has read or committed that snapshot: an append and a rewrite then take as many
+requests as without the comparison.
 
 For every table, also one without Timelake settings, the UUID, the location, and the format version stay, and the current
 snapshot can't be removed.
@@ -278,9 +397,10 @@ snapshot can't be removed.
 fill: it is a required column, and an engine refuses rows without it. Among the versions of a row the latest insertion
 counts, not the latest commit.
 
-**After an engine's commit** the hint and the head are of its version, and the next refresh of a rollup has its rows. The
-snapshot has no last-value index ([spec 6](0006-last-value-index.md)), and Timelake's appends start none, since it would
-lack the engine's rows. So queries for the newest row of each series stay right, and read the data files for it, which is
+**After an engine's commit** the hint and the head are of its version, and the next refresh of a rollup has its rows. If
+the commit deleted or replaced rows, no query uses the rollups until then ([spec 27](0027-rollups.md)). The snapshot has
+no last-value index ([spec 6](0006-last-value-index.md)), and Timelake's appends start none, since it would lack the
+engine's rows. So queries for the newest row of each series stay right, and read the data files for it, which is
 slower. `timelake maintain` builds an index again.
 
 **After an engine's expiry or rollback** the table knows its batches as after Timelake's own
@@ -289,11 +409,39 @@ written. An engine doesn't know the properties that say so, so the catalog adds 
 
 - which snapshots are out of the history (`timelake.rolled-back`), if snapshots go or `main` goes back;
 - the state of the ingestions that the version had to which `main` goes back (`timelake.ingest-state`);
-- the record of batch IDs (`timelake.batch-id-record`), with the IDs of the snapshots that go.
+- the record of batch IDs (`timelake.batch-id-record`), with the IDs of the snapshots that go;
+- which rows those snapshots deleted or replaced (`timelake.changed-rows`, [spec 27](0027-rollups.md)), so that the
+  rollups replace the buckets of that time.
 
 Files of batch IDs and last-value indexes that only those snapshots had are put on the list of a later expiry by
 Timelake, since the engine doesn't know them. Data files and manifests are the engine's to delete. Spark does it in the
 same command. PyIceberg doesn't, and Timelake doesn't look for them.
+
+### Planning a scan
+
+An engine that plans a scan itself reads the snapshot's manifest list and its manifests from the bucket. It can ask the
+catalog for the list of files instead (`POST …/plan`), and needs one request for it. The catalog has the manifests of the
+newest snapshot in memory, as its engine does. PyIceberg asks if its property `scan-planning-mode` is `server`; by default
+it plans itself, and so does every other client, since the catalog doesn't tell them to ask. [Decision
+60](decisions/0060-the-catalog-plans-scans-if-asked.md) has what it saves, and why it isn't for everybody.
+
+- **The answer is complete:** all files with their partition, size, and row count, and nothing to come back for. The
+  `plan-id` means nothing. Column statistics are left out.
+- **Files are left out** by the bounds and null counts of their columns, with the code that Timelake's own queries use: by
+  comparisons, lists of values, prefixes, and nulls, of a column of the types `boolean`, `int`, `long`, `double`,
+  `date`, `timestamp`, `timestamptz`, and `string`.
+- **What the catalog doesn't understand costs time, and no rows.** The client filters the rows of every file itself, so a
+  condition that says nothing about files is taken for one that is true: a function of a column, a field inside one, an
+  unknown name, or a value that isn't one of the column's type. So is the opposite of a value (`!=`). `NOT` is taken down
+  to the comparisons first, as the opposite of "true for all" would leave out everything.
+- **The filter goes back to the client with every file** (`residual-filter`). PyIceberg takes a file that comes without
+  one for one whose rows all count.
+- **An older snapshot** has its own files. A name in the filter is the column that has it now, or, with
+  `use-snapshot-schema`, the one that had it then. PyIceberg 0.12 sends the old names and doesn't say so. So if a snapshot
+  is named and the two differ, the condition leaves out nothing.
+- **A table with rows marked as deleted** (merge-on-read), which only another engine can make, is 406: the client can
+  plan it itself. A snapshot that isn't there is 400.
+- To come: planning with the last-value index, and with Bloom filters in Parquet files.
 
 ### Dropping tables
 
@@ -343,14 +491,14 @@ The serving loop, the comparison, and the signals are the crate `timelake-servic
 | ID | Decision | Status |
 |---|---|---|
 | D2 | Ship our own Iceberg REST catalog, `timelake-catalog`, that is optional and scales to zero | Accepted |
-| D31 | Build `timelake-catalog` as a focused crate on the engine and `iceberg-rust`, not on an existing catalog: those keep the current version of a table in their own database, and Timelake's is the bucket | Accepted |
+| D31 | Build `timelake-catalog` as a focused crate on the engine and `iceberg-rust`, not on an existing catalog: those keep the current version of a table in their own database, and Timelake's is the bucket | Accepted ([why](decisions/0022-own-rest-catalog.md)) |
 | D32 | With the catalog in use, rollup definitions are read and changed through it; they are stored in table properties either way, so they stay portable | Accepted |
 
 ## Open questions and issues
 
 - [#129](https://github.com/polythings/timelake/issues/129) timelake-catalog: an Iceberg REST catalog service
-- [#502](https://github.com/polythings/timelake/issues/502) Compare a commit's manifest list with its parent's: what it
-  leaves out, and manifests of other snapshots, aren't noticed
+- [#502](https://github.com/polythings/timelake/issues/502) Rows that an engine wrote twice in one commit, and a file
+  that it adds a second time, aren't noticed
 - [#500](https://github.com/polythings/timelake/issues/500) Taking back a table that was dropped without its files
 - [#481](https://github.com/polythings/timelake/issues/481) Maintenance: build the last-value index again after another
   engine's commit
@@ -375,3 +523,15 @@ The serving loop, the comparison, and the signals are the crate `timelake-servic
   the files, a 409 would make the engine add them again, so that the rows are there twice. Also considered: a record of
   the expired snapshots and their numbers, beside that of batch IDs. Every expiry would write one, and every writer would
   have to know of it. The times of the files are there anyway.
+- 2026-12-25: `ETag` and `If-None-Match`, and `--max-age`. Considered: a cache of the catalog's own. The engine has one,
+  which its commits keep up to date.
+- 2026-12-26: appends on top of others, and several in one version. Considered: one snapshot for all of them. Engines
+  look for the id of their snapshot after a commit whose answer was lost, and would add its rows again. Also considered:
+  letting every commit wait, without putting any on top of others. That saves the catalog's own lost races, but every
+  client but one still gets 409. Other writers can ask the catalog to wait
+  ([decision 50](decisions/0050-a-writer-asks-a-catalog-to-wait.md)). Not for everybody by default, since an engine that
+  replaces rows sends an append, too ([decision 51](decisions/0051-a-client-asks-for-its-appends-to-go-on-top.md)).
+- 2026-12-26: planning scans (decision 60), and why there are no commit events (decision 61).
+- 2026-12-26: a commit has to say what became of every file that the table had.
+- 2026-12-26: a client whose clock is behind can commit (#583). Before, its commit was 400 if it was more than a minute
+  behind, and so was a new table whose first rows took longer than that to write.

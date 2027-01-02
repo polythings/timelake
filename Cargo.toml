@@ -31,6 +31,7 @@ loko-random = "0.2"
 # iceberg 0.10.1 with only its Arrow version raised (github.com/polythings/iceberg-rust), library name `iceberg`.
 iceberg = { package = "polythings-iceberg", version = "0.59.0", git = "https://github.com/polythings/iceberg-rust", rev = "f2a9c27715efeddaf92f697216c49c157a215a02" }
 datafusion = "55.2"
+datafusion-datasource = { version = "55.2", default-features = false }
 stacker = "0.1.25"
 arrow = { version = "59.3", features = ["prettyprint", "ipc_compression"] }
 parquet = { version = "59.3", features = ["async", "object_store"] }
@@ -58,7 +59,7 @@ chrono = "0.4"
 rand = "0.10"
 tempfile = "3"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
-base64 = "0.22"
+base64 = "0.23"
 flate2 = "1"
 http = "1"
 hyper = { version = "1", features = ["http1", "server"] }

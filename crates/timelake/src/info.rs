@@ -8,6 +8,7 @@ use std::time::Duration;
 use serde::{Serialize, Serializer};
 use timelake_format::{FormatVersion, LISTED_SNAPSHOTS};
 
+use crate::commit::APPENDS;
 use crate::error::Result;
 use crate::table::Table;
 use crate::upgrade::lacks_index;
@@ -16,6 +17,28 @@ use crate::{Chunk, format_duration, summary};
 /// Another engine has committed, or a program has deleted the index.
 const NO_INDEX: &str = "the table has no last-value index, so queries for the newest rows read the data files: \
      `timelake maintain` builds one";
+
+/// A machine whose clock was behind has changed the table, with Timelake 0.7.0 or another program.
+const OTHERS_REFUSE: &str = "Spark, Trino, and other engines can't read this version, since a machine whose clock was \
+     behind made it, so that its times go back: `timelake maintain` writes one that they read";
+
+/// How far a table's last change may be ahead of this machine's clock before [`Table::info`] says so. Clocks that are
+/// synchronized differ by less.
+const AHEAD_MS: i64 = 60_000;
+
+/// What follows if the clock of a machine that changed the table was ahead, or this machine's is behind.
+fn ahead(updated_ms: i64, now_ms: i64) -> Option<String> {
+    let ahead_ms = updated_ms.saturating_sub(now_ms);
+    let minutes = u64::try_from(ahead_ms / 60_000).unwrap_or(0);
+    (ahead_ms > AHEAD_MS).then(|| {
+        format!(
+            "the table's last change is {} ahead of this machine's clock. If this clock is right, that of another machine \
+             was ahead, and changes get times just after it until the others are there: queries for the table as of a time \
+             before that don't find them, and their snapshots expire later. Set the clock that is wrong",
+            format_duration(Duration::from_secs(minutes * 60))
+        )
+    })
+}
 
 /// A table version's contract, size and layout, from [`Table::info`].
 ///
@@ -85,9 +108,13 @@ pub struct RollupInfo {
     pub source: String,
     /// The bucket width (`1h`).
     pub bucket: String,
-    /// Why no query uses the rollup and no refresh extends it: a column that it is made from, or one of its own, isn't
-    /// the one it was, another program wrote to it last and nothing tells which buckets it has to keep, or the raw table
-    /// can't be read.
+    /// Buckets that begin before this time, in milliseconds since the epoch, stay as they were computed: the raw table
+    /// has dropped rows of them, or can have. `None` if there are none.
+    pub kept_before_ms: Option<i64>,
+    /// Why no query uses the rollup. No refresh mends it if a column that it is made from, or one of its own, isn't the
+    /// one it was, if another program wrote to it last and nothing tells which buckets it has to keep, or if the raw
+    /// table can't be read. If rows of the raw table are gone since the last refresh, the next one mends it. So does
+    /// `REFRESH` if the raw table doesn't list the rollup, since its creation or its removal was stopped.
     pub problem: Option<String>,
 }
 
@@ -130,6 +157,9 @@ pub struct SnapshotInfo {
     pub timestamp_ms: i64,
     /// `append`, `replace`, `overwrite` or `delete`.
     pub operation: String,
+    /// How many appends it has the rows of: several if they waited for each other in one process and shared the commit. A
+    /// rollback to the snapshot before it takes out all of them. 0 for other operations.
+    pub appends: i64,
     /// Rows it added.
     pub added_records: i64,
     /// Rows it removed.
@@ -148,8 +178,15 @@ impl Table {
     pub async fn info(&self) -> Result<TableInfo> {
         // Maintenance builds none that queries wouldn't read.
         let index = async { Ok(self.contract().index_counts() && lacks_index(self).await?) };
-        let (files, manifests, rollup, no_index) =
-            futures::try_join!(self.files(), self.manifests(), crate::rollup::info(self), index)?;
+        let unfinished = async { Ok(crate::rollup::unfinished(self).await) };
+        // One whose raw table can't be read has a `problem`.
+        let itself = async { Ok(crate::rollup::waits_for(self).await.ok().flatten()) };
+        let rollup = crate::rollup::info(self);
+        let (files, manifests, rollup, no_index, unfinished, itself) =
+            futures::try_join!(self.files(), self.manifests(), rollup, index, unfinished, itself)?;
+        // If no query uses it, `problem` says so.
+        let listed = unfinished.into_iter().filter(|of| of.rollup != self.name().to_string());
+        let is_used = rollup.as_ref().is_some_and(|rollup| rollup.problem.is_none());
         let contract = self.contract();
         let mut partitions: BTreeMap<Option<i32>, PartitionInfo> = BTreeMap::new();
         for f in files.iter() {
@@ -166,7 +203,7 @@ impl Table {
         }
         let metadata = self.metadata();
         let mut snapshots: Vec<_> = metadata.snapshots().collect();
-        snapshots.sort_by_key(|s| Reverse(s.timestamp_ms()));
+        snapshots.sort_by_key(|s| Reverse((s.sequence_number(), s.timestamp_ms())));
         Ok(TableInfo {
             name: self.name().to_string(),
             version: self.version(),
@@ -200,7 +237,14 @@ impl Table {
             rollup,
             partitions: partitions.into_values().rev().collect(),
             snapshots: snapshots.iter().take(LISTED_SNAPSHOTS).map(|s| SnapshotInfo::from(s.as_ref())).collect(),
-            warnings: no_index.then(|| NO_INDEX.to_string()).into_iter().collect(),
+            warnings: [(no_index, NO_INDEX), (self.others_refuse(), OTHERS_REFUSE)]
+                .into_iter()
+                .filter(|(applies, _)| *applies)
+                .map(|(_, warning)| warning.to_string())
+                .chain(itself.filter(|_| is_used).map(|why| format!("rollup {}: {why}", self.name())))
+                .chain(listed.map(|of| format!("rollup {}: {}", of.rollup, of.reason)))
+                .chain(ahead(metadata.last_updated_ms(), chrono::Utc::now().timestamp_millis()))
+                .collect(),
         })
     }
 }
@@ -209,10 +253,12 @@ impl From<&iceberg::spec::Snapshot> for SnapshotInfo {
     fn from(s: &iceberg::spec::Snapshot) -> Self {
         let p = &s.summary().additional_properties;
         let count = |k: &str| p.get(k).and_then(|v| v.parse().ok()).unwrap_or(0);
+        let is_append = s.summary().operation == iceberg::spec::Operation::Append;
         Self {
             id: s.snapshot_id(),
             timestamp_ms: s.timestamp_ms(),
             operation: s.summary().operation.as_str().to_string(),
+            appends: if is_append { count(APPENDS).max(1) } else { 0 },
             added_records: count(summary::ADDED_RECORDS),
             deleted_records: count(summary::DELETED_RECORDS),
             added_files: count(summary::ADDED_DATA_FILES),

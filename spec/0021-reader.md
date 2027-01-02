@@ -3,16 +3,17 @@ number: 21
 title: Timelake reader
 area: Reading
 status: in-progress
-updated: 2026-12-25
+updated: 2027-01-02
 versions: [0.1.0, unreleased]
 related: [1, 6, 12, 22, 27, 33]
-issues: [17, 32, 36, 56, 62, 285, 286, 291, 541]
+issues: [17, 32, 36, 56, 62, 285, 286, 291, 541, 785]
 ---
 
 # 21. Timelake reader
 
-**In progress** · updated 2026-12-25 · versions 0.1.0, unreleased · milestone: [v0: a maintenance-free time-series table on S3](milestones/v0.md)
+**In progress** · updated 2027-01-02 · versions 0.1.0, unreleased · milestone: [v0: a maintenance-free time-series table on S3](milestones/v0.md)
 · related: [spec 1](0001-iceberg-tables.md), [spec 6](0006-last-value-index.md), [spec 12](0012-late-data-and-dedup.md), [spec 22](0022-block-cache.md), [spec 27](0027-rollups.md), [spec 33](0033-duckdb-extension.md)
+· decision records: [DataFusion is the engine inside Timelake, not DuckDB](decisions/0002-datafusion-inside.md), [The threshold for giving up partial aggregation stays](decisions/0028-partial-aggregation-threshold.md), [Files are split among cores only from 10 MiB on](decisions/0030-file-splits-ten-mebibytes.md), [The reader has a table provider of its own, not iceberg-datafusion](decisions/0032-own-table-provider.md), [Temporary files of queries are closed between writing and reading](decisions/0080-temporary-files-are-closed.md), [A temporary file is open only for one block, and a process reads 64 at once](decisions/0082-open-files-of-the-process.md)
 
 ## Summary
 
@@ -131,7 +132,14 @@ setting turns this off: it changes no answer, and leaves out only requests that 
 
 **Limits** are session settings ([spec 9](0009-settings.md)), and a query past one fails with an error that names it:
 - `memory-limit` (default none) is one DataFusion memory pool for the session's queries (`FairSpillPool`), so queries that
-  run together share it. Sorts and aggregations spill to the temporary directory (`spill-to-disk`, default on). A query
+  run together share it. Sorts and aggregations spill to the temporary directory (`spill-to-disk`, default on). The
+  files are our own (`query/spill.rs`), since DataFusion's stay open until they are deleted: these are open for
+  one read or write of about 128 KB at a time. All queries of the process together have 64 such reads at once at most, and each
+  read has a task of its own, so that none waits for a stream that nobody asks for more
+  ([decision 82](decisions/0082-open-files-of-the-process.md)). `max-merged-spill-files` (default 256) divided by the
+  partitions is how many one merge takes at once (`max_spill_merge_fan_in`), since each needs a buffer; with more, it takes
+  several rounds ([decision 80](decisions/0080-temporary-files-are-closed.md)). If the disk is full, the query fails with
+  an error that says so, and a refresh tries again with fewer buckets in each query. A query
   gets at most one partition per 16 MiB of the limit, since each needs a sort buffer before it can spill. The ASOF join
   counts the right side it collects, and can't spill. Not counted: the rows of the `PARTITION BY` group that a window
   function works on, since DataFusion's window operators don't ask the pool, and what `time_buckets` makes (8 bytes per
@@ -217,3 +225,5 @@ Structs, also in lists and maps, get the fields the table has now, a missing one
 - 2026-12-25: copies with a null in the series key are found whatever the other series of their files are.
 - 2026-12-25: a limit on the depth of a query (#559).
 - 2026-12-25: decimals are compared with the numbers in a query as they are written (#541).
+- 2027-01-01: temporary files are open only while they are written or read, 256 at once at most (#785).
+- 2027-01-02: they are closed between two blocks as well, with a limit for the whole process, and a full disk is named (#792).

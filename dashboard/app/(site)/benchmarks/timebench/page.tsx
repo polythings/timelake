@@ -134,6 +134,30 @@ const TIMED: { readers: string; where: string; answer: string; before: string }[
     before: "Each table's newest metadata is looked up and read",
   },
   {
+    readers: "DuckDB on Delta tables",
+    where: "Python, a new process for each query",
+    answer: "An Arrow table",
+    before: "The tables are attached",
+  },
+  {
+    readers: "DuckDB on Paimon tables",
+    where: "Python, a new process for each query",
+    answer: "An Arrow table",
+    before: "The extension is loaded, and each table gets a view",
+  },
+  {
+    readers: "DuckDB on Hudi tables",
+    where: "Python, a new process for each query",
+    answer: "An Arrow table",
+    before: "The extension is loaded, and each table gets a view, for which its metadata is read",
+  },
+  {
+    readers: "DuckDB on DuckLake tables",
+    where: "Python, a new process for each query",
+    answer: "An Arrow table",
+    before: "The catalog is attached. It is on the same machine",
+  },
+  {
     readers: "DuckDB and DataFusion on Lance tables",
     where: "Python, a new process for each query",
     answer: "An Arrow table",
@@ -150,6 +174,18 @@ const TIMED: { readers: string; where: string; answer: string; before: string }[
     where: "The server",
     answer: "PostgreSQL's binary format, in the client's memory",
     before: "The connection is open",
+  },
+  {
+    readers: "Cassandra",
+    where: "The server, and the client for what CQL can't do",
+    answer: "An Arrow table",
+    before: "The session is open",
+  },
+  {
+    readers: "IoTDB",
+    where: "The server",
+    answer: "The blocks of columns that the server sends, in the client's memory",
+    before: "The session is open",
   },
   {
     readers: "ClickHouse and InfluxDB",
@@ -208,9 +244,9 @@ function WhatIsTimed() {
             Timelake, so the rankings say it beside its time.
           </li>
           <li>
-            <span className="text-foreground">TimescaleDB and QuestDB</span> are timed until their answer is in the
-            client, but not turned into values that a program can use. Python takes about 0.5 ms for 1,000 values. This
-            favours them.
+            <span className="text-foreground">TimescaleDB, QuestDB, and IoTDB</span> are timed until their answer is in
+            the client, but not turned into values that a program can use. Python takes about 0.5 ms for 1,000 values.
+            This favours them.
           </li>
           <li>
             <span className="text-foreground">Database servers</span> are running and warm, while lake systems start

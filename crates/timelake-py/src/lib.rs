@@ -2,10 +2,11 @@
 //!
 //! Every call that does I/O runs on one shared Tokio runtime with the GIL released.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::CString;
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Duration;
 
 use arrow_array::ffi_stream::ArrowArrayStreamReader;
 use arrow_pyarrow::{FromPyArrow, IntoPyArrow};
@@ -18,8 +19,8 @@ use timelake::arrow::datatypes::{DataType, FieldRef, Fields, Schema, SchemaRef};
 use timelake::arrow::error::ArrowError;
 use timelake::datafusion::prelude::SessionConfig;
 use timelake::{
-    AppendOptions, BatchId, BatchNumber, Chunk, Error, MaintainSteps, QueryResult, Session, TableOptions,
-    UpgradeOptions,
+    AppendOptions, BatchId, BatchNumber, Chunk, Error, MaintainOptions, MaintainSteps, QueryResult, Session,
+    TableOptions, UpgradeOptions,
 };
 
 create_exception!(
@@ -274,6 +275,7 @@ impl Lake {
         };
         let lake = self.inner.clone();
         let table = run(py, async move { lake.create_table(&name, &schema, options).await })?;
+        warn_unwritten(py, &table);
         Ok(Table::new(table))
     }
 
@@ -404,6 +406,9 @@ impl Table {
                 Err(err) => (from, Err(err)),
             })
         })?;
+        if done.is_ok() {
+            warn_unwritten(py, &table);
+        }
         self.advance(&table.clone(), table);
         Ok(done)
     }
@@ -454,7 +459,7 @@ impl Table {
         lock(&self.inner).batch_number(input)
     }
 
-    /// Appends Arrow data as one commit and returns commit statistics.
+    /// Appends Arrow data in one commit and returns commit statistics.
     #[pyo3(signature = (data, batch_id=None, maintain=None, batch_ids=None, batch_number=None))]
     fn append<'py>(
         &self,
@@ -504,10 +509,30 @@ impl Table {
         Ok(dict)
     }
 
+    /// Begins a load in parts, or goes on with it.
+    #[pyo3(signature = (load_id, on_conflict="existing"))]
+    fn load(&self, py: Python<'_>, load_id: &str, on_conflict: &str) -> PyResult<Load> {
+        let (table, on_conflict) = (self.get(), on_conflict.parse().map_err(to_py_err)?);
+        Ok(Load { inner: run(py, async move { table.load(load_id).await })?.on_conflict(on_conflict) })
+    }
+
+    /// The loads that aren't published.
+    fn loads(&self, py: Python<'_>) -> PyResult<Vec<OpenLoad>> {
+        let table = self.get();
+        Ok(run(py, async move { table.loads().await })?.into_iter().map(OpenLoad::from).collect())
+    }
+
+    /// Discards the loads that got no part for a while.
+    fn discard_loads(&self, py: Python<'_>, idle: &str) -> PyResult<Vec<OpenLoad>> {
+        let (table, idle) = (self.get(), timelake::parse_duration(idle).map_err(|err| to_py_err(err.into()))?);
+        Ok(run(py, async move { table.discard_loads(idle).await })?.into_iter().map(OpenLoad::from).collect())
+    }
+
     /// Compaction (sort + dedup), retention, rollup refresh, a last-value index if there is none, and snapshot expiry.
     /// Returns what was done.
-    #[pyo3(signature = (compact=true, retention=true, expire=true, rollups=true, index=true))]
+    #[pyo3(signature = (compact=true, retention=true, expire=true, rollups=true, index=true, *, max_refresh_values=None, max_refresh_time=None))]
     #[expect(clippy::fn_params_excessive_bools, reason = "Python keyword arguments, each a step to skip")]
+    #[expect(clippy::too_many_arguments, reason = "mirrors the Python keyword arguments")]
     fn maintain<'py>(
         &self,
         py: Python<'py>,
@@ -516,8 +541,13 @@ impl Table {
         expire: bool,
         rollups: bool,
         index: bool,
+        max_refresh_values: Option<u64>,
+        max_refresh_time: Option<&str>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let options = MaintainSteps { compact, retention, rollups, expire, index }.into();
+        let max_refresh_time =
+            max_refresh_time.map(timelake::parse_duration).transpose().map_err(|err| to_py_err(err.into()))?;
+        let steps = MaintainSteps { compact, retention, rollups, expire, index };
+        let options = MaintainOptions { max_values: max_refresh_values, max_refresh_time, ..steps.into() };
         let done = self.try_commit(py, |table| async move { table.maintain(options).await })?;
         let report = done.map_err(|err| maintain_err(py, err))?;
         report_dict(py, &report)
@@ -588,6 +618,116 @@ struct AppendSummary {
     index_deleted: bool,
 }
 
+/// A load in parts, which readers see at once.
+#[pyclass(frozen, module = "timelake")]
+struct Load {
+    inner: timelake::Load,
+}
+
+#[pymethods]
+impl Load {
+    /// The id it was begun with.
+    #[getter]
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+
+    /// Whether it was published when this handle was made.
+    #[getter]
+    fn published(&self) -> bool {
+        self.inner.is_published()
+    }
+
+    /// The names of its parts.
+    fn parts(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        let mut parts: Vec<_> = run(py, self.inner.parts())?.into_iter().collect();
+        parts.sort_unstable();
+        Ok(parts)
+    }
+
+    /// Writes rows as a part.
+    fn add(&self, py: Python<'_>, name: &str, data: &Bound<'_, PyAny>) -> PyResult<AddedSummary> {
+        let batches = read_batches(data)?;
+        let added = run(py, self.inner.add(name, &batches))?;
+        Ok(AddedSummary { rows: added.rows, files: added.files, bytes: added.bytes, duplicate: added.duplicate })
+    }
+
+    /// Commits the parts at once, and refreshes the table's rollups.
+    fn publish<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let (table, published) = run(py, self.inner.publish())?;
+        let summary = PublishedSummary {
+            rows: published.rows,
+            files: published.files,
+            bytes: published.bytes,
+            version: table.version(),
+            files_merged: published.files_merged,
+            rows_left_out: published.rows_left_out,
+            commit_ms: published.commit.as_secs_f64() * 1000.0,
+            duplicate: published.duplicate,
+        };
+        let dict = summary.into_pyobject(py)?;
+        dict.set_item("maintenance", report_dict(py, &published.rollups)?)?;
+        Ok(dict)
+    }
+
+    /// Deletes what it has written.
+    fn discard(&self, py: Python<'_>) -> PyResult<()> {
+        run(py, self.inner.discard())
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Load({:?})", self.inner.id())
+    }
+}
+
+/// An entry of `Table.loads`.
+#[derive(IntoPyObject)]
+struct OpenLoad {
+    id: String,
+    parts: usize,
+    rows: u64,
+    bytes: u64,
+    begun_at_ms: i64,
+    added_at_ms: i64,
+    publishing: bool,
+}
+
+impl From<timelake::LoadInfo> for OpenLoad {
+    fn from(load: timelake::LoadInfo) -> Self {
+        Self {
+            id: load.id,
+            parts: load.parts,
+            rows: load.rows,
+            bytes: load.bytes,
+            begun_at_ms: load.begun_at.timestamp_millis(),
+            added_at_ms: load.added_at.timestamp_millis(),
+            publishing: load.publishing,
+        }
+    }
+}
+
+/// `Load.add` result.
+#[derive(IntoPyObject)]
+struct AddedSummary {
+    rows: u64,
+    files: usize,
+    bytes: u64,
+    duplicate: bool,
+}
+
+/// `Load.publish` result, beside `maintenance`.
+#[derive(IntoPyObject)]
+struct PublishedSummary {
+    rows: u64,
+    files: usize,
+    bytes: u64,
+    version: u64,
+    files_merged: usize,
+    rows_left_out: u64,
+    commit_ms: f64,
+    duplicate: bool,
+}
+
 /// `Table.maintain` result, also `maintenance` in an append result: the report's fields, as
 /// `timelake_format` serializes them (`duration` as `seconds`).
 fn report_dict<'py>(py: Python<'py>, report: &timelake::MaintainReport) -> PyResult<Bound<'py, PyAny>> {
@@ -612,10 +752,46 @@ struct UpgradeSummary {
     keep_snapshots_until_ms: Option<i64>,
 }
 
+/// Warns about a version hint or a head that a commit should have waited for. The commit is done: a program that turns
+/// warnings into errors must not take it for one that failed, and send its rows again.
+fn warn_unwritten(py: Python<'_>, table: &timelake::Table) {
+    let unwritten = table.unwritten();
+    if unwritten.is_empty() {
+        return;
+    }
+    let what: Vec<_> = unwritten.iter().map(|(uri, why)| format!("{uri} ({why})")).collect();
+    let message = format!("the commit is done, but this isn't written: {}", what.join(", ")).replace('\0', "");
+    let warned = CString::new(message)
+        .map_err(PyErr::from)
+        .and_then(|message| PyErr::warn(py, &py.get_type::<PyUserWarning>(), &message, 1));
+    if let Err(err) = warned {
+        err.write_unraisable(py, None);
+    }
+}
+
+/// `timelake.flush` result.
+#[derive(IntoPyObject)]
+struct FlushSummary {
+    complete: bool,
+    unfinished: Vec<String>,
+    failed: BTreeMap<String, String>,
+}
+
 /// Waits for the version hints and heads that this process's commits still write in the background. Also runs at exit.
 #[pyfunction]
-fn flush_background_writes(py: Python<'_>) {
-    py.detach(|| runtime().block_on(timelake::flush()));
+#[pyo3(signature = (timeout=None))]
+fn flush(py: Python<'_>, timeout: Option<f64>) -> PyResult<FlushSummary> {
+    let limit = timeout.map(Duration::try_from_secs_f64).transpose();
+    let limit = limit.map_err(|e| PyValueError::new_err(format!("timeout: {e}")))?;
+    let flushed = py.detach(|| {
+        runtime().block_on(async {
+            match limit {
+                Some(limit) => timelake::flush_within(limit).await,
+                None => timelake::flush().await,
+            }
+        })
+    });
+    Ok(FlushSummary { complete: flushed.complete(), unfinished: flushed.unfinished, failed: flushed.failed })
 }
 
 #[pymodule]
@@ -623,10 +799,11 @@ fn flush_background_writes(py: Python<'_>) {
 fn timelake_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Lake>()?;
     m.add_class::<Table>()?;
+    m.add_class::<Load>()?;
     m.add("BatchesKnownError", m.py().get_type::<BatchesKnownError>())?;
     m.add("ConflictError", m.py().get_type::<ConflictError>())?;
     m.add("RollupError", m.py().get_type::<RollupError>())?;
-    let flush = wrap_pyfunction!(flush_background_writes, m)?;
+    let flush = wrap_pyfunction!(flush, m)?;
     m.py().import("atexit")?.call_method1("register", (&flush,))?;
     m.add_function(flush)?;
     Ok(())

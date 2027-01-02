@@ -31,7 +31,7 @@ pub(crate) type Options = Vec<(String, String)>;
 /// `CREATE`, `DROP` or `REFRESH MATERIALIZED ROLLUP`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RollupStatement {
-    /// `CREATE MATERIALIZED ROLLUP [IF NOT EXISTS] <name> AS <query> [WITH (<key> = <value>, …)]`
+    /// `CREATE MATERIALIZED ROLLUP [IF NOT EXISTS] <name> AS <query> [WITH (<key> = <value>, …)] [WITH [NO] DATA]`
     Create {
         /// The rollup table's name.
         name: TableReference,
@@ -39,8 +39,10 @@ pub enum RollupStatement {
         query: String,
         /// The `WITH` options: settings of the rollup table.
         options: Options,
-        /// Do nothing if a table of that name exists.
+        /// Do nothing if a table of that name exists, unless it is this rollup and its creation isn't finished.
         if_not_exists: bool,
+        /// Compute it now. With `false`, only define it: maintenance computes it, within its limits.
+        with_data: bool,
     },
     /// `DROP MATERIALIZED ROLLUP [IF EXISTS] <name>`
     Drop {
@@ -241,6 +243,7 @@ fn rollup_statement(sql: &str, offsets: &LineOffsets<'_>, words: &[&TokenWithSpa
         return Err(Error::invalid("expected AS <query> after CREATE MATERIALIZED ROLLUP <name>"));
     }
     let query_words = &words[w.at..];
+    let (query_words, with_data) = without_data(query_words);
     let (query_words, options) = match with_options(query_words)? {
         Some((at, options)) => (&query_words[..at], options),
         None => (query_words, vec![]),
@@ -249,7 +252,19 @@ fn rollup_statement(sql: &str, offsets: &LineOffsets<'_>, words: &[&TokenWithSpa
         return Err(Error::invalid("CREATE MATERIALIZED ROLLUP needs a query after AS"));
     };
     let query = sql[offsets.at(first.span.start)..offsets.at(last.span.end)].to_string();
-    Ok(RollupStatement::Create { name, query, options, if_not_exists })
+    Ok(RollupStatement::Create { name, query, options, if_not_exists, with_data })
+}
+
+/// `words` without a `WITH DATA` or `WITH NO DATA` at the end, and whether it is to have data, as it does without either.
+fn without_data<'a, 'b>(words: &'a [&'b TokenWithSpan]) -> (&'a [&'b TokenWithSpan], bool) {
+    let ends = |with: &[&str]| {
+        let rest = words.len().checked_sub(with.len())?;
+        words[rest..].iter().zip(with).all(|(word, with)| is_word(word, with)).then(|| &words[..rest])
+    };
+    match (ends(&["WITH", "NO", "DATA"]), ends(&["WITH", "DATA"])) {
+        (Some(rest), _) => (rest, false),
+        (None, rest) => (rest.unwrap_or(words), true),
+    }
 }
 
 /// A trailing `WITH (key = value, …)`: where it starts, and the options.
@@ -342,6 +357,7 @@ mod tests {
                         ("min_snapshots".into(), "3".into()),
                     ],
                     if_not_exists: true,
+                    with_data: true,
                 },
                 &RollupStatement::Drop { name: TableReference::bare("r_1m"), if_exists: true },
                 &RollupStatement::Refresh { name: TableReference::partial("iot", "r_1m") },
@@ -355,6 +371,19 @@ mod tests {
         let create =
             parse("CREATE MATERIALIZED ROLLUP r AS SELECT max(v) FROM t GROUP BY date_bin(INTERVAL '1 h', ts)");
         assert!(matches!(&create[0], Statement::Rollup(RollupStatement::Create { options, .. }) if options.is_empty()));
+        for (end, expected) in [
+            ("", (0, true)),
+            (" WITH DATA", (0, true)),
+            (" with no data", (0, false)),
+            (" WITH (retention = '1d') WITH NO DATA", (1, false)),
+        ] {
+            let create = parse(&format!("CREATE MATERIALIZED ROLLUP r AS SELECT max(v) FROM t GROUP BY f(ts){end}"));
+            let Statement::Rollup(RollupStatement::Create { query, options, with_data, .. }) = &create[0] else {
+                panic!("{create:?}");
+            };
+            assert_eq!((options.len(), *with_data), expected, "{end}");
+            assert_eq!(query, "SELECT max(v) FROM t GROUP BY f(ts)");
+        }
         for bad in
             ["CREATE MATERIALIZED ROLLUP r", "DROP MATERIALIZED ROLLUP r extra", "CREATE MATERIALIZED ROLLUP r AS"]
         {

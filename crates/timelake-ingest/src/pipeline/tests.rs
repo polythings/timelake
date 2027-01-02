@@ -19,13 +19,15 @@ use crate::config::EpochUnit;
 use crate::destination::{AppendError, Appended, Part};
 use crate::payload::{Message, Payload};
 use crate::receipt::Committed;
+use crate::stats::FIRST_RETRY;
 
-mod changes;
+pub(crate) mod changes;
 #[cfg(feature = "kinesis")]
 mod claims;
 #[cfg(feature = "http")]
 mod http;
 mod limits;
+mod maintenance;
 mod memory;
 mod messages;
 mod order;
@@ -337,6 +339,32 @@ async fn two_processes_write_a_redelivered_batch_once() {
     assert_eq!(stored(&dir).await, 10);
 }
 
+/// Pipelines that share a lake object commit together, though each batch brings the time of its arrival as its insertion
+/// time. Each pipeline has its own answers, also for a batch that is sent again.
+#[tokio::test(flavor = "multi_thread")]
+async fn pipelines_on_one_lake_share_commits() {
+    let (dir, mut pipelines) = (TempDir::new().unwrap(), vec![]);
+    let lake = lake(&dir);
+    for i in 0..8 {
+        let config = Config { name: format!("p{i}"), ..config(&dir, "") };
+        pipelines.push(Pipeline::open_in(&lake, config).await.unwrap());
+    }
+    for (round, new) in [0, 1, 2, 3, 4, 4].into_iter().zip([true, true, true, true, true, false]) {
+        let batch = |i: usize| ndjson(&[record(&format!("d{i}"), round)]).with_id(format!("{round}"));
+        let receipts: Vec<_> = pipelines.iter().enumerate().map(|(i, p)| p.push(batch(i)).unwrap()).collect();
+        future::try_join_all(pipelines.iter().map(Pipeline::flush)).await.unwrap();
+        for receipt in receipts {
+            let done = receipt.committed().await.unwrap();
+            assert_eq!((done.rows, done.duplicate), (usize::from(new), !new), "round {round}");
+        }
+    }
+    assert_eq!(stored(&dir).await, 40);
+    let table = lake.table("iot.r").await.unwrap();
+    let shared =
+        table.metadata().snapshots().any(|s| s.summary().additional_properties.contains_key("timelake.appends"));
+    assert!(shared, "no two appends waited for each other");
+}
+
 /// The other process sends the batch again after the snapshot that recorded its id expired.
 #[tokio::test]
 async fn two_processes_write_a_batch_redelivered_after_expiry_once() {
@@ -394,26 +422,30 @@ async fn begins_to_fail(pipeline: &Pipeline) {
 
 /// Where a commit is held for a crash, or what it does instead of committing.
 #[derive(Clone, Debug)]
-enum Fault {
+pub(crate) enum Fault {
     None,
     /// The commit never starts.
     HangBefore,
-    /// The commit starts when the test gives a permit.
-    #[cfg(feature = "http")]
+    /// Each attempt starts when the test gives a permit, on the version that the table has by then: maintenance looks
+    /// for it beside the commits.
     HangUntilPermitted(Arc<Semaphore>),
     /// The commit lands, and its result is never seen.
     HangAfter,
     /// The first attempts fail without writing.
     FailFirst(usize),
+    /// The first attempt meets another schema, which the table has only for a moment.
+    UnfitOnce,
     /// The first attempt lands, and its result isn't known.
     UnknownOnce,
+    /// The same, and the table is looked at again before that is said, when the test gives a permit.
+    UnknownUntilPermitted(Arc<Semaphore>),
     /// The first attempt doesn't land, and its result isn't known. Meanwhile that of another process does.
     AnotherLands,
 }
 
 /// The lake's table with a fault, and permits that say when it was reached.
 #[derive(Debug)]
-struct Faulty {
+pub(crate) struct Faulty {
     table: LakeTable,
     fault: Fault,
     attempts: AtomicUsize,
@@ -436,6 +468,18 @@ enum History {
     Expired,
 }
 
+impl Faulty {
+    /// Waits until `attempts` to commit have begun.
+    pub(crate) async fn attempted(&self, attempts: usize) {
+        let attempted = tokio::time::timeout(SOON, async {
+            while self.attempts.load(Ordering::SeqCst) < attempts {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        attempted.await.expect("nothing is committed");
+    }
+}
+
 #[async_trait]
 impl Destination for Faulty {
     fn table(&self) -> Option<Table> {
@@ -444,24 +488,32 @@ impl Destination for Faulty {
 
     fn parts_per_append(&self) -> usize {
         // Most tests count the appends of a batch.
-        if matches!(self.fault, Fault::UnknownOnce) { self.table.parts_per_append() } else { 1 }
+        let has_several = matches!(self.fault, Fault::UnknownOnce | Fault::HangUntilPermitted(_));
+        if has_several { self.table.parts_per_append() } else { 1 }
     }
 
     async fn append(&self, parts: &[Part]) -> Result<Appended, AppendError> {
         let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
         match self.fault {
             Fault::HangBefore => {}
-            #[cfg(feature = "http")]
             Fault::HangUntilPermitted(ref permits) => {
-                // The permit is there for the next one, too.
-                drop(permits.acquire().await.unwrap());
+                permits.acquire().await.unwrap().forget();
+                self.table.known(&[]).await?;
                 return self.table.append(parts).await;
             }
             Fault::FailFirst(n) if attempt < n => {
                 return Err(timelake::Error::Invalid("the store is down".into()).into());
             }
+            Fault::UnfitOnce if attempt == 0 => return Ok(Appended::Unfit),
             Fault::UnknownOnce if attempt == 0 => {
                 self.table.append(parts).await?;
+                return Err(timelake::Error::CommitUnknown("the connection broke".into()).into());
+            }
+            Fault::UnknownUntilPermitted(ref permits) if attempt == 0 => {
+                self.table.append(parts).await?;
+                self.reached.add_permits(1);
+                drop(permits.acquire().await.unwrap());
+                self.table.known(&[]).await?;
                 return Err(timelake::Error::CommitUnknown("the connection broke".into()).into());
             }
             Fault::AnotherLands if attempt == 0 => {
@@ -505,11 +557,13 @@ async fn open_faulty(dir: &TempDir, more: &str, fault: Fault) -> (Pipeline, Arc<
     start_faulty(dir, config(dir, more), fault).await
 }
 
-async fn start_faulty(dir: &TempDir, config: Config, fault: Fault) -> (Pipeline, Arc<Faulty>) {
+pub(crate) async fn start_faulty(dir: &TempDir, config: Config, fault: Fault) -> (Pipeline, Arc<Faulty>) {
     let lake = lake(dir);
     let table = open_table(&lake, &config.outputs.table).await.unwrap();
+    let counters = Arc::new(Counters::new(&config.name, config.limits.max_commits_behind));
+    let when_replaced = config.outputs.table.when_replaced;
     let destination = Arc::new(Faulty {
-        table: LakeTable::new(table.clone(), config.outputs.table.when_replaced),
+        table: LakeTable::new(table.clone(), when_replaced, counters.clone()),
         fault,
         attempts: AtomicUsize::new(0),
         reached: Semaphore::new(0),
@@ -517,7 +571,7 @@ async fn start_faulty(dir: &TempDir, config: Config, fault: Fault) -> (Pipeline,
         rows_read: AtomicUsize::new(0),
         history: Mutex::default(),
     });
-    (Pipeline::start(&lake, config, &table, destination.clone()).await.unwrap(), destination)
+    (Pipeline::start(&lake, config, &table, destination.clone(), counters).await.unwrap(), destination)
 }
 
 /// A batch of a good record and a bad one.
@@ -641,6 +695,8 @@ async fn failed_commits_are_tried_again() {
     assert_eq!(receipt.committed().await.unwrap().rows, 1);
     let stats = pipeline.stats();
     assert_eq!((stats.failures, stats.failing, stats.commits, stats.rejected), (2, None, 1, 0));
+    // At least the shortest waits after both of them.
+    assert!((FIRST_RETRY * 3 / 2..SOON).contains(&stats.spent.failing), "{:?}", stats.spent);
     assert_eq!((table.attempts.load(Ordering::SeqCst), stored(&dir).await), (3, 1));
 }
 
@@ -1104,8 +1160,9 @@ async fn known_batches_are_left_out_of_a_flush() {
     let dir = TempDir::new().unwrap();
     let (lake, config) = (lake(&dir), config(&dir, ""));
     let table = open_table(&lake, &config.outputs.table).await.unwrap();
-    let destination = Arc::new(Remembering::default());
-    let pipeline = Pipeline::start(&lake, config, &table, destination.clone()).await.unwrap();
+    let (destination, counters) =
+        (Arc::new(Remembering::default()), Arc::new(Counters::new(&config.name, config.limits.max_commits_behind)));
+    let pipeline = Pipeline::start(&lake, config, &table, destination.clone(), counters).await.unwrap();
     let push = |id: u32| pipeline.push(ndjson(&[record("a", id)]).with_id(id.to_string())).unwrap();
     let first = [push(1), push(2)];
     pipeline.flush().await.unwrap();

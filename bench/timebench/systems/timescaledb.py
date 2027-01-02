@@ -14,8 +14,10 @@ import pyarrow as pa
 import pyarrow.csv as pacsv
 
 from timebench.config import TIMESCALEDB_ENV, ConfigError
+from timebench.exporters import Pieces, csv_batches, write_batches, write_bytes
 from timebench.systems import (
     UNKNOWN,
+    Exporter,
     Runner,
     System,
     database_name,
@@ -34,6 +36,18 @@ if TYPE_CHECKING:
     from timebench.config import BenchConfig
     from timebench.targets import Place, StorageStats
     from timebench.workloads import TableSpec
+
+ARROW_TYPES = {
+    1184: pa.timestamp("us", tz="UTC"),
+    21: pa.int16(),
+    23: pa.int32(),
+    20: pa.int64(),
+    700: pa.float32(),
+    701: pa.float64(),
+    16: pa.bool_(),
+    25: pa.string(),
+}
+"""Arrow's types by the numbers that PostgreSQL gives its own."""
 
 CHUNK_INTERVAL = "12 hours"
 """Hypertable chunk size: the TSBS loader's default."""
@@ -99,6 +113,7 @@ class TimescaleDB(System):
     name = "timescaledb"
     title = "TimescaleDB"
     readers = ("postgres",)
+    exporters = ("postgres",)
     libraries = ("psycopg",)
     server = True
     tunings = (Tuning.TUNED, Tuning.DEFAULT)
@@ -216,3 +231,21 @@ class TimescaleDB(System):
     @classmethod
     def open_reader(cls, reader: str, place: Place, state: dict[str, Any]) -> Runner:
         return pg_runner(connect(place.config, state["schema"]))
+
+    @override
+    @classmethod
+    def open_exporter(cls, reader: str, place: Place, state: dict[str, Any]) -> Exporter:
+        """``COPY ... TO STDOUT`` in CSV, which this process passes on, or turns into Parquet: the server can't."""
+        conn = connect(place.config, state["schema"])
+
+        def write(select: str, destination: str, file_format: str) -> None:
+            described = conn.execute(cast("LiteralString", f"{select} LIMIT 0")).description or []
+            schema = pa.schema([(c.name, ARROW_TYPES[c.type_code]) for c in described])
+            command = cast("LiteralString", f"COPY ({select}) TO STDOUT (FORMAT csv, HEADER)")
+            with conn.cursor() as cur, cur.copy(command) as copy:
+                if file_format == "csv":
+                    write_bytes(place, destination, (bytes(piece) for piece in copy))
+                    return
+                write_batches(place, destination, file_format, schema, csv_batches(Pieces(copy), schema))
+
+        return write
