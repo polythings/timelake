@@ -291,7 +291,7 @@
     "title": "Filter pushdown",
     "area": "Reading",
     "status": "done",
-    "updated": "2026-12-30",
+    "updated": "2027-01-02",
     "versions": ["0.7.0", "unreleased"],
     "summary": "Late materialization: the reader applies filters while decoding Parquet and decodes the other columns only for rows that pass. It helps on local disk and costs a round trip per row group on object storage, so the default turns it on for local files only.",
     "related": [21, 22],

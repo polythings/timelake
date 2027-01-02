@@ -27,6 +27,7 @@ use super::rollup::{definition_of, refresh_session, rollup_frame};
 use super::route::{RollupRewrite, RouteMap, prepare};
 use super::settings::{SessionSettings, VERSION_CHECK_INTERVAL, session};
 use super::statement::{self, Options, RollupStatement, Statement, only};
+use super::true_keys::{TrueKeys, TrueKeysInFrom, relying_on_true_keys};
 use crate::error::{Error, Result};
 use crate::lake::Lake;
 use crate::lvi;
@@ -90,7 +91,8 @@ impl Session {
             .with_config(config)
             .with_default_features()
             .with_analyzer_rules(depth::analyzer_rules())
-            .with_optimizer_rules(keeping_join_keys(depth::optimizer_rules()))
+            .with_optimizer_rules(relying_on_true_keys(keeping_join_keys(depth::optimizer_rules())))
+            .with_relation_planners(vec![Arc::new(TrueKeysInFrom)])
             .with_physical_optimizer_rules(super::same_names::physical_optimizer_rules())
             .with_optimizer_rule(Arc::new(LatestRewrite))
             .with_optimizer_rule(Arc::new(super::newest::NewestFirst))
@@ -100,6 +102,7 @@ impl Session {
             .with_optimizer_rule(Arc::new(super::shared_state::SharedState))
             .with_optimizer_rule(Arc::new(super::asof::AsofFilterPushdown))
             .with_analyzer_rule(Arc::new(super::asof::AsofRule))
+            .with_analyzer_rule(Arc::new(TrueKeys))
             .with_query_planner(Arc::new(Planner))
             .build();
         let ctx = SessionContext::new_with_state(state);

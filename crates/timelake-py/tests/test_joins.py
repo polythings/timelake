@@ -7,6 +7,7 @@ expressions, and subqueries. `joins.rs` in the engine compares plain joins with 
 from __future__ import annotations
 
 import random
+from string import Template
 from typing import TYPE_CHECKING
 
 import duckdb
@@ -25,6 +26,25 @@ QUERIES = 300
 FOUND_WRONG = (217, 2899)
 """Queries that were wrong with the first version of the engine's rules (#731)."""
 ONLY_LEFT = ("LEFT SEMI JOIN", "LEFT ANTI JOIN")
+GROUPED = 300
+AROUND = (
+    "SELECT DISTINCT $key FROM d",
+    "SELECT $key, count(*) AS n, sum(v) AS s FROM d GROUP BY $key",
+    "SELECT $key FROM d GROUP BY $key",
+    "SELECT count(DISTINCT id) AS n, count(*) AS a, sum(DISTINCT k) AS s FROM d",
+    "SELECT $key FROM d ORDER BY $key",
+    "SELECT $key FROM d ORDER BY $key DESC NULLS LAST LIMIT 4",
+    "SELECT $key, sum(v) OVER (ORDER BY $key) AS s, rank() OVER (ORDER BY id) AS r FROM d",
+    "SELECT id, count(*) OVER (PARTITION BY id ORDER BY k) AS s FROM d",
+    "SELECT $counted AS n FROM $table t $kind d ON t.$column = d.id",
+    "SELECT t.id AS a, t.v AS b FROM $table t $kind d ON t.$column = d.id",
+    "SELECT a.id, count(*) AS n FROM d a $kind d b ON a.id = b.id GROUP BY a.id",
+    "SELECT count(*) AS n FROM $table t WHERE t.$column IN (SELECT id FROM d)",
+    "SELECT id, max(k) AS k FROM (SELECT DISTINCT id, k FROM d) e GROUP BY id",
+    "SELECT count(*) AS n FROM (SELECT id FROM d UNION SELECT k FROM d) e",
+    "SELECT * FROM d WHERE d.id IN (SELECT $column FROM $table)",
+)
+"""What stands around a grouping `d`."""
 
 
 def tables() -> list[pa.Table]:
@@ -151,6 +171,51 @@ class Query:
         return f"WITH {common} {query}" if common else query
 
 
+class Grouped(Query):
+    """A random query over rows that have a key of a table below them several times (#747)."""
+
+    def by_key(self) -> str:
+        """A grouping by one column, which is a key of its rows."""
+        source, columns = self.source(1)
+        key, other = self.rng.choice(columns), self.rng.choice(columns)
+        return select(f"{key} AS id, max({other}) AS k, count(*) AS v", source, "GROUP BY", key)
+
+    def several(self, depth: int = 0) -> str:
+        """Rows of a join with such a grouping, grouped by its key and others, or several made of each by `unnest`."""
+        keyed, other = self.alias(), self.alias()
+        left = self.several(depth + 1) if depth < 1 and self.rng.random() < 0.25 else self.by_key()
+        if self.rng.random() < 0.15:
+            return select("id, k, unnest([v, 1, v]) AS v", f"({left}) {keyed}")
+        right = self.by_key() if self.rng.random() < 0.3 else select("*", f"x.t{self.rng.randrange(len(SIZES))}")
+        columns = [f"{side}.{name}" for side in (keyed, other) for name in COLUMNS]
+        kind = self.rng.choice(["JOIN", "JOIN", "JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"])
+        sides = [f"({left}) {keyed}", f"({right}) {other}"]
+        self.rng.shuffle(sides)
+        source = f"{sides[0]} {kind} {sides[1]} ON {keyed}.id = {self.rng.choice(columns[3:])}"
+        by = [f"{keyed}.id", *self.rng.sample(columns[1:], self.rng.choice([1, 1, 2]))]
+        if self.rng.random() < 0.2:
+            by[-1] = f"({by[-1]} + {self.rng.choice(columns)})"
+        where, groups = self.where(columns, 0.15), ", ".join(by)
+        if len(by) == len(COLUMNS):
+            names = ", ".join(f"{column} AS {name}" for column, name in zip(by, COLUMNS, strict=True))
+            if self.rng.random() < 0.5:
+                return select(f"DISTINCT {names}", source, where)
+            return select(names, source, where, "GROUP BY", groups)
+        added = self.rng.choice(columns)
+        total = self.rng.choice(["count(*)", f"sum({added})", f"sum(DISTINCT {added})", f"count(DISTINCT {added})"])
+        return select(f"{by[0]} AS id, {by[1]} AS k, {total} AS v", source, where, "GROUP BY", groups)
+
+    def sql(self) -> str:
+        around = Template(self.rng.choice(AROUND)).substitute(
+            table=f"x.t{self.rng.randrange(len(SIZES))}",
+            column=self.rng.choice(COLUMNS),
+            kind=self.rng.choice(["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN", *ONLY_LEFT]),
+            counted=self.rng.choice(["count(*)", "sum(t.v)", "min(t.id)"]),
+            key=self.rng.choice(["id", "id", "id", "k", "id, k", "id, v"]),
+        )
+        return f"WITH d AS ({self.several()}) {around}"
+
+
 def in_order(rows: list[tuple[int | None, ...]]) -> list[tuple[int | None, ...]]:
     return sorted(rows, key=lambda row: [(value is None, value or 0) for value in row])
 
@@ -173,10 +238,14 @@ def test_joins_give_the_rows_that_duckdb_gives(tmp_path: Path, filters: str):
     }
     lake = timelake.Lake(warehouse, settings=settings)
     wrong = []
-    for seed in (*range(QUERIES), *FOUND_WRONG):
-        sql = Query(seed).sql()
-        expected = in_order(duck.execute(sql.replace("LEFT SEMI", "SEMI").replace("LEFT ANTI", "ANTI")).fetchall())
-        rows = in_order([tuple(row.values()) for row in pa.table(lake.sql(sql)).to_pylist()])
+    queries = [Query(seed) for seed in (*range(QUERIES), *FOUND_WRONG)]
+    for query in (*queries, *(Grouped(seed) for seed in range(GROUPED))):
+        sql = query.sql()
+        expected = duck.execute(sql.replace("LEFT SEMI", "SEMI").replace("LEFT ANTI", "ANTI")).fetchall()
+        rows = [tuple(row.values()) for row in pa.table(lake.sql(sql)).to_pylist()]
+        # A query is sorted by all of its columns, or by none.
+        if " FROM d ORDER BY" not in sql:
+            rows, expected = in_order(rows), in_order(expected)
         if rows != expected:
-            wrong.append(f"{seed}: {len(rows)} rows, not {len(expected)}: {sql}")
+            wrong.append(f"{len(rows)} rows, not {len(expected)}: {sql}")
     assert not wrong, "\n".join(wrong)

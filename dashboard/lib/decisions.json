@@ -754,6 +754,19 @@
     "issues": [792]
   },
   {
+    "number": 83,
+    "slug": "0083-only-true-keys",
+    "title": "Only keys that are true reach the rules that rely on them",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2027-01-02",
+    "confidence": "high",
+    "rawData": "some",
+    "summary": "The plan is corrected in `FROM`, where the planner picks up a subquery, at the end of the analyzer, and before each of the four rules that rely on keys (`query/true_keys.rs`). A plan without a wrong claim is only looked through. A key that is one still saves its work, and one case is new: grouped by a former key and what follows from it, the key is one again.",
+    "specs": [23],
+    "issues": [747, 793, 764, 794, 796]
+  },
+  {
     "number": 85,
     "slug": "0085-iotdb-table-model",
     "title": "The benchmarks use IoTDB's table model",

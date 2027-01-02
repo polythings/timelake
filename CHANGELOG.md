@@ -300,9 +300,16 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   - `IS NOT DISTINCT FROM` and `INTERSECT` didn't find NULL in tables of the lake.
 
   Of 4,500 random joins of small tables on local disk, 0.7.0 got 148 wrong, and 49 with `filter-pushdown = false`, which
-  is the default on object storage. That avoids the first, and most cases of the last. Another fault of such queries is
-  still there: `SELECT DISTINCT` over some grouped subqueries
-  ([#747](https://github.com/polythings/timelake/issues/747)).
+  is the default on object storage. That avoids the first, and most cases of the last.
+- Queries over some grouped subqueries gave wrong rows, without an error. 0.7.0 is affected. Both faults come from
+  DataFusion, which took a column for unique that was in several rows:
+  - after a join with a table grouped by `id`, and a grouping by that `id` and another column
+    ([#747](https://github.com/polythings/timelake/issues/747)),
+  - after `unnest` of a list beside such an `id` ([#793](https://github.com/polythings/timelake/issues/793)).
+
+  `SELECT DISTINCT id` over them could return an `id` twice, a join by `id` could find too few rows, `ORDER BY id, x`
+  could leave `x` unsorted, `sum(DISTINCT x)` could be per `x`, and `sum(x) OVER (ORDER BY id)` could differ between rows
+  of one `id`.
 - A change without new rows, made on a machine whose clock is more than a minute behind, could make a table unreadable for
   Timelake, Spark, and other engines that use Iceberg for Java ([#744](https://github.com/polythings/timelake/issues/744)).
   With 0.7.0 and older, `alter`, `rollback`, `upgrade`, and a `maintain` that only expires snapshots, as with
