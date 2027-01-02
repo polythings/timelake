@@ -253,6 +253,18 @@
   },
   {
     "default": {
+      "value": "256"
+    },
+    "description": "How many temporary files (`spill-to-disk`) a query reads at the same time, about, all its partitions together. With more files than that, it merges some of them into larger ones first, which writes their rows once more. Files that aren't being read or written are closed. 0 is no limit: then a query can fail where a process may have few open files.",
+    "kind": "count",
+    "levels": ["session"],
+    "name": "max-open-spill-files",
+    "property": "timelake.max-open-spill-files",
+    "since": "0.8.0",
+    "sql": "timelake.max_open_spill_files"
+  },
+  {
+    "default": {
       "value": "off"
     },
     "description": "A query that runs longer, its planning included, ends with an error, and its requests are cancelled.",

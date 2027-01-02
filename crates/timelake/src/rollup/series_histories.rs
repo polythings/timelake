@@ -636,6 +636,41 @@ async fn what_was_compared_holds_after_a_compaction_and_not_after_a_refresh() {
     }
 }
 
+/// A bucket with more sites than fit in memory goes to the disk, in more files than the process may have open. The files
+/// are sorted by device, so no site is done before all rows are read.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_writes_more_files_than_may_be_open() {
+    const SITES: i32 = 400_000;
+    let name = "rollup::series_histories::a_refresh_writes_more_files_than_may_be_open";
+    if !crate::testing::has_few_open_files(32, name) {
+        return;
+    }
+    let (lake, store) = faulty_lake();
+    let o = TableOptions {
+        time_column: Some("time".into()),
+        series_key: vec!["device".into(), "site".into()],
+        ..TableOptions::default()
+    };
+    let raw = lake.create_table("iot.r", &schema(), o).await.unwrap();
+    let by_site = "SELECT site, time_bucket(INTERVAL '1 hour', time) AS bucket, count(*) AS n, sum(value) AS total, \
+                   avg(value) AS mean, min(value) AS lo, max(value) AS hi, first_value(value ORDER BY time) AS first, \
+                   last_value(value ORDER BY time) AS last FROM iot.r GROUP BY site, bucket";
+    answer(&Session::new(lake), &format!("CREATE MATERIALIZED ROLLUP iot.r_sites AS {by_site}")).await.unwrap();
+    let all: Vec<Reading> = (0..SITES).map(|i| (days_ago(1), i % 1000, Some(i), Some(1.0))).collect();
+    raw.append(&[rows(&all)], no_maintenance()).await.unwrap();
+    crate::flush().await;
+    let storage = crate::storage::Storage::from_store(store.clone(), "memory://test").refresh_within(2 << 20);
+    let lake = Lake::with_storage(storage, "memory://test/wh");
+    let rollup = "iot.r_sites".parse().unwrap();
+    refresh(&lake, &rollup, None, RollupRefresh::Always, None, Limits::default()).await.unwrap();
+    crate::flush().await;
+    let of_all = "SELECT count(*), sum(n), sum(total) FROM iot.r_sites";
+    let answer = answer(&Session::new(reopen(&store)), of_all).await.unwrap();
+    let sums: Vec<_> = answer.lines().nth(3).unwrap().split('|').map(str::trim).collect();
+    assert_eq!(sums, ["", "400000", "400000", "400000.0", ""], "{answer}");
+}
+
 /// Rollups that are refreshed together share what was found. One of them is made of a column that is gone.
 #[tokio::test]
 async fn a_rollup_of_a_lost_column_does_not_stop_the_others() {
