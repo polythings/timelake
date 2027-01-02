@@ -726,5 +726,18 @@
     "summary": "Temporary files are our own and are open only while they are written or read, and a query merges 256 of them at once at most. Neither is enough alone: with DataFusion's files all stay open, and without the limit a merge opens as many as it likes, or runs out of memory. Nothing measured got slower beyond noise. One partition took two to four times as long, and two still opened up to 934 files.",
     "specs": [21, 27],
     "issues": [785]
+  },
+  {
+    "number": 83,
+    "slug": "0083-only-true-keys",
+    "title": "Only keys that are true reach the rules that rely on them",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2027-01-02",
+    "confidence": "high",
+    "rawData": "none",
+    "summary": "The plan is corrected in `FROM`, where the planner picks up a subquery, at the end of the analyzer, and before each of the four rules that rely on keys (`query/true_keys.rs`). A plan without a wrong claim is only looked through. A key that is one still saves its work, and one case is new: grouped by a former key and what follows from it, the key is one again.",
+    "specs": [23],
+    "issues": [747, 793, 764, 794, 796]
   }
 ]
