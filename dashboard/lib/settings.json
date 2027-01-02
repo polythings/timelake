@@ -723,6 +723,18 @@
     "default": {
       "unset": "none"
     },
+    "description": "On a rollup: which version of its table it reflected when `rollup-tries` was written, and how far its refresh had come. `rollup-tries` counts only while that is so.",
+    "kind": "text",
+    "levels": [],
+    "name": "rollup-tried-with",
+    "property": "timelake.rollup-tried-with",
+    "since": "unreleased",
+    "sql": "timelake.rollup_tried_with"
+  },
+  {
+    "default": {
+      "unset": "none"
+    },
     "description": "On a rollup: the UUID of the raw table it was made from. If that is dropped, a new table with its name isn't taken for it.",
     "kind": "UUID",
     "levels": [],
