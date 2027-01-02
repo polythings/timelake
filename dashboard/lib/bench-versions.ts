@@ -21,6 +21,7 @@ const PROGRAMS: Record<string, { label: string; reads: (system: string, reader: 
   timescaledb: { label: "TimescaleDB", reads: (system) => system === "timescaledb" },
   clickhouse: { label: "ClickHouse", reads: (system) => system === "clickhouse" },
   questdb: { label: "QuestDB", reads: (system) => system === "questdb" },
+  iotdb: { label: "IoTDB", reads: (system) => system === "iotdb" },
   influxdb3: { label: "InfluxDB", reads: (system) => system === "influxdb3" },
 }
 

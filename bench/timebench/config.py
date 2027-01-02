@@ -36,6 +36,7 @@ DUCKLAKE_POSTGRES_ENV = "BENCH_DUCKLAKE_POSTGRES_DSN"
 DUCKLAKE_CHECKPOINT_ENV = "BENCH_DUCKLAKE_CHECKPOINT_COMMITS"
 INFLUXDB_ENV = "BENCH_INFLUXDB_URL"
 INFLUXDB_DEFAULTS_ENV = "BENCH_INFLUXDB_DEFAULTS_URL"
+IOTDB_ENV = "BENCH_IOTDB"
 AWS_REGION_ENV = "AWS_REGION"
 TABLE_BUCKET_ENV = "BENCH_TABLE_BUCKET_ARN"
 S3TABLES_WAIT_ENV = "BENCH_S3TABLES_WAIT_S"
@@ -79,6 +80,8 @@ class BenchConfig:
     """The InfluxDB 3 Core server of tuned runs (``--query-file-limit`` raised)."""
     influxdb_defaults_url: str = "http://localhost:28182"
     """The InfluxDB 3 Core server of default runs, as shipped."""
+    iotdb: str = "localhost:26667"
+    """Apache IoTDB's client address."""
     aws_region: str = ""
     table_bucket_arn: str = ""
     """The S3 Tables table bucket (AWS targets)."""
@@ -115,6 +118,7 @@ class BenchConfig:
             questdb_pg=env.get(QUESTDB_PG_ENV) or default.questdb_pg,
             influxdb_url=(env.get(INFLUXDB_ENV) or default.influxdb_url).rstrip("/"),
             influxdb_defaults_url=(env.get(INFLUXDB_DEFAULTS_ENV) or default.influxdb_defaults_url).rstrip("/"),
+            iotdb=env.get(IOTDB_ENV) or default.iotdb,
             aws_region=env.get(AWS_REGION_ENV, ""),
             table_bucket_arn=env.get(TABLE_BUCKET_ENV, ""),
             s3tables_wait_s=int(env.get(S3TABLES_WAIT_ENV) or default.s3tables_wait_s),
@@ -142,6 +146,7 @@ class BenchConfig:
             QUESTDB_PG_ENV: self.questdb_pg,
             INFLUXDB_ENV: self.influxdb_url,
             INFLUXDB_DEFAULTS_ENV: self.influxdb_defaults_url,
+            IOTDB_ENV: self.iotdb,
             AWS_REGION_ENV: self.aws_region,
             TABLE_BUCKET_ENV: self.table_bucket_arn,
             S3TABLES_WAIT_ENV: str(self.s3tables_wait_s),

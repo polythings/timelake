@@ -741,6 +741,19 @@
     "issues": []
   },
   {
+    "number": 82,
+    "slug": "0082-open-files-of-the-process",
+    "title": "A temporary file is open only for one block, and a process reads 64 at once",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2027-01-02",
+    "confidence": "high",
+    "rawData": "all",
+    "summary": "A temporary file is open only while one block of it is written or read, and all queries of the process together read 64 blocks at once at most. That holds for every plan, since no operator of a query can keep a file open. Keeping the last files open wasn't faster, and needs a list that all threads share.",
+    "specs": [21, 27],
+    "issues": [792]
+  },
+  {
     "number": 83,
     "slug": "0083-only-true-keys",
     "title": "Only keys that are true reach the rules that rely on them",
@@ -752,5 +765,18 @@
     "summary": "The plan is corrected in `FROM`, where the planner picks up a subquery, at the end of the analyzer, and before each of the four rules that rely on keys (`query/true_keys.rs`). A plan without a wrong claim is only looked through. A key that is one still saves its work, and one case is new: grouped by a former key and what follows from it, the key is one again.",
     "specs": [23],
     "issues": [747, 793, 764, 794, 796]
+  },
+  {
+    "number": 85,
+    "slug": "0085-iotdb-table-model",
+    "title": "The benchmarks use IoTDB's table model",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2027-01-02",
+    "confidence": "high",
+    "rawData": "some",
+    "summary": "The table model. All queries of both workloads can be written in it, and the server answers all of each. The tree model loads a quarter faster here, answers small reads 5 to 16 ms sooner, and takes the same space, but it can't express most of the queries. We say so beside the results. The loader sends the rows of a device beside each other, 10,000 in a request.",
+    "specs": [44],
+    "issues": [770]
   }
 ]

@@ -151,8 +151,8 @@ pub mod property {
     pub const MEMORY_LIMIT: &str = "timelake.memory-limit";
     /// Queries at the memory limit write to temporary files instead of failing (default true).
     pub const SPILL_TO_DISK: &str = "timelake.spill-to-disk";
-    /// How many of these files a query reads at once (default 256, 0: any number).
-    pub const MAX_OPEN_SPILL_FILES: &str = "timelake.max-open-spill-files";
+    /// How many of these files a query merges at once (default 256, 0: any number).
+    pub const MAX_MERGED_SPILL_FILES: &str = "timelake.max-merged-spill-files";
     /// How long a query may run, or `off` (the default).
     pub const QUERY_TIMEOUT: &str = "timelake.query-timeout";
     /// The most time buckets a query may group by (0: no cap).

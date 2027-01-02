@@ -26,3 +26,20 @@ FROM readings
 WHERE tag = '@SERIES' AND time >= @AGO(30 days)
 GROUP BY @B1H(time)
 ORDER BY hour;
+
+-- name: day
+-- One tag's raw values of the last day. Not in the default mix, as the next one.
+SELECT time, value FROM readings WHERE tag = '@SERIES' AND time >= @AGO(1 day) ORDER BY time;
+
+-- name: days
+-- One tag's raw values of 30 days.
+SELECT time, value FROM readings WHERE tag = '@SERIES' AND time >= @AGO(30 days) ORDER BY time;
+
+-- name: latest [iotdb tuned]
+-- The cache of last values can answer last_by.
+SELECT tag, last(time) AS time, last_by(value, time) AS value, last_by(quality, time) AS quality
+FROM readings WHERE tag = '@SERIES' GROUP BY tag;
+
+-- name: latest-all [iotdb tuned]
+-- The cache of last values can answer last_by.
+SELECT tag, last(time) AS time, last_by(value, time) AS value FROM readings GROUP BY tag;

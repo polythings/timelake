@@ -3,6 +3,7 @@
 //! returns a part of its answer.
 
 use std::fmt;
+use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -38,8 +39,8 @@ use crate::property;
 /// With a memory limit, a query runs in at most one partition per this much of it: every partition of a sort or an
 /// aggregation needs some memory before it can spill.
 const PARTITION_MEMORY: usize = 16 << 20;
-/// The default of `max-open-spill-files`. A process may have 1,024 open files on many systems, connections included.
-const OPEN_SPILL_FILES: u64 = 256;
+/// The default of `max-merged-spill-files`. Each of these files needs a buffer, so a sort with more can run out of memory.
+const MERGED_SPILL_FILES: u64 = 256;
 
 /// The memory of a session's queries, which they share.
 #[derive(Clone)]
@@ -58,28 +59,30 @@ impl Default for SessionMemory {
 /// The runtime made for a limit, and for queries with so many partitions.
 type LimitedRuntime = ((MemoryLimit, usize), Arc<RuntimeEnv>);
 
-/// The settings `memory-limit`, `spill-to-disk`, and `max-open-spill-files`.
+/// The settings `memory-limit`, `spill-to-disk`, and `max-merged-spill-files`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MemoryLimit {
     bytes: usize,
     spill: bool,
-    /// How many temporary files a query may read at once. 0 for any number.
-    open_files: usize,
+    /// How many temporary files a query may merge at once. 0 for any number.
+    merged_files: usize,
 }
 
-/// The error if a process can't have another open file. Its kind is what to compare, since an error that also says for
-/// which path lacks the number.
-fn none_left() -> std::io::Error {
-    std::io::Error::from_raw_os_error(if cfg!(windows) { 4 } else { 24 })
+/// What the system says if a process can't have another open file.
+const NONE_LEFT: i32 = if cfg!(windows) { 4 } else { 24 };
+
+/// The errors of the system that `e` comes from. Arrow wraps those of a file that it writes, and others add the path.
+fn io_causes(e: &DataFusionError) -> impl Iterator<Item = &io::Error> {
+    std::iter::successors(Some(e as &dyn std::error::Error), |e| e.source()).filter_map(|e| e.downcast_ref())
 }
 
 impl MemoryLimit {
     fn of(options: &ConfigOptions) -> Option<Self> {
         let bytes = session::<u64>(options, property::MEMORY_LIMIT).filter(|&b| b > 0)?;
         let spill = session(options, property::SPILL_TO_DISK).unwrap_or(true);
-        let open_files = session::<u64>(options, property::MAX_OPEN_SPILL_FILES).unwrap_or(OPEN_SPILL_FILES);
-        let [bytes, open_files] = [bytes, open_files].map(|n| usize::try_from(n).unwrap_or(usize::MAX));
-        Some(Self { bytes, spill, open_files })
+        let merged_files = session::<u64>(options, property::MAX_MERGED_SPILL_FILES).unwrap_or(MERGED_SPILL_FILES);
+        let [bytes, merged_files] = [bytes, merged_files].map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+        Some(Self { bytes, spill, merged_files })
     }
 
     /// `config` with partitions and sort buffers that fit the limit.
@@ -101,7 +104,7 @@ impl MemoryLimit {
         if !self.spill {
             return disk.with_mode(DiskManagerMode::Disabled);
         }
-        let merged = if self.open_files == 0 { 0 } else { (self.open_files / partitions).max(2) };
+        let merged = if self.merged_files == 0 { 0 } else { (self.merged_files / partitions).max(2) };
         disk.with_temp_file_factory(Arc::new(SpillFiles::default())).with_max_spill_merge_fan_in(merged)
     }
 }
@@ -237,21 +240,28 @@ impl QueryLimits {
         Ok(Arc::new(LimitedExec { input, limits: self, deadline }))
     }
 
-    /// `e`, saying which setting it comes from if memory ran out, or the files that a process may have open.
+    /// `e`, saying which setting it comes from if memory ran out, or the disk for what doesn't fit, or the files that a
+    /// process may have open.
     fn explain(&self, e: DataFusionError) -> DataFusionError {
         let Some(memory) = self.memory else { return e };
-        let cause = match e.find_root() {
-            DataFusionError::ResourcesExhausted(cause) => cause,
-            DataFusionError::IoError(cause) if cause.kind() == none_left().kind() => {
-                return e.context(format!(
-                    "the process has as many open files as it may, some of them for what didn't fit into the memory limit of {} \
-                     bytes. Let it have more (ulimit -n) or raise the limit. For a query, a lower \
-                     timelake.max_open_spill_files also helps",
-                    memory.bytes
-                ));
-            }
-            _ => return e,
-        };
+        if io_causes(&e).any(|cause| cause.kind() == io::ErrorKind::StorageFull) {
+            return Error::LimitExceeded(format!(
+                "the disk of {} is full. A query writes there what doesn't fit into timelake.memory_limit, {} bytes. Raise \
+                 the limit, give temporary files another folder (TMPDIR), or read less: a shorter time range, fewer \
+                 columns, or fewer groups ({e})",
+                std::env::temp_dir().display(),
+                memory.bytes
+            ))
+            .into();
+        }
+        if io_causes(&e).any(|cause| cause.raw_os_error() == Some(NONE_LEFT)) {
+            return e.context(format!(
+                "the process has as many open files as it may, connections included. Let it have more (ulimit -n). Without \
+                 a memory limit, here {} bytes, queries open none for what doesn't fit",
+                memory.bytes
+            ));
+        }
+        let DataFusionError::ResourcesExhausted(cause) = e.find_root() else { return e };
         let spill = if memory.spill { "" } else { ", or allow timelake.spill_to_disk" };
         Error::LimitExceeded(format!(
             "the query needs more memory than timelake.memory_limit, {} bytes. Raise the limit{spill}, or read less: a \
@@ -521,18 +531,24 @@ mod tests {
     }
 
     #[test]
-    fn too_many_open_files_say_what_to_change() {
-        let memory = Some(MemoryLimit { bytes: 1000, spill: true, open_files: 256 });
+    fn a_disk_without_room_and_too_many_open_files_say_what_to_change() {
+        let memory = Some(MemoryLimit { bytes: 1000, spill: true, merged_files: 256 });
         let limits = QueryLimits { memory, ..Default::default() };
-        let with_path = std::io::Error::new(none_left().kind(), "at a path");
-        for cause in [none_left(), with_path] {
-            let said = Error::from(limits.explain(DataFusionError::IoError(cause))).to_string();
-            assert!(said.contains("timelake.max_open_spill_files") && said.contains("1000 bytes"), "{said}");
-        }
-        let another = DataFusionError::IoError(std::io::ErrorKind::NotFound.into());
-        for (limits, e) in [(limits, another), (QueryLimits::default(), DataFusionError::IoError(none_left()))] {
-            let said = limits.explain(e).to_string();
-            assert!(!said.contains("timelake"), "{said}");
+        let in_a_writer = |e: io::Error| DataFusionError::from(arrow::error::ArrowError::from(e));
+        let at_a_path = |e: io::Error| io::Error::new(e.kind(), DataFusionError::IoError(e)).into();
+        for wrap in [DataFusionError::IoError, in_a_writer, at_a_path] {
+            let full = limits.explain(wrap(io::ErrorKind::StorageFull.into()));
+            let full = limit_of(Err(full.into()));
+            assert!(full.contains("TMPDIR") && full.contains("1000 bytes"), "{full}");
+            let none_left = || wrap(io::Error::from_raw_os_error(NONE_LEFT));
+            let said = Error::from(limits.explain(none_left())).to_string();
+            assert!(said.contains("ulimit -n") && said.contains("1000 bytes"), "{said}");
+            for (limits, e) in
+                [(limits.clone(), wrap(io::ErrorKind::NotFound.into())), (QueryLimits::default(), none_left())]
+            {
+                let said = limits.explain(e).to_string();
+                assert!(!said.contains("ulimit") && !said.contains("TMPDIR"), "{said}");
+            }
         }
     }
 
@@ -547,7 +563,7 @@ mod tests {
         {
             return;
         }
-        let limits = [("memory_limit", "2097152"), ("max_open_spill_files", "16")];
+        let limits = [("memory_limit", "2097152"), ("max_merged_spill_files", "16")];
         let session = session_with(Session::new(faulty_lake().0), &limits).await;
         let plan = answer(&session, &format!("EXPLAIN ANALYZE {GROUPS}")).await.unwrap();
         let written = plan.split("spill_count=").skip(1).filter_map(|rest| {
@@ -561,14 +577,14 @@ mod tests {
     #[test]
     fn partitions_share_the_files_that_may_be_open() {
         let memory = SessionMemory::default();
-        let limit = MemoryLimit { bytes: 1 << 30, spill: true, open_files: 256 };
+        let limit = MemoryLimit { bytes: 1 << 30, spill: true, merged_files: 256 };
         let runtime = |limit, partitions: usize| memory.runtime(limit, partitions, &RuntimeEnv::default()).unwrap();
         let merged = |limit, partitions| runtime(limit, partitions).disk_manager.max_spill_merge_fan_in();
         assert_eq!([1, 32, 200].map(|partitions| merged(limit, partitions)), [256, 8, 2]);
-        assert_eq!(merged(MemoryLimit { open_files: 0, ..limit }, 32), 0);
+        assert_eq!(merged(MemoryLimit { merged_files: 0, ..limit }, 32), 0);
         // And the memory, until the limit is another.
         let pool = runtime(limit, 1).memory_pool.clone();
-        assert!(Arc::ptr_eq(&pool, &runtime(MemoryLimit { open_files: 16, ..limit }, 32).memory_pool));
+        assert!(Arc::ptr_eq(&pool, &runtime(MemoryLimit { merged_files: 16, ..limit }, 32).memory_pool));
         assert!(!Arc::ptr_eq(&pool, &runtime(MemoryLimit { bytes: 1 << 20, ..limit }, 32).memory_pool));
     }
 

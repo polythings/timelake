@@ -31,7 +31,9 @@ FILES = [
     for name in ("reference", "timelake", "iceberg", "lance", "parquet")
     for reader in systems()[name].readers
 ]
-SERVERS = [(name, systems()[name].readers[0]) for name in ("timescaledb", "questdb", "clickhouse", "influxdb3")]
+SERVERS = [
+    (name, systems()[name].readers[0]) for name in ("timescaledb", "questdb", "clickhouse", "influxdb3", "iotdb")
+]
 
 
 @pytest.fixture
@@ -41,7 +43,7 @@ def config(tmp_path: Path) -> BenchConfig:
 
 @pytest.fixture(scope="module")
 def ports() -> Generator[dict[str, int]]:
-    """The ports of PostgreSQL's and InfluxDB's stand-ins."""
+    """The ports of PostgreSQL's, InfluxDB's, and IoTDB's stand-ins."""
     with subprocess.Popen([sys.executable, HERE / "stand_ins.py"], stdout=subprocess.PIPE, text=True) as servers:
         assert servers.stdout
         try:
@@ -98,5 +100,6 @@ def test_only_the_query_is_timed_on_servers(
         lakes=config.lakes,
         timescaledb_dsn=f"postgresql://127.0.0.1:{ports['postgres']}/bench",
         questdb_pg=f"127.0.0.1:{ports['postgres']}",
+        iotdb=f"127.0.0.1:{ports['iotdb']}",
     )
     assert_only_the_query_was_timed(measured(system, reader, servers, tmp_path))

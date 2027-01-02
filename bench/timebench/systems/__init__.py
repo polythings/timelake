@@ -36,7 +36,7 @@ import pyarrow.compute as pc
 
 from timebench.config import ConfigError
 from timebench.meta import version
-from timebench.queries import CLICKHOUSE, DATAFUSION, DUCKDB, POLARS, QUESTDB, TIMESCALEDB, Dialect
+from timebench.queries import CLICKHOUSE, DATAFUSION, DUCKDB, IOTDB, POLARS, QUESTDB, TIMESCALEDB, Dialect
 from timebench.targets import Tuning
 
 if TYPE_CHECKING:
@@ -68,7 +68,15 @@ class Result:
     sums: list[float | None] | None = None
 
 
-Answer: TypeAlias = "pa.Table | psycopg.Cursor[tuple[Any, ...]]"
+@runtime_checkable
+class Undecoded(Protocol):
+    """An answer in the form in which a server sent it, where that isn't Arrow's."""
+
+    def arrow(self) -> pa.Table:
+        """The answer as an Arrow table."""
+
+
+Answer: TypeAlias = "pa.Table | psycopg.Cursor[tuple[Any, ...]] | Undecoded"
 """The whole answer of a query in this process's memory, in the form in which its client took it."""
 
 Runner = Callable[[str], Answer]
@@ -97,6 +105,8 @@ class Cached(Protocol):
 
 def look(answer: Answer) -> Result:
     """What the harness notes about an answer. Never while a query is timed: it reads every value."""
+    if isinstance(answer, Undecoded):
+        answer = answer.arrow()
     return arrow_result(answer) if isinstance(answer, pa.Table) else rows_result(answer.fetchall())
 
 
@@ -160,6 +170,7 @@ DIALECTS: dict[str, Dialect] = {
     "postgres": TIMESCALEDB,
     "clickhouse": CLICKHOUSE,
     "questdb": QUESTDB,
+    "iotdb": IOTDB,
     "influxdb3": DATAFUSION,  # InfluxDB 3's SQL is DataFusion's
 }
 """The SQL dialect of each reader."""
@@ -474,6 +485,7 @@ def systems() -> dict[str, type[System]]:
     from timebench.systems.hudi import Hudi
     from timebench.systems.iceberg import Iceberg, S3Tables
     from timebench.systems.influxdb3 import InfluxDB3
+    from timebench.systems.iotdb import IoTDB
     from timebench.systems.lance import Lance
     from timebench.systems.paimon import Paimon
     from timebench.systems.parquet import ParquetFiles
@@ -504,5 +516,6 @@ def systems() -> dict[str, type[System]]:
             ClickHouse,
             QuestDB,
             InfluxDB3,
+            IoTDB,
         )
     }
