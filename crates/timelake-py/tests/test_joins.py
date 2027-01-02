@@ -316,7 +316,7 @@ def test_joins_give_the_rows_that_duckdb_gives(tmp_path: Path, filters: str):
 
 def test_conditions_mean_what_they_mean_with_brackets(tmp_path: Path):
     """Conditions whose answer is another one with other brackets (#810). DuckDB has no `IS NULL IN` without them."""
-    lake = timelake.Lake(tmp_path)
+    lake = timelake.Lake(str(tmp_path))
     for sql, brackets in (
         ("true IS DISTINCT FROM true OR true", "(true IS DISTINCT FROM true) OR true"),
         ("false IS NOT DISTINCT FROM true AND false", "(false IS NOT DISTINCT FROM true) AND false"),

@@ -31,10 +31,9 @@ for local files only.
   failed, or, if the file's struct had to be cast, left the condition out. So `query/map_entries.rs` makes two accesses
   of it before the physical plan, and a filter above the scan applies the condition. Fields of structs keep the
   pushdown.
-- **Filters that joins give to scans** (#731) go by a column's name in DataFusion 55, which can be another column's further down. Those on a name that
-  leads to more than one column stop there, and the scan reads those rows (`query/same_names.rs`,
-  [decision 70](decisions/0070-rules-around-join-faults.md)).
-- **Keys of a grouping or a join** (#747, #793): after some groupings and after `unnest`, DataFusion 55 takes a column for a key that is in
+- **Filters that joins give to scans** (#731) went by a column's name in DataFusion 55, which can be another column's further
+  down. DataFusion 56 goes by the column, so Timelake's rule for it is gone ([decision 70](decisions/0070-rules-around-join-faults.md)).
+- **Keys of a grouping or a join** (#747, #793): after some groupings, DataFusion 55 and 56 take a column for a key that is in
   several rows, and rules that rely on it drop rows or steps. `query/true_keys.rs` corrects the keys in `FROM`, at the
   end of the analyzer, and before each of the four optimizer rules that rely on them
   ([decision 83](decisions/0083-only-true-keys.md)).
@@ -42,11 +41,10 @@ for local files only.
   empty there. A join below it with one build side for all partitions then waits for ever, for the sake of the filter that
   it gives to scans. `query/join_waits.rs` takes that filter from joins of which single partitions can be left out
   ([decision 90](decisions/0090-joins-without-a-wait.md)).
-- **Columns with one value only** (#764, #795): DataFusion 55 still takes them for constants after an outer join or grouping sets have
-  put NULL beside that value, and leaves out sorts by them. `query/null_padding.rs` puts a step below such a join or
-  grouping that hands the rows on without that claim ([decision 92](decisions/0092-constants-below-outer-joins.md)).
+- **Columns with one value only** (#764, #795): DataFusion 55 still took them for constants after an outer join or grouping sets have
+  put NULL beside that value, and left out sorts by them. DataFusion 56 has it right ([decision 92](decisions/0092-constants-below-outer-joins.md)).
 - **The order after a join** (#809): DataFusion 55 and 56 say that the rows of a hash join or sort-merge join are sorted by one side, and
-  then by the other. Rows that are equal in the first order aren't. `query/null_padding.rs` takes the order from the other side
+  then by the other. Rows that are equal in the first order aren't. `query/one_side_orders.rs` takes the order from the other side
   ([decision 91](decisions/0091-one-order-after-a-join.md)).
 - **Measured** (2026-10-17, [`bench/results/PERFORMANCE.md`](../bench/results/PERFORMANCE.md), P8): TSBS geomeans 4–5%
   faster on local disk, selective group-bys up to 40%; first queries 12–17% slower at 20 ms per request. The Phase 0
@@ -67,3 +65,4 @@ for local files only.
 - 2027-01-02: a join whose partitions can be skipped gives no filter to scans, and no longer waits for ever (#796).
 - 2027-01-02: sorts by a constant stay above steps that put NULL beside it (#764, #795).
 - 2027-01-02: a join counts as sorted by one side only (#809).
+- 2027-01-02: DataFusion 56 has #731, #764, #793, and #795 right, and their rules are gone (#193).

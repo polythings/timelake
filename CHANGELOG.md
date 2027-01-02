@@ -1024,6 +1024,17 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
+- The engine uses DataFusion 56 and Arrow 60 ([#193](https://github.com/polythings/timelake/issues/193)). Programs that use the
+  Rust crate have to use these versions, too. What changes in queries:
+  - **`AT TIME ZONE` changes the kind of time**, as in PostgreSQL and DuckDB: a time with a zone becomes the local time there,
+    without a zone, and a time without one is read as local time there, and gets the zone. Before, it only said in which zone a
+    time is shown, or took a time without a zone for that zone's. Look at queries that use it.
+  - `value IN (0, 2, 3, 4)` finds `-0.0`, as `value = 0` does.
+  - `a IS DISTINCT FROM b OR c` is `(a IS DISTINCT FROM b) OR c`. It was `a IS DISTINCT FROM (b OR c)`, so a query could give
+    wrong rows without an error ([#810](https://github.com/polythings/timelake/issues/810)).
+  - `CREATE EXTERNAL TABLE … STORED AS PARQUET` no longer believes a file that says it is sorted. If it wasn't,
+    its rows could come in the wrong order without an error. DataFusion's own `register_parquet` still believes it.
+- Files on Google Cloud Storage are deleted in requests of up to 100.
 - Queries of many series, such as `tag IN (<100 tags>)` over a day, find the rows of these series first and decode only those
   of the other columns. A chart of 1,000 out of 20,000 series from a 1-minute rollup on S3 takes 362 ms instead of 578 with
   2 cores, and 169 instead of 346 when repeated. Queries of a few series stay as they were. The new setting

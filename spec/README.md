@@ -70,7 +70,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 | 8 | [Table format versions and upgrades](0008-format-versions.md) | Done | 0.3.0, 0.4.0, 0.5.0, unreleased | 2026-12-24 |
 | 9 | [Settings](0009-settings.md) | Done | 0.5.0, unreleased | 2026-12-30 |
 | 10 | [Supplemental timestamps](0010-supplemental-timestamps.md) | Planned | – | 2026-10-16 |
-| 47 | [Table and file formats behind boundaries](0047-format-boundaries.md) | Planned | – | 2026-10-21 |
+| 47 | [Table and file formats behind boundaries](0047-format-boundaries.md) | Planned | – | 2027-01-02 |
 
 ### Writing
 
