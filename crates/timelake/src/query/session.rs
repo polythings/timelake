@@ -17,6 +17,7 @@ use super::CATALOG;
 use super::catalog::{INFORMATION_SCHEMA, LakeCatalog};
 use super::decimal_literals::decimal_literals;
 use super::depth::{self, MaxDepth};
+use super::distinct_from;
 use super::join_keys::keeping_join_keys;
 use super::limits::{QueryLimits, SessionMemory, check_time_buckets, query_timeout, within};
 use super::map_entries::split_map_entries;
@@ -147,6 +148,9 @@ impl Session {
         let tokens = statement::tokens(sql, dialect(state.config().options())?.as_ref())?;
         depth::parsing(max_depth.check_tokens(&tokens)?, || {
             let mut parsed = state.sql_to_expr_with_alias(sql, &state.config().options().sql_parser.dialect)?;
+            if distinct_from::is_in(&tokens) {
+                distinct_from::regroup(&mut parsed.expr);
+            }
             depth::balance_condition(&mut parsed.expr);
             let steps = max_depth.check_expression(&parsed.expr)?;
             Ok(depth::with_steps(steps, || {

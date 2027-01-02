@@ -75,6 +75,11 @@ What has more than 76 stays a `double`. Only a literal that is compared with a d
 column fails on a NaN and takes almost twice as long. The rule can go once DataFusion has a fix
 ([#28053](https://github.com/apache/datafusion/issues/28053)).
 
+**`IS DISTINCT FROM` beside `AND` and `OR` (#810):** the parser of DataFusion 55 (sqlparser 0.62) takes all that follows `IS [NOT]
+DISTINCT FROM` for its right side. `query/distinct_from.rs` puts the `AND`s and `OR`s in it back above it, before the
+statement is planned. Brackets are in the parsed statement, so what was written in them stays. sqlparser 0.63 reads it
+right, and the file goes with the first DataFusion that uses it.
+
 **Copies in two partitions:** two copies of a reading have the same time, so in a table that only Timelake 0.8.0 and
 newer write they are in the same partition. They needn't be if a name of the time column has moved (#344), or if another
 program has partitioned the table in another way (#528, [spec 4](0004-table-contract.md)). Then
@@ -227,3 +232,4 @@ Structs, also in lists and maps, get the fields the table has now, a missing one
 - 2026-12-25: decimals are compared with the numbers in a query as they are written (#541).
 - 2027-01-01: temporary files are open only while they are written or read, 256 at once at most (#785).
 - 2027-01-02: they are closed between two blocks as well, with a limit for the whole process, and a full disk is named (#792).
+- 2027-01-02: `IS [NOT] DISTINCT FROM` ends before `AND` and `OR` (#810).
