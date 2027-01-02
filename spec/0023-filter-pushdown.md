@@ -51,3 +51,4 @@ for local files only.
 - 2026-12-30: filters from joins stop at a name that leads to more than one column (#731).
 - 2027-01-02: rules that leave work out because of a key only see keys that are true (#747, #793).
 - 2027-01-02: sorts by a constant stay above steps that put NULL beside it (#764, #795).
+- 2027-01-02: window functions beside grouping sets have their default frame (#794).

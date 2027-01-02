@@ -45,6 +45,8 @@ AROUND = (
     "SELECT * FROM d WHERE d.id IN (SELECT $column FROM $table)",
     "SELECT id, k, sum(v) AS v FROM d GROUP BY $sets ORDER BY id, k, v",
     "SELECT id, count(*) OVER (ORDER BY id) AS n FROM (SELECT id, k FROM d GROUP BY $sets) e",
+    "SELECT id, k, sum(count(*)) OVER (ORDER BY id) AS n FROM d GROUP BY $sets",
+    "SELECT id, k, rank() OVER w AS r, count(*) OVER w AS n FROM $keyed e GROUP BY $sets WINDOW w AS (ORDER BY id)",
 )
 """What stands around a grouping `d`."""
 
@@ -216,6 +218,7 @@ class Grouped(Query):
             kind=self.rng.choice(["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN", *ONLY_LEFT]),
             counted=self.rng.choice(["count(*)", "sum(t.v)", "min(t.id)"]),
             key=self.rng.choice(["id", "id", "id", "k", "id, k", "id, v"]),
+            keyed="(SELECT id, max(k) AS k FROM d GROUP BY id)",
             sets=self.rng.choice(["ROLLUP (id, k)", "ROLLUP (k, id)", "CUBE (id, k)", "GROUPING SETS ((id), (k), ())"]),
         )
         return f"WITH d AS ({self.several()}) {around}"
