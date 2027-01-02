@@ -331,3 +331,161 @@ SELECT fleet, avg(fuel_consumption) AS avg_fuel_consumption,
 FROM readings
 WHERE velocity > 1 AND fleet IS NOT NULL AND nominal_fuel_consumption IS NOT NULL AND name IS NOT NULL
 GROUP BY fleet;
+
+-- name: last-loc [cassandra]
+-- Cassandra: each truck's newest row. The client: the trucks of the fleet.
+LATEST r = longitude, latitude FROM readings FOR (SELECT id FROM tags WHERE name IS NOT NULL AND fleet = 'South');
+SELECT t.name, t.driver, r.longitude, r.latitude FROM r JOIN tags t ON r.series = CAST(t.id AS VARCHAR);
+
+-- name: low-fuel [cassandra]
+-- Cassandra: each truck's newest row. The client: the trucks of the fleet, and which are low.
+LATEST r = fuel_state FROM diagnostics FOR (SELECT id FROM tags WHERE name IS NOT NULL AND fleet = 'South');
+SELECT t.name, t.driver, r.fuel_state FROM r JOIN tags t ON r.series = CAST(t.id AS VARCHAR) WHERE r.fuel_state < 0.1;
+
+-- name: high-load [cassandra]
+-- Cassandra: each truck's newest row. The client: the trucks of the fleet, and the comparison with their capacity.
+LATEST r = current_load FROM diagnostics FOR (SELECT id FROM tags WHERE name IS NOT NULL AND fleet = 'South');
+SELECT t.name, t.driver, r.current_load FROM r JOIN tags t ON r.series = CAST(t.id AS VARCHAR) WHERE r.current_load / t.load_capacity > 0.9;
+
+-- name: stationary-trucks [cassandra]
+-- Cassandra: each truck's sum. The client: the trucks of the fleet, and the means.
+FETCH r = sum(velocity) AS total, count(velocity) AS n FROM readings FOR (SELECT id FROM tags WHERE name IS NOT NULL AND fleet = 'South')
+SINCE @TS('2026-01-03 12:00:00') UNTIL @TS('2026-01-03 12:10:00');
+SELECT t.name, t.driver
+FROM r JOIN tags t ON r.series = CAST(t.id AS VARCHAR)
+GROUP BY t.name, t.driver
+HAVING sum(r.total) / sum(r.n) < 1;
+
+-- name: long-driving-sessions [cassandra]
+-- Cassandra: each truck's means of 10 minutes. The client: the trucks of the fleet, and the count.
+FETCH r = avg(velocity) AS v FROM readings FOR (SELECT id FROM tags WHERE name IS NOT NULL AND fleet = 'South')
+SINCE @TS('2026-01-03 08:00:00') UNTIL @TS('2026-01-03 12:00:00') EVERY 10m;
+SELECT t.name, t.driver
+FROM r JOIN tags t ON r.series = CAST(t.id AS VARCHAR)
+WHERE r.v > 1
+GROUP BY t.name, t.driver
+HAVING count(*) > 22;
+
+-- name: long-daily-sessions [cassandra]
+-- Cassandra: each truck's means of 10 minutes. The client: the trucks of the fleet, and the count.
+FETCH r = avg(velocity) AS v FROM readings FOR (SELECT id FROM tags WHERE name IS NOT NULL AND fleet = 'South')
+SINCE @TS('2026-01-02 12:00:00') UNTIL @TS('2026-01-03 12:00:00') EVERY 10m;
+SELECT t.name, t.driver
+FROM r JOIN tags t ON r.series = CAST(t.id AS VARCHAR)
+WHERE r.v > 1
+GROUP BY t.name, t.driver
+HAVING count(*) > 60;
+
+-- name: avg-vs-projected-fuel-consumption [cassandra]
+-- Cassandra: every row, as the speed and the fuel are in different partitions. The client: all else.
+FETCH r = velocity, fuel_consumption FROM readings;
+SELECT t.fleet, avg(r.fuel_consumption) AS avg_fuel_consumption,
+       avg(t.nominal_fuel_consumption) AS projected_fuel_consumption
+FROM r JOIN tags t ON r.series = CAST(t.id AS VARCHAR)
+WHERE r.velocity > 1
+  AND t.fleet IS NOT NULL AND t.nominal_fuel_consumption IS NOT NULL AND t.name IS NOT NULL
+GROUP BY t.fleet;
+
+-- name: avg-vs-projected-fuel-consumption [cassandra tuned]
+-- Cassandra: each truck's sums by day, of the rows while it moved. The client: the means of each fleet.
+FETCH r = sum(fuel_consumption) AS fuel, count(fuel_consumption) AS n, count(velocity) AS moving
+FROM readings WHERE velocity > 1;
+SELECT t.fleet, sum(r.fuel) / sum(r.n) AS avg_fuel_consumption,
+       sum(t.nominal_fuel_consumption * r.moving) / sum(r.moving) AS projected_fuel_consumption
+FROM r JOIN tags t ON r.series = CAST(t.id AS VARCHAR)
+WHERE t.fleet IS NOT NULL AND t.nominal_fuel_consumption IS NOT NULL AND t.name IS NOT NULL
+GROUP BY t.fleet;
+
+-- name: avg-daily-driving-duration [cassandra]
+-- Cassandra: each truck's means of 10 minutes. The client: all else.
+FETCH r = avg(velocity) AS v FROM readings EVERY 10m;
+SELECT t.fleet, t.name, t.driver, avg(d.hours) AS avg_daily_hours
+FROM (SELECT series, @B1D(time) AS day, count(*) / 6.0 AS hours FROM r WHERE v > 1 GROUP BY 1, 2) d
+JOIN tags t ON d.series = CAST(t.id AS VARCHAR)
+GROUP BY t.fleet, t.name, t.driver;
+
+-- name: avg-daily-driving-session [cassandra]
+-- Cassandra: each truck's means of 10 minutes, and which of them have other readings but no speed. The client: all else.
+FETCH r = avg(velocity) AS v, count(latitude) AS latitudes, count(longitude) AS longitudes FROM readings EVERY 10m;
+WITH means AS (SELECT series, time, v FROM r), changes AS (
+    SELECT series, time AS start_ts, @EPOCH(time) AS start_t, driving,
+           lead(@EPOCH(time)) OVER (PARTITION BY series ORDER BY time) AS stop_t
+    FROM (SELECT series, time, v > 5 AS driving,
+                 lag(v > 5) OVER (PARTITION BY series ORDER BY time) AS prev_driving FROM means)
+    WHERE driving <> prev_driving
+)
+SELECT t.name, @B1D(r.start_ts) AS day, avg(r.stop_t - r.start_t) AS duration_s
+FROM changes r JOIN tags t ON r.series = CAST(t.id AS VARCHAR)
+WHERE t.name IS NOT NULL AND r.driving
+GROUP BY 1, 2
+ORDER BY 1, 2;
+
+-- name: avg-daily-driving-session [cassandra tuned]
+-- Cassandra: each truck's sums of 10 minutes, and their rows, also those without a speed. The client: all else.
+FETCH r = sum(velocity) AS total, count(velocity) AS n, count(time) AS readings FROM readings EVERY 10m;
+WITH means AS (SELECT series, time, total / nullif(n, 0) AS v FROM r), changes AS (
+    SELECT series, time AS start_ts, @EPOCH(time) AS start_t, driving,
+           lead(@EPOCH(time)) OVER (PARTITION BY series ORDER BY time) AS stop_t
+    FROM (SELECT series, time, v > 5 AS driving,
+                 lag(v > 5) OVER (PARTITION BY series ORDER BY time) AS prev_driving FROM means)
+    WHERE driving <> prev_driving
+)
+SELECT t.name, @B1D(r.start_ts) AS day, avg(r.stop_t - r.start_t) AS duration_s
+FROM changes r JOIN tags t ON r.series = CAST(t.id AS VARCHAR)
+WHERE t.name IS NOT NULL AND r.driving
+GROUP BY 1, 2
+ORDER BY 1, 2;
+
+-- name: avg-load [cassandra]
+-- Cassandra: each truck's sum by partition. The client: all else.
+FETCH r = sum(current_load) AS total, count(current_load) AS n FROM diagnostics;
+SELECT t.fleet, t.model, t.load_capacity, avg(d.avg_load / t.load_capacity) AS avg_load_percentage
+FROM (SELECT series, sum(total) / sum(n) AS avg_load FROM r GROUP BY series) d
+JOIN tags t ON d.series = CAST(t.id AS VARCHAR)
+WHERE t.name IS NOT NULL
+GROUP BY t.fleet, t.model, t.load_capacity;
+
+-- name: daily-activity [cassandra]
+-- Cassandra: every row, as a reading without a status counts, too, and is only in other partitions. The client: all else.
+FETCH d = status, fuel_state, current_load FROM diagnostics;
+SELECT t.fleet, t.model, @B1D(r.time) AS day, sum(r.n) / 144.0 AS daily_activity
+FROM (SELECT series, @B10M(time) AS time, avg(status) AS status, count(*) AS n FROM d GROUP BY 1, 2) r JOIN tags t ON r.series = CAST(t.id AS VARCHAR)
+WHERE r.status < 1 AND t.name IS NOT NULL
+GROUP BY 1, 2, 3
+ORDER BY 3;
+
+-- name: daily-activity [cassandra tuned]
+-- Cassandra: each truck's sums of 10 minutes, and their rows, also those without a status. The client: all else.
+FETCH d = sum(status) AS total, count(status) AS known, count(time) AS n FROM diagnostics EVERY 10m;
+SELECT t.fleet, t.model, @B1D(r.time) AS day, sum(r.n) / 144.0 AS daily_activity
+FROM (SELECT series, time, total / nullif(known, 0) AS status, n FROM d) r JOIN tags t ON r.series = CAST(t.id AS VARCHAR)
+WHERE r.status < 1 AND t.name IS NOT NULL
+GROUP BY 1, 2, 3
+ORDER BY 3;
+
+-- name: breakdown-frequency [cassandra]
+-- Cassandra: every row, as a reading without a status counts, too, and is only in other partitions. The client: all else.
+FETCH d = status, fuel_state, current_load FROM diagnostics;
+SELECT t.model, count(*)
+FROM (
+    SELECT series, broken_down, lead(broken_down) OVER (PARTITION BY series ORDER BY time) AS next_broken_down
+    FROM (
+        SELECT series, @B10M(time) AS time, count(*) FILTER (status = 0) / count(*) >= 0.5 AS broken_down
+        FROM d
+        GROUP BY 1, 2
+    )
+) r JOIN tags t ON r.series = CAST(t.id AS VARCHAR)
+WHERE t.name IS NOT NULL AND NOT r.broken_down AND r.next_broken_down
+GROUP BY t.model;
+
+-- name: breakdown-frequency [cassandra tuned]
+-- Cassandra: each truck's rows in 10 minutes, and those with a fault. The client: all else.
+FETCH r = count(time) AS n FROM diagnostics EVERY 10m;
+FETCH f = count(status) AS n FROM diagnostics WHERE status = 0 EVERY 10m;
+SELECT t.model, count(*)
+FROM (
+    SELECT series, broken_down, lead(broken_down) OVER (PARTITION BY series ORDER BY time) AS next_broken_down
+    FROM (SELECT series, time, coalesce(f.n, 0) / r.n >= 0.5 AS broken_down FROM r LEFT JOIN f USING (series, time))
+) r JOIN tags t ON r.series = CAST(t.id AS VARCHAR)
+WHERE t.name IS NOT NULL AND NOT r.broken_down AND r.next_broken_down
+GROUP BY t.model;

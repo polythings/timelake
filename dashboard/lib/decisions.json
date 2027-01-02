@@ -780,6 +780,19 @@
     "issues": [770]
   },
   {
+    "number": 86,
+    "slug": "0086-cassandra-layouts",
+    "title": "The benchmarks keep readings in Cassandra in two layouts",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2027-01-02",
+    "confidence": "medium",
+    "rawData": "all",
+    "summary": "Both layouts. The one for each reading loads about 5 times faster here and takes half the space. The one for each value is ahead where a query reads one of many columns, such as `avg-daily-driving-duration`. It's what IoT platforms have to use, and a row for each reading is what Cassandra's docs lead to if the measurements are known: [a table for each query](https://cassandra.apache.org/doc/latest/cassandra/developing/data-modeling/index.html), and [time-window compaction](https://cassandra.apache.org/doc/latest/cassandra/managing/operating/compaction/twcs.html) for time series. We show both.",
+    "specs": [44],
+    "issues": [771]
+  },
+  {
     "number": 92,
     "slug": "0092-constants-below-outer-joins",
     "title": "Columns that NULL is put into don't count as constants",

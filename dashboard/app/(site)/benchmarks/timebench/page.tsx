@@ -176,6 +176,12 @@ const TIMED: { readers: string; where: string; answer: string; before: string }[
     before: "The connection is open",
   },
   {
+    readers: "Cassandra",
+    where: "The server, and the client for what CQL can't do",
+    answer: "An Arrow table",
+    before: "The session is open",
+  },
+  {
     readers: "IoTDB",
     where: "The server",
     answer: "The blocks of columns that the server sends, in the client's memory",

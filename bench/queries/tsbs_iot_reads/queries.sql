@@ -103,3 +103,38 @@ SELECT time, latitude, longitude, velocity, fuel_consumption
 FROM readings
 WHERE tags_id = '@SERIES'
 ORDER BY time;
+
+-- name: latest [cassandra]
+-- Cassandra answers it.
+LATEST r = latitude, longitude FROM readings FOR (SELECT @SERIES);
+SELECT time, latitude, longitude FROM r;
+
+-- name: alarms [cassandra]
+-- Cassandra: the rows of a partition after the other, the newest first, until there are 10.
+FETCH r = velocity FROM readings FOR (SELECT @SERIES) WHERE velocity > 90 NEWEST 10;
+SELECT time, velocity FROM r ORDER BY time DESC LIMIT 10;
+
+-- name: latest-all [cassandra]
+-- Cassandra answers it.
+LATEST r = latitude, longitude FROM readings;
+SELECT CAST(series AS INTEGER) AS tags_id, time, latitude, longitude FROM r;
+
+-- name: hour [cassandra]
+-- Cassandra: the rows; in the default layout the client puts the values of a time together.
+FETCH r = latitude, longitude, velocity, fuel_consumption FROM readings FOR (SELECT @SERIES) SINCE @TS('2026-01-03 23:00:00');
+SELECT time, latitude, longitude, velocity, fuel_consumption FROM r ORDER BY time;
+
+-- name: range [cassandra]
+-- Cassandra: the hourly values. The client: the order across partitions.
+FETCH r = avg(velocity) AS mean, max(fuel_consumption) AS hi FROM readings FOR (SELECT @SERIES) EVERY 1h;
+SELECT time AS hour, mean, hi FROM r ORDER BY hour;
+
+-- name: day [cassandra]
+-- Cassandra: the rows; in the default layout the client puts the values of a time together.
+FETCH r = latitude, longitude, velocity, fuel_consumption FROM readings FOR (SELECT @SERIES) SINCE @TS('2026-01-03 00:00:00');
+SELECT time, latitude, longitude, velocity, fuel_consumption FROM r ORDER BY time;
+
+-- name: days [cassandra]
+-- Cassandra: the rows; in the default layout the client puts the values of a time together.
+FETCH r = latitude, longitude, velocity, fuel_consumption FROM readings FOR (SELECT @SERIES);
+SELECT time, latitude, longitude, velocity, fuel_consumption FROM r ORDER BY time;

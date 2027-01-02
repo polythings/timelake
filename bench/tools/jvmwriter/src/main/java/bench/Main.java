@@ -55,6 +55,7 @@ public final class Main {
         boolean tuned = command.get("tuned").asBoolean();
         String format = command.get("format").asText();
         return switch (format) {
+            case "cassandra" -> new CassandraTables(tuned, options);
             case "hudi" -> new HudiTables(root, tuned, options);
             case "paimon" -> new PaimonTables(root, tuned, options);
             default -> throw new IllegalArgumentException("no such format: " + format);
