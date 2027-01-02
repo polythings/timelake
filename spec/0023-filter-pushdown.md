@@ -37,6 +37,11 @@ for local files only.
   several rows, and rules that rely on it drop rows or steps. `query/true_keys.rs` corrects the keys in `FROM`, at the
   end of the analyzer, and before each of the four optimizer rules that rely on them
   ([decision 83](decisions/0083-only-true-keys.md)).
+- **Filters by local time** (#193): since DataFusion 56, `time AT TIME ZONE 'Europe/Berlin'` is a function that gives the local
+  time, and no longer a cast that a filter can be freed from. `query/time_zones.rs` says which range of `time` a local time
+  stands for, so files are skipped and rollups used as before. A local time that comes twice has no such range, and the
+  filter stays as it is. The same file says that a time without a zone is UTC where it is compared with a time of another
+  zone. DataFusion takes it for the local time of that zone, which gave other rows than before.
 - **Joins that wait for a partition that nobody reads** (#796): a join of two partitioned inputs leaves a partition out if its build side is
   empty there. A join below it with one build side for all partitions then waits for ever, for the sake of the filter that
   it gives to scans. `query/join_waits.rs` takes that filter from joins of which single partitions can be left out
@@ -65,4 +70,5 @@ for local files only.
 - 2027-01-02: a join whose partitions can be skipped gives no filter to scans, and no longer waits for ever (#796).
 - 2027-01-02: sorts by a constant stay above steps that put NULL beside it (#764, #795).
 - 2027-01-02: a join counts as sorted by one side only (#809).
+- 2027-01-02: filters by the local time of a zone pick a range of the time (#193).
 - 2027-01-02: DataFusion 56 has #731, #764, #793, and #795 right, and their rules are gone (#193).

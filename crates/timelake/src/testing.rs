@@ -34,6 +34,7 @@ use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use iceberg::spec::{DataFile, DataFileBuilder, Struct};
+use parquet::file::metadata::SortingColumn;
 use parquet::file::properties::WriterProperties;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -977,9 +978,16 @@ pub(crate) async fn append_sorted(
 }
 
 /// Like [`append_unsorted`], a file of another engine that says that it has the table's sort order, as Iceberg's Spark
-/// writer does since 1.11. That order is the series and the time, so copies of a reading can come in any order.
+/// writer does since 1.11. That order is the series and the time, so copies of a reading can come in any order. The footer
+/// names it, too.
 pub(crate) async fn append_by_sort_order(table: &Table, partition: Option<i32>, batch: RecordBatch) -> Table {
-    let props = WriterProperties::builder().set_created_by("parquet-mr version 1.16.0".into()).build();
+    let sorted = ["device", "time"].into_iter().filter_map(|name| batch.schema_ref().index_of(name).ok());
+    let sorted =
+        sorted.map(|i| SortingColumn { column_idx: i32::try_from(i).unwrap(), descending: false, nulls_first: false });
+    let props = WriterProperties::builder()
+        .set_created_by("parquet-mr version 1.16.0".into())
+        .set_sorting_columns(Some(sorted.collect()))
+        .build();
     append_as(table, partition, batch, Another { props, change: name_sort_order, ..Another::like(table) }).await
 }
 

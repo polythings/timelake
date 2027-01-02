@@ -1038,11 +1038,14 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   | | Before | Now |
   |---|---|---|
   | `time AT TIME ZONE 'Europe/Berlin'` at 12:00 UTC in July | `2026-07-01T14:00:00+02:00` | `2026-07-01T14:00:00`, without a zone |
+  | `time_bucket(INTERVAL '1 day', time AT TIME ZONE 'Europe/Berlin')` | days of UTC | days of Berlin |
   | `date_trunc('day', time AT TIME ZONE 'Europe/Berlin')` | the instant at which the local day begins | its date at `00:00:00`, without a zone |
   | `time AT TIME ZONE 'Europe/Berlin' < '2026-07-01T00:00:00Z'` | compares instants | compares the local time with `00:00:00` |
+  | `time AT TIME ZONE 'UTC' AT TIME ZONE 'Europe/Berlin'` | the time in Berlin | an instant that is wrong by the offset: leave out the first step |
 
-  For a time without a zone, such as `CAST('2026-07-01 12:00' AS TIMESTAMP)`, `AT TIME ZONE 'Europe/Berlin'` gives the
-  instant 10:00 UTC, as before. To show a time in a zone as before, write
+  A time without a zone is UTC. For its local time, write `time AT TIME ZONE 'UTC' AT TIME ZONE 'Europe/Berlin'`, as before.
+  With one step, `time AT TIME ZONE 'Europe/Berlin'` takes it for the local time there and gives the instant, and buckets of that
+  work now instead of ending with an error. To show a time in a zone as before, write
   `arrow_cast(time, 'Timestamp(Microsecond, Some("Europe/Berlin"))')`. For the instant at which a local day begins, write
   `date_trunc('day', time AT TIME ZONE 'Europe/Berlin') AT TIME ZONE 'Europe/Berlin'`.
 - The engine uses DataFusion 56 and Arrow 60 ([#193](https://github.com/polythings/timelake/issues/193)). Programs that use the

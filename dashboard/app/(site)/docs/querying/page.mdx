@@ -23,6 +23,22 @@ WHERE time >= now() - INTERVAL '1 day'
 GROUP BY 1, 2
 ```
 
+### Days in a time zone
+
+`time AT TIME ZONE 'Europe/Berlin'` is the local time there, without a zone, as in PostgreSQL and DuckDB. Group by it for days that begin at local midnight. The days on which the clock changes have 23 and 25 hours:
+
+```sql
+SELECT date_trunc('day', time AT TIME ZONE 'Europe/Berlin') AS day, sum(kwh)
+FROM energy.readings
+WHERE time AT TIME ZONE 'Europe/Berlin' >= TIMESTAMP '2026-10-01 00:00:00'
+GROUP BY 1
+```
+
+- **A column without a zone** is UTC, so say that first: `time AT TIME ZONE 'UTC' AT TIME ZONE 'Europe/Berlin'`. One `AT TIME ZONE` on such a column takes it for the local time, and gives the instant. The same goes for `now()` ([#823](https://github.com/polythings/timelake/issues/823)).
+- **For the instant at which a local day begins**, write `AT TIME ZONE 'Europe/Berlin'` after the `date_trunc(…)` as well.
+- **A filter on the local time skips files**, as one on `time` does, and [rollups](/docs/rollups) answer it. One that compares with a time that comes twice because the clock is set back, such as `02:30` on the last Sunday of October, reads all files.
+- **Buckets of the local time read the table itself**, not a rollup. Rollups have buckets of UTC.
+
 ## Time-weighted averages, integrals and counters
 
 Sensors report at irregular times, so a plain `avg` over-weights the moments with many readings, and a plain

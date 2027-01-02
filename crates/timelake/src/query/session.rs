@@ -31,6 +31,7 @@ use super::rollup::{definition_of, refresh_session, rollup_frame};
 use super::route::{RollupRewrite, RouteMap, prepare};
 use super::settings::{SessionSettings, VERSION_CHECK_INTERVAL, session};
 use super::statement::{self, Options, RollupStatement, Statement, only};
+use super::time_zones::{AtTimeZone, utc_without_zone};
 use super::true_keys::{TrueKeys, TrueKeysInFrom, relying_on_true_keys};
 use crate::error::{Error, Result};
 use crate::lake::Lake;
@@ -93,6 +94,7 @@ impl Session {
         let routes = RouteMap::default();
         let state = SessionStateBuilder::new()
             .with_config(config)
+            .with_expr_planners(vec![Arc::new(AtTimeZone)])
             .with_default_features()
             .with_analyzer_rules(depth::analyzer_rules())
             .with_optimizer_rules(relying_on_true_keys(keeping_join_keys(depth::optimizer_rules())))
@@ -157,7 +159,7 @@ impl Session {
             let steps = max_depth.check_expression(&parsed.expr)?;
             Ok(depth::with_steps(steps, || {
                 let expr = state.create_logical_expr_from_sql_expr(parsed, schema)?;
-                decimal_literals(expr, schema).data()
+                utc_without_zone(decimal_literals(expr, schema).data()?, schema).data()
             })?)
         })
     }
@@ -550,6 +552,7 @@ fn register_functions(ctx: &SessionContext) {
     // time_bucket(width, ts [, origin]) is the name time-series users know for date_bin.
     let time_bucket = datafusion::functions::datetime::date_bin().as_ref().clone().with_aliases(["time_bucket"]);
     ctx.register_udf(time_bucket);
+    ctx.register_udf(super::time_zones::in_zone());
     ctx.register_udf(super::asof::marker_udf());
     ctx.register_udaf(super::m4::m4_udaf());
     ctx.register_udaf(super::ohlc::udaf());

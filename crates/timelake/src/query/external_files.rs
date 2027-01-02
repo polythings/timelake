@@ -39,7 +39,7 @@ mod tests {
     use parquet::file::properties::WriterProperties;
 
     use crate::Session;
-    use crate::testing::faulty_lake;
+    use crate::testing::{T0, answer, append_by_sort_order, batch, faulty_lake, no_maintenance, opts, schema};
 
     /// Another writer names a column that its rows aren't sorted by.
     #[tokio::test]
@@ -79,6 +79,51 @@ mod tests {
                     .flat_map(|rows| (0..rows.num_rows()).map(|i| array_value_to_string(rows.column(0), i).unwrap()))
                     .collect();
                 assert_eq!(found.join(" "), right, "{partitions} partitions: {sql}");
+            }
+        }
+    }
+
+    /// The same in a table of the lake, whose manifest says so, too: only what Timelake wrote counts as sorted.
+    #[tokio::test]
+    async fn a_false_order_in_a_table_changes_no_rows() {
+        // Every 7th of 1,000 readings of 5 machines in turns, over and over.
+        let rows = (0..1000).map(|i| i * 7 % 1000).map(|i| (T0 + i64::from(i) * 60_000_000, i % 5, f64::from(i % 13)));
+        let rows = batch(&rows.collect::<Vec<_>>());
+        let day = i32::try_from(T0 / 86_400_000_000).unwrap();
+        let [by_us, by_another] = [(); 2].map(|()| faulty_lake().0);
+        for (lake, ours) in [(&by_us, true), (&by_another, false)] {
+            let table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+            for half in [rows.slice(0, 480), rows.slice(480, 520)] {
+                let table = lake.table(&table.name().to_string()).await.unwrap();
+                if ours {
+                    table.append(&[half], no_maintenance()).await.unwrap();
+                } else {
+                    append_by_sort_order(&table, Some(day), half).await;
+                }
+            }
+        }
+        for partitions in [1, 4] {
+            for dedup in [true, false] {
+                let sessions = [&by_us, &by_another].map(|lake| Session::new(lake.clone()));
+                for session in &sessions {
+                    session.sql(&format!("SET datafusion.execution.target_partitions = {partitions}")).await.unwrap();
+                    session.sql(&format!("SET timelake.read_dedup = {dedup}")).await.unwrap();
+                }
+                for sql in [
+                    "SELECT device, time, value FROM iot.r ORDER BY device, time",
+                    "SELECT device, time, value FROM iot.r ORDER BY time DESC LIMIT 20",
+                    "SELECT device, count(*), sum(value) FROM iot.r GROUP BY device ORDER BY device",
+                    "SELECT device, time_bucket(INTERVAL '1 hour', time) AS hour, count(*), max(value) FROM iot.r
+                     GROUP BY 1, 2 ORDER BY 1, 2",
+                    "SELECT count(*) FROM (SELECT DISTINCT device, value FROM iot.r)",
+                    "SELECT count(*) FROM (SELECT device, time FROM iot.r GROUP BY device, time)",
+                    "SELECT time, lag(value) OVER (PARTITION BY device ORDER BY time) AS v FROM iot.r ORDER BY time",
+                    "SELECT count(*), sum(a.value) FROM iot.r a JOIN iot.r b ON a.device = b.device AND a.time = b.time",
+                ] {
+                    let right = answer(&sessions[0], sql).await.unwrap();
+                    let found = answer(&sessions[1], sql).await.unwrap();
+                    assert_eq!(found, right, "{partitions} partitions, dedup {dedup}: {sql}");
+                }
             }
         }
     }

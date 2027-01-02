@@ -310,7 +310,7 @@ impl<'a> Scan<'a> {
         if in_time.num_rows() < found.num_rows() {
             return Ok(None);
         }
-        Ok(Some(MemorySourceConfig::try_new_exec(&[vec![found]], table.schema(), projection.cloned())?))
+        Ok(Some(MemorySourceConfig::try_new_exec(&[vec![found]], table.schema(), projection.map(<[usize]>::to_vec))?))
     }
 
     /// The `rows` of the table that meet all `conditions`.
