@@ -251,6 +251,8 @@ pub struct Contract {
     pub in_list_pruning: bool,
     /// The Timelake reader looks up the rows of the series that a query asks for before it reads other columns.
     pub series_row_lookup: bool,
+    /// Several partitions read the row groups of a large file that is merged with others to leave out older copies.
+    pub read_dedup_in_parts: AutoBool,
     /// SQL queries that only need the newest row of each series read the last-value index.
     pub last_value_index_queries: bool,
     /// `ORDER BY time DESC LIMIT k` reads time partitions newest first and stops early.
@@ -370,6 +372,7 @@ impl Contract {
             filter_pushdown: p.choice(property::FILTER_PUSHDOWN, AutoBool::Auto)?,
             in_list_pruning: p.flag(property::IN_LIST_PRUNING, true)?,
             series_row_lookup: p.flag(property::SERIES_ROW_LOOKUP, true)?,
+            read_dedup_in_parts: p.choice(property::READ_DEDUP_IN_PARTS, AutoBool::Auto)?,
             last_value_index_queries: p.flag(property::LAST_VALUE_INDEX_QUERIES, true)?,
             newest_first: p.flag(property::NEWEST_FIRST, true)?,
             series_order: p.choice(property::SERIES_ORDER, SeriesOrder::Auto)?,

@@ -73,6 +73,16 @@ one file of every day that has two small ones, each time.
 
 **To repeat it:** the README there has the steps.
 
+**With several writers,** a model of the planner, in the tests: 8 processes append at the same time, from one append in 40 to all of them
+late, with 64 to 163 snapshots kept, and appends each 50 ms to each 2 minutes. In half of the histories, every tenth process ends before
+its maintenance. In 300 histories, the day was rewritten 1,221 times. One time, several did it at once, after three processes whose
+turn it was had ended. Without such ends, never. Of 10,718 merges, 21 were done twice. No day was left with small files next to each
+other, and at most 45 small files waited.
+
+The model found two mistakes of the first version, which are fixed: two appends rewrote the day when it was due for both reasons at once,
+and all of them did once the snapshot of the last late file had expired. So 68 commits without a late file now count as a long
+time, which is before that snapshot expires.
+
 ## Decision
 
 Late files are merged among themselves, and go into the day's file at 25% of its size (`compact-late-percent`), or when the day has got
@@ -91,7 +101,6 @@ scale.
   had expired (after 100), which counts as long ago. Tests check the wait itself.
 - Object storage, where more files cost more requests, and days of several gigabytes. A day above two target sizes isn't rewritten
   for late rows, as before.
-- Several writers, other than in tests.
 
 ## What would change our mind
 

@@ -140,6 +140,8 @@ pub mod property {
     pub const IN_LIST_PRUNING: &str = "timelake.in-list-pruning";
     /// The Timelake reader looks up the rows of the series that a query asks for before it reads other columns.
     pub const SERIES_ROW_LOOKUP: &str = "timelake.series-row-lookup";
+    /// Several partitions read the row groups of a large file that is merged with others to leave out older copies.
+    pub const READ_DEDUP_IN_PARTS: &str = "timelake.read-dedup-in-parts";
     /// SQL queries that only need the newest row of each series read the last-value index.
     pub const LAST_VALUE_INDEX_QUERIES: &str = "timelake.last-value-index-queries";
     /// `ORDER BY time DESC LIMIT k` reads time partitions newest first and stops early.

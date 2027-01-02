@@ -1,0 +1,22 @@
+import os,subprocess,sys,time
+LAKE,BUILD=sys.argv[1:]
+sys.argv=["x","run",LAKE,"a=b"]
+src=open("bench/results/experiments/2027-01-02/series/series.py.txt").read().split("\ndef measure")[0]
+exec(src)
+def ok(c,q,on,mb):
+    fine=0
+    for _ in range(2):
+        p=subprocess.run(["taskset","-c",f"0-{c-1}",BUILD,"--warehouse",a.lake,"sql","--set","read_dedup_in_parts="+on,"--set",f"memory_limit={mb<<20}","--bench-runs","1",queries("l")[q]],capture_output=True)
+        fine+=p.returncode==0
+    return fine==2
+print(list(queries("l")))
+for c in (2,8):
+  for q in queries("l"):
+    found=[]
+    for on in ("false","true"):
+      lo,hi=16,1536
+      while hi-lo>16:
+        m=(lo+hi)//2
+        lo,hi=(lo,m) if ok(c,q,on,m) else (m,hi)
+      found.append(hi)
+    print(c,q,"least limit MiB whole",found[0],"parts",found[1],flush=True)

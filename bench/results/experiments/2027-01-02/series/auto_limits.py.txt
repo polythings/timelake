@@ -1,0 +1,41 @@
+"""Time and peak memory of `read-dedup-in-parts = auto` without and with a `memory-limit`, for the queries of series.py.txt.
+
+python auto_limits.py.txt LAKE BUILD CORES
+"""
+
+import json
+import os
+import statistics
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+LAKE, BUILD, CORES = sys.argv[1:]
+LIMIT = 4 << 30  # enough for each of them
+sys.argv = ["series.py.txt", "run", LAKE, "build=" + BUILD]
+exec(Path(__file__).with_name("series.py.txt").read_text().split("\ndef measure")[0])
+
+for which, sql in queries("l").items():
+    if which.split(", ")[1] == "day":  # merged, so nothing has to be left out
+        continue
+    runs, answers = {0: [], LIMIT: []}, set()
+    for number in range(3):
+        for limit in sorted(runs, reverse=number % 2 == 1):
+            with tempfile.TemporaryFile() as out:
+                pinned = ["taskset", "-c", f"0-{int(CORES) - 1}", BUILD, "--warehouse", LAKE]
+                args = ["sql", "--set", f"memory_limit={limit}", "--bench-runs", "4", sql]
+                process = subprocess.Popen([*pinned, *args], stdout=out)
+                _, status, used = os.wait4(process.pid, 0)
+                assert status == 0, which
+                out.seek(0)
+                result = json.loads(out.read())
+            runs[limit].append((result["times"], used.ru_maxrss // 1024))
+            answers.add((result["rows"], *(None if x is None else f"{x:.9g}" for x in result["sums"])))
+    assert len(answers) == 1, (which, answers)
+    for limit, results in runs.items():
+        line = {"query": which, "cores": int(CORES), "memory_limit": limit}
+        line["first_ms"] = round(statistics.median(times[0] for times, _ in results) * 1000)
+        line["repeated_ms"] = round(statistics.median(x for times, _ in results for x in times[1:]) * 1000)
+        line["peak_mib"] = statistics.median(peak for _, peak in results)
+        print(json.dumps(line), flush=True)
