@@ -310,6 +310,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   `SELECT DISTINCT id` over them could return an `id` twice, a join by `id` could find too few rows, `ORDER BY id, x`
   could leave `x` unsorted, `sum(DISTINCT x)` could be per `x`, and `sum(x) OVER (ORDER BY id)` could differ between rows
   of one `id`.
+- Some joins never ended: of a grouped subquery that has a join of a small table in it, with few rows on the other side, such
+  as `a JOIN (SELECT c.id, c.n FROM few JOIN (SELECT …, count(*) AS n … GROUP BY id) c ON …) b ON a.id = b.id`
+  ([#796](https://github.com/polythings/timelake/issues/796)). It takes more than one partition. 0.7.0 is affected. This
+  comes from DataFusion ([apache/datafusion#28034](https://github.com/apache/datafusion/issues/28034)).
 - Sorting by a column with one value only, such as `2 AS k` or one with `WHERE k = 2`, did nothing above steps that put NULL
   beside that value: an outer join ([#764](https://github.com/polythings/timelake/issues/764)), and `GROUP BY ROLLUP`,
   `CUBE`, or `GROUPING SETS` ([#795](https://github.com/polythings/timelake/issues/795)). `ORDER BY k` gave the wrong

@@ -1,0 +1,53 @@
+# sha256
+cf59e5170529dcfd65b56524007865709a6fa9ba5ab1a8646c9aed3411b33cdd  timelake-rule
+43b4b354d63c01a235c5a0d8d080544e2c652afaa45136833734b19b451260d9  timelake-without
+# build, query, median of 15, least, rows
+without affected, sorted by id      15.5    14.6 ms, 190 rows
+without affected, scattered         29.0    28.5 ms, 190 rows
+without its lower join alone         8.9     8.4 ms, 20 rows
+rule  affected, sorted by id      35.0    34.5 ms, 190 rows
+rule  affected, scattered         67.4    66.8 ms, 190 rows
+rule  its lower join alone         8.8     8.4 ms, 20 rows
+without affected, sorted by id      15.7    14.4 ms, 190 rows
+without affected, scattered         28.9    28.4 ms, 190 rows
+without its lower join alone         8.4     8.3 ms, 20 rows
+rule  affected, sorted by id      34.8    34.4 ms, 190 rows
+rule  affected, scattered         67.2    66.6 ms, 190 rows
+rule  its lower join alone         8.4     8.0 ms, 20 rows
+without affected, sorted by id      15.1    14.5 ms, 190 rows
+without affected, scattered         28.8    28.4 ms, 190 rows
+without its lower join alone         8.6     8.1 ms, 20 rows
+rule  affected, sorted by id      34.9    34.4 ms, 190 rows
+rule  affected, scattered         67.3    67.0 ms, 190 rows
+rule  its lower join alone         8.4     8.1 ms, 20 rows
+# joins that keep their filter, with the queries of an earlier version of the script
+without grouped, few, grouped       12.2    11.6 ms, 20 rows
+without few days, few               13.0    12.7 ms, 20 rows
+without few, grouped                 5.7     5.5 ms, 20 rows
+without few, rows                    7.1     6.9 ms, 20 rows
+without grouped, rows, few          28.3    26.9 ms, 20 rows
+rule  grouped, few, grouped       12.3    11.7 ms, 20 rows
+rule  few days, few               13.0    12.5 ms, 20 rows
+rule  few, grouped                 5.7     5.4 ms, 20 rows
+rule  few, rows                    7.0     6.7 ms, 20 rows
+rule  grouped, rows, few          28.8    27.4 ms, 20 rows
+without grouped, few, grouped       12.8    11.8 ms, 20 rows
+without few days, few               13.3    12.8 ms, 20 rows
+without few, grouped                 5.5     5.2 ms, 20 rows
+without few, rows                    7.2     6.6 ms, 20 rows
+without grouped, rows, few          30.2    28.1 ms, 20 rows
+rule  grouped, few, grouped       12.3    11.5 ms, 20 rows
+rule  few days, few               13.1    12.6 ms, 20 rows
+rule  few, grouped                 5.8     5.7 ms, 20 rows
+rule  few, rows                    7.2     7.0 ms, 20 rows
+rule  grouped, rows, few          28.9    27.2 ms, 20 rows
+without grouped, few, grouped       12.3    11.6 ms, 20 rows
+without few days, few               13.1    12.7 ms, 20 rows
+without few, grouped                 5.7     5.4 ms, 20 rows
+without few, rows                    7.0     6.7 ms, 20 rows
+without grouped, rows, few          29.0    26.9 ms, 20 rows
+rule  grouped, few, grouped       12.7    11.7 ms, 20 rows
+rule  few days, few               12.9    12.7 ms, 20 rows
+rule  few, grouped                 5.5     5.2 ms, 20 rows
+rule  few, rows                    7.2     7.0 ms, 20 rows
+rule  grouped, rows, few          28.8    27.4 ms, 20 rows
