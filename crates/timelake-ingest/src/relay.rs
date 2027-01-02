@@ -58,6 +58,16 @@ impl<A: Send + 'static> Relay<A> {
         Ok(())
     }
 
+    /// Takes a message which must be stored before it, or any later one, is acknowledged, also with `ack: received`.
+    #[cfg(feature = "kafka")]
+    pub(crate) async fn take_until_stored(&mut self, message: Message, ack: A) -> Result<(), PushError> {
+        if self.has_more() {
+            self.push().await?;
+        }
+        self.take(Some(message), ack).await?;
+        self.push_with(Ack::Committed).await
+    }
+
     /// Whether messages were taken that aren't pushed yet.
     pub(crate) fn has_more(&self) -> bool {
         !self.acks.is_empty()
@@ -66,15 +76,25 @@ impl<A: Send + 'static> Relay<A> {
     /// Hands what was taken to the pipeline. Waits while that is full, and nothing is read from the
     /// broker meanwhile.
     pub(crate) async fn push(&mut self) -> Result<(), PushError> {
+        self.push_with(self.ack).await
+    }
+
+    async fn push_with(&mut self, ack: Ack) -> Result<(), PushError> {
         let (acks, messages) = (std::mem::take(&mut self.acks), std::mem::take(&mut self.messages));
         self.bytes = 0;
         self.waiting += acks.len();
+        let count = messages.len();
         let stored = if messages.is_empty() { None } else { Some(store(self.input.clone(), messages).await?) };
-        self.pushed.push_back(match (stored, self.ack) {
+        self.pushed.push_back(match (stored, ack) {
             (Some(stored), Ack::Committed) => stored.map(|stored| (acks, stored)).boxed(),
             (Some(stored), Ack::Received) => {
                 // The broker won't send them again, so this goes on after a connection that ends.
-                tokio::spawn(stored);
+                let input = self.input.clone();
+                tokio::spawn(async move {
+                    if stored.await.is_err() {
+                        input.acknowledged_for_nothing(count);
+                    }
+                });
                 future::ready((acks, Ok(()))).boxed()
             }
             (None, _) => future::ready((acks, Ok(()))).boxed(),

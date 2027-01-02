@@ -54,6 +54,8 @@ mod gauge;
 mod halves;
 #[cfg(feature = "http")]
 mod http;
+#[cfg(feature = "kafka")]
+mod kafka;
 #[cfg(feature = "kinesis")]
 mod kinesis;
 mod maintenance;
@@ -87,6 +89,8 @@ pub use config::{Config, RuleSet, RuleSetChange};
 pub use error::{Error, PushError, Result, WaitError};
 #[cfg(feature = "http")]
 pub use http::HttpServer;
+#[cfg(feature = "kafka")]
+pub use kafka::KafkaReader;
 #[cfg(feature = "kinesis")]
 pub use kinesis::{KinesisReader, RecordDecoder, StreamRecord};
 #[cfg(feature = "mqtt")]

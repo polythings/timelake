@@ -533,6 +533,14 @@ impl Input {
         Message::lost(why)
     }
 
+    /// Reports that messages which were acknowledged as they came aren't stored, since the pipeline ended first.
+    #[cfg(feature = "_broker")]
+    pub(crate) fn acknowledged_for_nothing(&self, messages: usize) {
+        let name = &self.pipeline.shared.inputs[self.index];
+        let why = "they were acknowledged, and the pipeline ended before they were stored";
+        tracing::error!(input = %name, messages, "messages are lost: {why}");
+    }
+
     /// Asks for a commit of what was accepted so far, without waiting for it.
     #[cfg(feature = "_broker")]
     pub(crate) fn commit_soon(&self) {
