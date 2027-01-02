@@ -235,6 +235,9 @@ pub struct Contract {
     /// Inline auto-maintenance rewrites a partition whole once the table holds data newer than the
     /// partition's end by this much (`None`: never).
     pub compact_cold_after: Option<Duration>,
+    /// Files that come to such a partition later are merged with each other, and into its largest file once they have this
+    /// share of its size, in percent, or none has come for as long as `compact_cold_after` (`None`: each time).
+    pub compact_late_percent: Option<u64>,
     /// The maintenance after an append refreshes rollups with at most this many values (rows × columns) of the table, and
     /// later appends go on (`None`: it does all that is due).
     pub inline_maintenance_values: Option<u64>,
@@ -319,6 +322,7 @@ impl Contract {
     const DEFAULT_MAX_BATCH_IDS: usize = 100_000;
     const DEFAULT_COMPACT_MIN_FILES: usize = 8;
     const DEFAULT_COMPACT_COLD_AFTER: Duration = Duration::from_secs(3600);
+    const DEFAULT_COMPACT_LATE_PERCENT: u64 = 25;
     const DEFAULT_INLINE_MAINTENANCE_VALUES: u64 = 15_000_000;
     const DEFAULT_HEAD_FORMAT: &str = "arrow";
     const DEFAULT_HEAD_INLINE_BYTES: u64 = 1 << 20;
@@ -359,6 +363,8 @@ impl Contract {
                 .duration_or_off(property::EXPIRED_FILE_RETENTION, Self::DEFAULT_EXPIRED_FILE_RETENTION)?,
             compact_min_files: p.number(property::COMPACT_MIN_FILES, Self::DEFAULT_COMPACT_MIN_FILES)?,
             compact_cold_after: p.duration_or_off(property::COMPACT_COLD_AFTER, Self::DEFAULT_COMPACT_COLD_AFTER)?,
+            compact_late_percent: p
+                .number_or_off(property::COMPACT_LATE_PERCENT, Self::DEFAULT_COMPACT_LATE_PERCENT)?,
             inline_maintenance_values: p
                 .number_or_off(property::INLINE_MAINTENANCE_VALUES, Self::DEFAULT_INLINE_MAINTENANCE_VALUES)?,
             read_dedup: p.flag(property::READ_DEDUP, p.flag(property::DEDUP, false)?)?,
@@ -879,6 +885,7 @@ mod tests {
             (WINDOW_SERIES_ORDER, "yes"),
             (FLOAT_ENCODING, "plain"),
             (COMPACT_COLD_AFTER, "never"),
+            (COMPACT_LATE_PERCENT, "10%"),
         ] {
             assert!(Contract::from_properties(&props(&[kv])).is_err(), "{kv:?}");
         }

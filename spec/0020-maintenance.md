@@ -13,7 +13,7 @@ issues: [18, 50, 271, 313, 433, 443]
 
 **In progress** · updated 2026-12-26 · versions 0.1.0, 0.3.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Tuned on real data](milestones/real-data.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 13](0013-wasm-writes.md), [spec 19](0019-compaction.md), [spec 27](0027-rollups.md)
-· decision records: [One append does the maintenance that several writers find due](decisions/0016-maintenance-in-turns.md), [A version is never older than the one before it](decisions/0071-times-that-go-back.md)
+· decision records: [One append does the maintenance that several writers find due](decisions/0016-maintenance-in-turns.md), [A version is never older than the one before it](decisions/0071-times-that-go-back.md), [Late rows wait beside the file of their day](decisions/0097-late-files-wait.md)
 
 ## Summary
 

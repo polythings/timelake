@@ -11,7 +11,7 @@ use std::time::Duration;
 use parquet::file::metadata::ParquetMetaData;
 use serde::{Serialize, Serializer};
 
-use super::turn::{Appended, PastCommit, Turns, expiry_is_due};
+use super::turn::{Appended, PastCommit, Turns, expiry_is_due, quiet_commits};
 use crate::commit::{Dropped, is_table};
 use crate::{AutoMaintainBy, Contract, duration_micros};
 
@@ -71,6 +71,8 @@ pub struct MaintainOptions {
     /// than now, are rewritten whole once they have two small files, touched by the append or not: data
     /// stops arriving there, and one sorted, duplicate-free file reads fastest.
     pub cold_after: Option<Duration>,
+    /// What to do with files that came to a cold partition after it was merged (`None`: merge them into it each time).
+    pub late: Option<LateFiles>,
     /// Stop compacting once the files this run read reach this many bytes (at least one group is
     /// compacted); the next run continues. Merges that were lost to another process count too, and after one of them the
     /// run only merges what still fits.
@@ -91,6 +93,30 @@ pub struct MaintainOptions {
     pub turns: Option<Turns>,
 }
 
+/// How files that come to a cold partition are merged: with each other in size tiers, and into its largest file when it
+/// is worth it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LateFiles {
+    /// They go into the largest file once they have this share of its size, in percent.
+    pub percent: u64,
+    /// Or once no file has come for this long (ms).
+    pub wait_ms: i64,
+    /// The last commit that long ago, or before as many others that it counts as such. So does one that has expired.
+    pub settled: i64,
+}
+
+impl LateFiles {
+    fn new(contract: &Contract, percent: u64, wait: Duration, commits: &[PastCommit], now_ms: i64) -> Self {
+        let wait_ms = i64::try_from(wait.as_millis()).unwrap_or(i64::MAX);
+        let before = now_ms.saturating_sub(wait_ms);
+        let settled = commits.iter().filter(|c| c.timestamp_ms <= before).map(|c| c.sequence_number).max();
+        let expired = commits.iter().map(|c| c.sequence_number).min().map_or(i64::MIN, |first| first.saturating_sub(1));
+        let newest = commits.iter().map(|c| c.sequence_number).max();
+        let by_number = newest.map_or(i64::MIN, |newest| newest.saturating_sub(quiet_commits(contract)));
+        Self { percent, wait_ms, settled: settled.unwrap_or(i64::MIN).max(expired).max(by_number) }
+    }
+}
+
 impl Default for MaintainOptions {
     fn default() -> Self {
         Self {
@@ -101,6 +127,7 @@ impl Default for MaintainOptions {
             partitions: None,
             tiered: false,
             cold_after: None,
+            late: None,
             max_bytes: None,
             max_values: None,
             max_refresh_time: None,
@@ -158,6 +185,8 @@ impl MaintainOptions {
     ) -> Self {
         let commits: Vec<_> = commits.into_iter().collect();
         let partitions = appended.partitions();
+        let late = contract.compact_late_percent.zip(contract.compact_cold_after);
+        let late = late.map(|(percent, wait)| LateFiles::new(contract, percent, wait, &commits, now_ms));
         let (expire, turns) = match contract.auto_maintain_by {
             AutoMaintainBy::EveryAppend => {
                 (expiry_is_due(contract, commits.iter().map(|c| c.timestamp_ms), now_ms), None)
@@ -175,6 +204,7 @@ impl MaintainOptions {
             partitions: Some(partitions),
             tiered: true,
             cold_after: contract.compact_cold_after,
+            late,
             max_bytes: None,
             max_values: contract.inline_maintenance_values,
             max_refresh_time: None,
@@ -491,15 +521,13 @@ impl Due<'_> {
     ///
     /// Each `min_files` small files are the turn of the append that added the last of them. So appends that merge at the
     /// same time take other files. Parts next to each other are merged as one, and the last part has the files that
-    /// aren't enough for another. The files of a cold partition are merged as a whole.
+    /// aren't enough for another. The files of a cold partition are merged as a whole, once it is worth it.
     fn of(&self, group: Vec<usize>) -> Vec<Vec<usize>> {
-        let Some(turns) = &self.opts.turns else { return vec![group] };
-        let written = self.opts.partitions.as_ref().is_none_or(|given| given.contains(&self.partition));
         if let Some(from) = self.cold {
-            let since = turns.cold_since(self.files, from);
-            let takes = since.is_some_and(|since| turns.merge(self.ready(&group), Some(since), written));
-            return if takes { vec![group] } else { vec![] };
+            return self.of_cold(group, from);
         }
+        let Some(turns) = &self.opts.turns else { return vec![group] };
+        let written = self.written();
         let mut merged: Vec<Vec<usize>> = vec![];
         let mut joins = false;
         for part in self.parts(&group) {
@@ -512,6 +540,68 @@ impl Due<'_> {
             joins = takes;
         }
         merged
+    }
+
+    /// [`Due::of`] in a partition that is cold since the time `from`.
+    ///
+    /// Each rewrite of the partition costs as much as all of its rows, however few are new. So they wait, in files that
+    /// are merged with each other, until they have a share of the largest file's size, or no more come.
+    fn of_cold(&self, group: Vec<usize>, from: i64) -> Vec<Vec<usize>> {
+        let merges = |ready: i64| {
+            self.opts.turns.as_ref().is_none_or(|turns| {
+                let since = turns.cold_since(self.files, from);
+                since.is_some_and(|since| turns.merge(ready.max(self.ready(&group)), Some(since), self.written()))
+            })
+        };
+        let unsorted = group.iter().any(|&i| is_unsorted(self.contract, &self.files[i]));
+        let Some(late) = self.opts.late.filter(|_| !unsorted) else {
+            return if merges(i64::MIN) { vec![group] } else { vec![] };
+        };
+        let enough = self.enough(&group, late.percent);
+        // Not both: each would be another append's turn.
+        let due = enough.map_or_else(|| self.is_quiet(&group, late, merges), merges);
+        if due || enough.is_some() {
+            return if due { vec![group] } else { vec![] };
+        }
+        let min_files = self.opts.min_small_files.max(2);
+        let tiers = size_tiers(self.contract, self.files, &group, min_files);
+        let among_themselves = Due { min_files, cold: None, ..*self };
+        tiers.into_iter().flat_map(|tier| among_themselves.of(tier)).collect()
+    }
+
+    /// The commit with which the files of `group` other than its largest one had `percent` of that one's size. `None` if
+    /// they don't yet, or if the partition has more rows than are rewritten at once: no file has to take the others then.
+    fn enough(&self, group: &[usize], percent: u64) -> Option<i64> {
+        let of_partition = self.files.iter().filter(|f| f.partition == self.partition);
+        let total = of_partition.fold(0u64, |t, f| t.saturating_add(f.size));
+        if total > REWRITE_WHOLE_PARTITION_TARGETS.saturating_mul(self.contract.target_file_size) {
+            return None;
+        }
+        let largest = *group.iter().max_by_key(|&&i| self.files[i].size)?;
+        let mut others: Vec<_> = group.iter().filter(|&&i| i != largest).map(|&i| &self.files[i]).collect();
+        others.sort_unstable_by_key(|f| f.added_by);
+        let needed = self.files[largest].size.saturating_mul(percent);
+        let mut size = 0u64;
+        let last = others.into_iter().find(|f| {
+            size = size.saturating_add(f.size);
+            size.saturating_mul(100) >= needed
+        });
+        last.map(|f| f.added_by.max(self.files[largest].added_by))
+    }
+
+    /// Whether no file has come to the partition for so long that its files are merged, however few are new, and whether
+    /// it is the turn of the run's appends. `merges` tells the turn if files are due since a given commit.
+    fn is_quiet(&self, group: &[usize], late: LateFiles, merges: impl Fn(i64) -> bool) -> bool {
+        let Some(last) = group.iter().map(|&i| self.files[i].added_by).max() else { return false };
+        match &self.opts.turns {
+            Some(turns) => turns.quiet(self.contract, last, late.wait_ms).unwrap_or_else(|| merges(last)),
+            None => last <= late.settled,
+        }
+    }
+
+    /// Whether the run's appends wrote to the partition.
+    fn written(&self) -> bool {
+        self.opts.partitions.as_ref().is_none_or(|given| given.contains(&self.partition))
     }
 
     /// The commit that added the last of the first `min_files` small files in `part`, or of all if there are fewer. If
@@ -930,6 +1020,7 @@ pub const PRUNED_AT_ONCE: usize = 250;
 mod tests {
     use std::collections::HashMap;
 
+    use super::super::turn::Maintains;
     use super::*;
     use crate::{Chunk, property, summary};
 
@@ -1148,6 +1239,167 @@ mod tests {
         assert_eq!(compaction_plan(&c, &files, &opts, 20_000 * DAY).groups, []);
     }
 
+    /// Files that come after a day was merged don't rewrite it each time: they wait until they are worth it, and are merged
+    /// with each other meanwhile.
+    #[test]
+    fn late_files_wait_beside_the_file_of_a_cold_partition() {
+        const NONE: [Vec<usize>; 0] = [];
+        let c = contract(&[]);
+        let paths: Vec<String> = (0..12).map(|i| format!("f{i:02}")).collect();
+        // The day's file, `n` late ones of `size`, and a file of today.
+        let files = |n: usize, size: u64| -> Vec<PlanFile<'_>> {
+            let sizes = std::iter::once(60 * MB).chain(std::iter::repeat_n(size, n));
+            let day = (1i64..)
+                .zip(sizes)
+                .zip(&paths)
+                .map(|((commit, size), path)| PlanFile { path, ..file("", 1, size, commit) });
+            day.chain([file("today", 3, MB, 50)]).collect()
+        };
+        let options = |late| MaintainOptions {
+            tiered: true,
+            min_small_files: 4,
+            cold_after: Some(Duration::from_secs(3600)),
+            late,
+            ..MaintainOptions::default()
+        };
+        let late = LateFiles { percent: 10, wait_ms: 3_600_000, settled: 0 };
+        let planned = |files: &[PlanFile<'_>], late| groups(&compaction_plan(&c, files, &options(late), 10 * DAY));
+        let whole = |n: usize| vec![(0..=n).collect::<Vec<_>>()];
+
+        assert_eq!(planned(&files(1, MB), None), [vec![0, 1]], "without the setting, each late file rewrites the day");
+        assert_eq!(planned(&files(3, MB), Some(late)), NONE, "too few for a merge, and too small for the day");
+        assert_eq!(planned(&files(4, MB), Some(late)), [vec![1, 2, 3, 4]], "a merge of the late files only");
+        assert_eq!(planned(&files(2, 4 * MB), Some(late)), whole(2), "a tenth of the day's file");
+        assert_eq!(planned(&files(1, 5 * MB), Some(late)), NONE);
+        let quiet = |settled| Some(LateFiles { settled, ..late });
+        assert_eq!(planned(&files(2, MB), quiet(2)), NONE, "the last one, of commit 3, came lately");
+        assert_eq!(planned(&files(2, MB), quiet(3)), whole(2), "no file has come for long enough");
+        let mut unsorted = files(1, MB);
+        unsorted[1].sorted = false;
+        let c = Contract { key_sort_orders: vec![1], ..contract(&[]) };
+        assert_eq!(groups(&compaction_plan(&c, &unsorted, &options(Some(late)), 10 * DAY)), whole(1));
+    }
+
+    /// One append merges late files into the day when they have the share, or when none has come for long enough.
+    #[test]
+    fn one_append_merges_late_files_into_a_cold_partition() {
+        let summary = HashMap::from([(summary::MAINTAINS.to_string(), "all".to_string())]);
+        let day = Chunk::Day.start_micros(4).unwrap() / 1000;
+        let who = |size: u64, every_ms: i64| {
+            let files = [file("day", 1, 60 * MB, 1), file("late", 1, size, 2), file("today", 3, MB, 3)];
+            let commits: Vec<_> = (1..=20).map(|n| PastCommit::new(n, day + n * every_ms, &summary)).collect();
+            let merges = |own: i64| {
+                let commits = commits.iter().filter(|c| c.sequence_number <= own).copied();
+                let now = day + own * every_ms;
+                let opts = MaintainOptions::inline(&contract(&[]), commits, Appended::new(own, [Some(3)].into()), now);
+                !compaction_plan(&contract(&[]), &files, &opts, now * 1000).groups.is_empty()
+            };
+            (3..=20).filter(|&own| merges(own)).collect::<Vec<_>>()
+        };
+        assert_eq!(who(20 * MB, 1000), [3, 19], "the append that says that the day is over, and then the 17th one");
+        assert_eq!(who(MB, 1000), [0; 0], "too small, and the last file came seconds ago");
+        assert_eq!(who(MB, 6 * 60_000)[0], 12, "an hour after the late file");
+    }
+
+    /// Eight processes append at the same time, some of them late rows. In half of the histories, some end before their maintenance. No two that run
+    /// at the same time rewrite the day, and once no more late rows come, one of them does. Meanwhile few files wait.
+    #[test]
+    fn late_files_are_merged_by_one_of_several_writers() {
+        let mut state = 1_u64;
+        let mut random = |n: u64| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % n
+        };
+        let day = Chunk::Day.start_micros(4).unwrap() / 1000;
+        let said = |late| Maintains::All.summary(Chunk::Day.start_micros(if late { 1 } else { 3 }).ok());
+        let (on_time, late) = (said(false).collect::<HashMap<_, _>>(), said(true).collect::<HashMap<_, _>>());
+        let (mut rewrites, mut together, mut merges, mut twice, mut most) = (0, 0, 0, 0, 0);
+        for history in 0..60 {
+            let dies = history % 2 == 1;
+            let max = 64 + random(100);
+            let c =
+                contract(&[(property::MAX_SNAPSHOTS, &max.to_string()), (property::AUTO_MAINTAIN_BY, "one-append")]);
+            let case = format!("history {history}, {max} snapshots");
+            // From one late append in 40 to all, of up to 1 MB, and appends each 50 ms to each 2 minutes.
+            let (share, size, every_ms) =
+                (1 + random(40), 1 + random(MB), [50, 1000, 20_000, 120_000][usize::try_from(random(4)).unwrap()]);
+            let mut files = vec![file("day", 1, 50 * MB, 1)];
+            let mut commits = vec![PastCommit::new(1, day, &on_time)];
+            let (mut n, mut waiting) = (1_i64, 0);
+            for round in 0..120 {
+                let (first, now) = (n + 1, day + 1000 + round * every_ms);
+                for _ in 0..8 {
+                    n += 1;
+                    let is_late = round < 80 && random(40) < share;
+                    let added = if is_late { file("late", 1, size, n) } else { file("today", 3, 2 * MB, n) };
+                    files.push(added);
+                    commits.push(PastCommit::new(n, now, if is_late { &late } else { &on_time }));
+                }
+                let mut merged: Vec<Vec<usize>> = vec![];
+                for own in first..=n {
+                    let partition = files.iter().find(|f| f.added_by == own).unwrap().partition;
+                    let appended = Appended::new(own, [partition].into());
+                    // It ended before.
+                    if dies && random(10) == 0 {
+                        continue;
+                    }
+                    let opts = MaintainOptions::inline(&c, commits.iter().copied(), appended, now);
+                    merged.extend(groups(&compaction_plan(&c, &files, &opts, now * 1000)));
+                }
+                let of_day: Vec<_> = merged.iter().filter(|m| m.contains(&0)).collect();
+                // If three whose turn it was ended, it is everyone's.
+                assert!(dies || of_day.len() <= 1, "{case}, round {round}: {} rewrite the day", of_day.len());
+                together += usize::from(of_day.len() > 1);
+                rewrites += of_day.len();
+                let (mut taken, mut kept) = (HashSet::new(), HashSet::new());
+                merged.retain(|group| files[group[0]].partition == Some(1));
+                for group in merged {
+                    merges += 1;
+                    // Small files that were left for long are everyone's turn. The first commit counts.
+                    if !group.iter().all(|i| taken.insert(*i)) {
+                        twice += 1;
+                        continue;
+                    }
+                    n += 1;
+                    commits.push(PastCommit {
+                        newest_time: None,
+                        maintains: None,
+                        ..PastCommit::new(n, now, &on_time)
+                    });
+                    let size = group.iter().map(|&i| files[i].size).sum();
+                    let newest = group.iter().map(|&i| files[i].sequence_number).max().unwrap();
+                    files[group[0]] = PlanFile { added_by: n, ..file("merged", 1, size, newest) };
+                    kept.insert(group[0]);
+                }
+                // Today's files don't matter here, other than the newest one's time.
+                let last = files.len() - 1;
+                let mut i = 0;
+                files.retain(|f| {
+                    i += 1;
+                    (kept.contains(&(i - 1)) || !taken.contains(&(i - 1))) && (f.partition == Some(1) || i > last)
+                });
+                files.sort_by_key(|f| (f.partition, f.sequence_number, std::cmp::Reverse(f.size)));
+                if !files.iter().any(|f| f.partition == Some(3)) {
+                    files.push(file("today", 3, 2 * MB, n));
+                }
+                let listed = usize::try_from(max).unwrap();
+                if commits.len() >= listed + EXPIRE_BATCH {
+                    commits.drain(..commits.len() - listed);
+                }
+                waiting = files.iter().filter(|f| f.partition == Some(1) && is_small(&c, f)).count();
+                most = most.max(waiting);
+            }
+            // A day of more than two target sizes isn't rewritten: only small files next to each other are merged there.
+            let day: Vec<_> = files.iter().filter(|f| f.partition == Some(1)).collect();
+            let small_day = day.iter().map(|f| f.size).sum::<u64>() <= 2 * c.target_file_size;
+            let done =
+                if small_day { waiting <= 1 } else { !day.windows(2).any(|f| f.iter().all(|f| is_small(&c, f))) };
+            assert!(done, "{case}: {waiting} left, {share} of 40 late, {size} bytes, every {every_ms} ms");
+        }
+        let counts = format!("{rewrites} rewrites, {together} at once, {merges} merges, {twice} twice, {most} files");
+        assert!(rewrites > 100 && together * 100 < rewrites && twice * 100 < merges && most < 60, "{counts}");
+    }
+
     /// The merged file takes the place of the newest one in it: a file of the same commit that stays beside it can have
     /// newer rows of the older files' keys.
     #[test]
@@ -1166,7 +1418,7 @@ mod tests {
         };
 
         // The last commit has two files, the second of them in another size tier, or too large to be merged.
-        for last in [80 * MB, 20 * MB] {
+        for last in [60 * MB, 20 * MB] {
             let files = commits(&|i| [1, 2, 3, 3][i], &|i| if i == 3 { last } else { MB }, 4);
             assert_eq!(planned(&files, &tiered(2)), (vec![vec![0, 1]], false));
         }

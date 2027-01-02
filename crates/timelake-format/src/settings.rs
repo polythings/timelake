@@ -425,6 +425,17 @@ pub static SETTINGS: &[Setting] = &[
                       it to the size tiers.",
     },
     Setting {
+        name: "compact-late-percent",
+        kind: Kind::CountOrOff,
+        default: DefaultValue::Value("25"),
+        levels: &[Level::Table],
+        since: "0.8.0",
+        description: "How inline maintenance merges rows that arrive for a partition after `compact-cold-after`. Their \
+                      files are merged with each other in size tiers. They go into the partition's largest file once \
+                      they have this share of its size, in percent, or no file has come for `compact-cold-after`. \
+                      `off` rewrites the partition each time it has two small files.",
+    },
+    Setting {
         name: "inline-maintenance-values",
         kind: Kind::CountOrOff,
         default: DefaultValue::Value("15000000"),
@@ -1060,6 +1071,7 @@ mod tests {
             property::EXPIRED_FILE_RETENTION,
             property::COMPACT_MIN_FILES,
             property::COMPACT_COLD_AFTER,
+            property::COMPACT_LATE_PERCENT,
             property::INLINE_MAINTENANCE_VALUES,
             property::INGEST_TIME_COLUMN,
             property::READ_DEDUP,
@@ -1115,7 +1127,7 @@ mod tests {
         ] {
             assert_eq!(find(key).map(Setting::property).as_deref(), Some(key));
         }
-        assert_eq!(SETTINGS.len(), 67, "a new setting needs a property constant and an entry above");
+        assert_eq!(SETTINGS.len(), 68, "a new setting needs a property constant and an entry above");
     }
 
     /// A stated default is what the contract uses when the property is unset.

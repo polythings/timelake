@@ -278,6 +278,27 @@ impl Turns {
         })
     }
 
+    /// Whether to merge files of a partition because none has come since the commit `last`, for `wait_ms` or for
+    /// [`quiet_commits`]. `None` if nothing tells since when that is so: then [`Turns::merge`] says whose turn it is.
+    pub(super) fn quiet(&self, contract: &Contract, last: i64, wait_ms: i64) -> Option<bool> {
+        let by_number = Some(last.saturating_add(quiet_commits(contract))).filter(|&n| self.lists(n));
+        let by_number = by_number.filter(|&n| self.commits.last().is_some_and(|newest| newest.sequence_number >= n));
+        let by_time = self.commits.iter().find(|c| c.sequence_number == last).map(|c| {
+            let due_ms = c.timestamp_ms.saturating_add(wait_ms);
+            self.commits
+                .iter()
+                .find(|c| c.timestamp_ms >= due_ms && c.sequence_number >= last)
+                .map(|c| c.sequence_number)
+        });
+        match (by_time, by_number) {
+            (None, None) if !self.lists(last) => None,
+            (by_time, by_number) => {
+                let since = by_time.flatten().into_iter().chain(by_number).min();
+                Some(since.is_some_and(|since| self.any(Since::Commit(since), |_| true)))
+            }
+        }
+    }
+
     /// The oldest commit whose partitions an append looks at besides its own: what one made due before that is done by
     /// those that write there.
     pub(super) fn recent(&self) -> Option<i64> {
@@ -337,6 +358,14 @@ impl Turns {
             _ => Turn::Other,
         }
     }
+}
+
+/// After how many commits without a file for a cold partition no more are expected there, in a table with so many commits
+/// that their snapshots expire sooner than the time to wait has passed. Of those that are kept then, enough are left for
+/// another append to take over, if the table keeps that many.
+pub(super) fn quiet_commits(contract: &Contract) -> i64 {
+    let kept = contract.max_snapshots;
+    i64::try_from(kept.saturating_sub(2 * TAKE_OVER_AFTER).max(kept / 2)).unwrap_or(i64::MAX)
 }
 
 /// Whether to expire snapshots that were made at `times` (ms since the epoch), at `now_ms`: a batch at a time.

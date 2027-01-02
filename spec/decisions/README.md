@@ -134,6 +134,7 @@ missing.
 | 91 | [A join is sorted by one side only](0091-one-order-after-a-join.md) | Accepted | 2027-01-02 | High | Partly |
 | 92 | [Columns that NULL is put into don't count as constants](0092-constants-below-outer-joins.md) | Accepted | 2027-01-02 | High | Partly |
 | 93 | [A bucket isn't put together from narrower buckets and rows](0093-no-mixed-buckets.md) | Rejected | 2027-01-02 | Medium | In the repository |
+| 97 | [Late rows wait beside the file of their day](0097-late-files-wait.md) | Accepted | 2027-01-02 | Medium | In the repository |
 
 <!-- decisions:end -->
 
