@@ -87,11 +87,13 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   | `questdb` | QWP (`questdb.connect().dataframe`) into WAL tables, `DEDUP UPSERT KEYS` where rows repeat | none (waits for the WAL) | indexed series symbol, materialized views | `questdb` (PGWire) |
   | `influxdb3` | line protocol over HTTP, 4 concurrent requests | none (Core has no compaction) | query file limit raised, last value cache | `influxdb3` (SQL over Arrow Flight) |
   | `iotdb` | tablets over its native session, 10,000 rows each, the rows of a device beside each other | `FLUSH` | attributes of the devices in the tables of their readings, `last_by` for the newest rows | `iotdb` (its native session) |
+  | `cassandra` | its Java driver: 1,000 asynchronous requests at a time, an `INSERT` for each value | `flush`, and waiting for its compactions | a row for each reading, by device and day, in unlogged batches; time-window compaction; `cassandra_latest.yaml` | `cassandra` (its Python driver, and DuckDB for what Cassandra can't do) |
   | `reference` | a local Parquet file per commit | none | the same | `duckdb`, rows that arrived twice removed |
 
-  Paimon and Hudi need a JVM to write. `infra/jvm.sh` puts a JDK, Maven, and the writer (`tools/jvmwriter`) into `.bin/jvm`; it
+  Paimon, Hudi, and Cassandra need a JVM to write. `infra/jvm.sh` puts a JDK, Maven, and the writer (`tools/jvmwriter`) into `.bin/jvm`; it
   works only on Linux and isn't needed for the tests. The time that the JVM takes to start is `jvm_start_s` of the
-  ingest record and in no other number. A run has `paimon` or `hudi` only if it names it.
+  ingest record and in no other number. A run has `paimon`, `hudi`, or `cassandra` only if it
+  names it.
 
   DuckLake keeps its metadata in a SQL database, so it has a form per database: `ducklake` in a DuckDB file,
   `ducklake-sqlite`, and `ducklake-postgres`, whose server runs on the machine of the run (`infra/servers.sh`, port
@@ -104,6 +106,13 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   `infra/servers.sh up iotdb` gets its archive and a JDK, on Linux only, and keeps its data in `data/servers/iotdb`
   (port 26667, `BENCH_IOTDB`). It takes half of the machine's memory unless `IOTDB_MEMORY` (such as `8G`) says how
   much. `up` without a name doesn't start it, and a run has `iotdb` only if it names it.
+
+  Cassandra has two layouts ([why](../spec/decisions/0086-cassandra-layouts.md)), and a server for each: `cassandra` (port 29042,
+  `BENCH_CASSANDRA`) and `cassandra-defaults` (29043, `BENCH_CASSANDRA_DEFAULTS`). They start like IoTDB's, with
+  `CASSANDRA_HEAP` (such as `4G`) for the memory. The loader needs `infra/jvm.sh`. Cassandra has no joins and groups
+  only within a partition, so its queries are plans: what to fetch from Cassandra, and the SQL that DuckDB runs over it
+  in the client (`timebench/systems/cassandra.py`). The comment of each `[cassandra]` query says who does what. All of
+  it is in the query's time.
 
   The other database servers run in Docker at pinned versions: `infra/servers.sh up` starts them (data in
   `data/servers/`, ports 25432, 28123, 29900/28812, 28181, 28182), and `eval "$(infra/servers.sh env)"` sets the
@@ -209,6 +218,7 @@ should be none. `tests/test_clock.py` checks both for every reader and every kin
 | DuckDB or DataFusion on Parquet files (`parquet`, `reference`) | the same | the same | the files are listed, and their columns are read from one file of each table (DuckDB) or from all of them (DataFusion) | no data; DataFusion keeps the listing, DuckDB lists the files again in every run |
 | TimescaleDB, QuestDB | the server, asked by a new Python process | the whole answer in the client's memory, in PostgreSQL's binary format; turning it into Python values isn't in it | the connection is open | the server's memory, warm from ingest and earlier queries |
 | ClickHouse, InfluxDB 3 | the same | the whole answer as an Arrow table | the connection is open | the same |
+| Cassandra | the server and the client: every request of a plan, and DuckDB over what came | the same | the answer as an Arrow table | the session is open; a statement is prepared when it is first needed | the same |
 | IoTDB | the same | the whole answer in the client's memory, in the blocks of columns that the server sends; turning them into Arrow isn't in it | the session is open | the same |
 
 What isn't equal, and whom it favours:

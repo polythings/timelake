@@ -357,3 +357,97 @@ FROM (
 ) AS s
 WHERE next_t - t > 300
 GROUP BY tag;
+
+-- name: latest-area [cassandra]
+-- Cassandra: the newest row of each tag of the area. The client: the tags of the area, and which rows are recent.
+LATEST r = value, quality FROM readings FOR (SELECT tag FROM tags WHERE area = 'A000');
+SELECT series AS tag, time, value, quality FROM r WHERE time >= @AGO(2 hours);
+
+-- name: recent-machines [cassandra]
+-- Cassandra: the rows of each tag. The client: the tags of the machines, and the order across tags.
+FETCH r = value FROM readings FOR (SELECT tag FROM tags WHERE machine IN ('M00001', 'M00002')) SINCE @AGO(15 minutes);
+SELECT series AS tag, time, value FROM r ORDER BY tag, time;
+
+-- name: trend-30d [cassandra]
+-- Cassandra: the hourly values. The client: the order across partitions.
+FETCH r = min(value) AS lo, max(value) AS hi, avg(value) AS mean, count(value) AS samples
+FROM readings FOR (SELECT 'M00007.pressure') SINCE @AGO(30 days) EVERY 1h;
+SELECT time AS hour, lo, hi, mean, samples FROM r ORDER BY hour;
+
+-- name: alarm-window [cassandra]
+-- Cassandra: the rows of each tag. The client: the tags of the machines.
+FETCH r = value, quality FROM readings FOR (SELECT tag FROM tags WHERE machine >= 'M00010' AND machine <= 'M00014')
+SINCE @AGO(130 minutes) UNTIL @AGO(110 minutes);
+SELECT series AS tag, time, value, quality FROM r;
+
+-- name: shift-report [cassandra]
+-- Cassandra: each tag's hourly values. The client: the tags of the line, and their machines and signals.
+FETCH r = sum(value) AS total, count(value) AS samples, max(value) AS peak
+FROM readings FOR (SELECT tag FROM tags WHERE line = 'L0003' AND kind = 'analog') SINCE @AGO(8 hours) EVERY 1h;
+SELECT t.machine, t.signal, r.time AS hour, sum(r.total) / sum(r.samples) AS mean, max(r.peak) AS peak
+FROM r JOIN tags t ON r.series = t.tag
+GROUP BY t.machine, t.signal, r.time;
+
+-- name: daily-stats [cassandra]
+-- Cassandra: each tag's daily values. The client: the tags of the line.
+FETCH r = count(value) AS samples, avg(value) AS mean
+FROM readings FOR (SELECT tag FROM tags WHERE line = 'L0002') SINCE @AGO(30 days) EVERY 1d;
+SELECT series AS tag, time AS day, samples, mean FROM r;
+
+-- name: time-above-limit [cassandra]
+-- Cassandra: the rows of each tag. The client: all else, as CQL can't compare a row with the next.
+FETCH r = value FROM readings FOR (SELECT tag FROM tags WHERE area = 'A000' AND signal = 'pressure') SINCE @AGO(24 hours);
+SELECT tag, sum(CASE WHEN value > hi THEN next_t - t ELSE 0 END) AS seconds_above
+FROM (
+    SELECT r.series AS tag, r.value, t.hi_limit AS hi, @EPOCH(r.time) AS t,
+           lead(@EPOCH(r.time)) OVER (PARTITION BY r.series ORDER BY r.time) AS next_t
+    FROM r JOIN tags t ON r.series = t.tag
+) AS s
+WHERE next_t >= t
+GROUP BY tag;
+
+-- name: time-weighted-avg [cassandra]
+-- Cassandra: the rows of each tag. The client: all else, as CQL can't compare a row with the next.
+FETCH r = value FROM readings FOR (SELECT tag FROM tags WHERE line = 'L0004' AND signal = 'temperature') SINCE @AGO(24 hours);
+SELECT tag, sum(value * (next_t - t)) / sum(next_t - t) AS twa
+FROM (
+    SELECT series AS tag, value, @EPOCH(time) AS t,
+           lead(@EPOCH(time)) OVER (PARTITION BY series ORDER BY time) AS next_t
+    FROM r
+) AS s
+WHERE next_t >= t
+GROUP BY tag;
+
+-- name: uptime [cassandra]
+-- Cassandra: the rows of each tag. The client: all else, as CQL can't compare a row with the next.
+FETCH r = value FROM readings FOR (SELECT tag FROM tags WHERE line = 'L0000' AND signal = 'state') SINCE @AGO(7 days);
+SELECT machine, sum(CASE WHEN value = 1 THEN next_t - t ELSE 0 END) / sum(next_t - t) AS running_share
+FROM (
+    SELECT t.machine, r.value, @EPOCH(r.time) AS t,
+           lead(@EPOCH(r.time)) OVER (PARTITION BY r.series ORDER BY r.time) AS next_t
+    FROM r JOIN tags t ON r.series = t.tag
+) AS s
+WHERE next_t >= t
+GROUP BY machine;
+
+-- name: energy [cassandra]
+-- Cassandra: the rows of each tag. The client: all else, as CQL can't compare a row with the next.
+FETCH r = value FROM readings FOR (SELECT tag FROM tags WHERE area = 'A000' AND signal = 'energy') SINCE @AGO(24 hours);
+SELECT machine, sum(CASE WHEN value >= prev THEN value - prev ELSE value END) AS kwh
+FROM (
+    SELECT t.machine, r.value, lag(r.value) OVER (PARTITION BY r.series ORDER BY r.time) AS prev
+    FROM r JOIN tags t ON r.series = t.tag
+) AS s
+WHERE prev IS NOT NULL
+GROUP BY machine;
+
+-- name: gaps [cassandra]
+-- Cassandra: the rows of each tag. The client: all else, as CQL can't compare a row with the next.
+FETCH r = value FROM readings FOR (SELECT tag FROM tags WHERE signal = 'pressure') SINCE @AGO(24 hours);
+SELECT tag, count(*) AS gaps, sum(next_t - t) AS gap_seconds
+FROM (
+    SELECT series AS tag, @EPOCH(time) AS t, lead(@EPOCH(time)) OVER (PARTITION BY series ORDER BY time) AS next_t
+    FROM r
+) AS s
+WHERE next_t - t > 300
+GROUP BY tag;

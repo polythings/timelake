@@ -1,0 +1,63 @@
+# The databases made for devices, or used by IoT platforms (spec 44), by hand: they aren't in the weekly run. Apache
+# IoTDB (decision 85) and Apache Cassandra (decision 86) beside Timelake, each on one node of the same machine's disk.
+# Needs infra/jvm.sh for Cassandra's loader. The servers start and stop with BENCH_SERVERS=infra/servers.sh.
+tunings = ["tuned", "default"]
+label = "iot-databases"
+runs = 2
+timeout = 300
+live_interval = 15          # fresh readers during ingest: how soon a row can be read
+concurrency = [1, 4, 16]
+concurrency_seconds = 20
+
+[[run]]
+workload = "tsbs-iot"
+scale = "standard"
+target = "local"
+variant = "iot-databases"
+systems = ["reference", "timelake", "iotdb", "cassandra"]
+
+# 500 tags for 30 days, with the last day live: 190 million rows.
+[[run]]
+workload = "iiot"
+scale = "small"
+target = "local"
+variant = "iot-databases"
+systems = ["reference", "timelake", "iotdb", "cassandra"]
+params = { machines = 50 }
+
+# Late rows, and rows that arrive twice.
+[[run]]
+workload = "tsbs-iot"
+scale = "small"
+target = "local"
+variant = "iot-databases-late-2"
+systems = ["reference", "timelake", "iotdb", "cassandra"]
+params = { late = "2:6", twice = 2 }
+concurrency = []
+
+[[run]]
+workload = "tsbs-iot"
+scale = "small"
+target = "local"
+variant = "iot-databases-late-20"
+systems = ["reference", "timelake", "iotdb", "cassandra"]
+params = { late = "20:6", twice = 2 }
+concurrency = []
+
+[[run]]
+workload = "iiot"
+scale = "tiny"
+target = "local"
+variant = "iot-databases-late-2"
+systems = ["reference", "timelake", "iotdb", "cassandra"]
+params = { late = "2:6" }
+concurrency = []
+
+[[run]]
+workload = "iiot"
+scale = "tiny"
+target = "local"
+variant = "iot-databases-late-20"
+systems = ["reference", "timelake", "iotdb", "cassandra"]
+params = { late = "20:6" }
+concurrency = []

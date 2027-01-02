@@ -80,3 +80,29 @@ SELECT CAST(r.tags_id AS INT32) AS tags_id, avg(r.velocity) AS avg_velocity
 FROM readings r
 WHERE r.time >= @TS('2026-01-03 23:00:00') AND r.time < @TS('2026-01-04 00:00:00')
 GROUP BY r.tags_id;
+
+-- name: one-truck-last-hour [cassandra]
+-- Cassandra: the rows; in the default layout the client puts the values of a time together.
+FETCH r = latitude, longitude, velocity, fuel_consumption FROM readings FOR (SELECT 1) SINCE @TS('2026-01-03 23:00:00') UNTIL @TS('2026-01-04 00:00:00');
+SELECT time, latitude, longitude, velocity, fuel_consumption FROM r ORDER BY time;
+
+-- name: one-truck-all-history [cassandra]
+-- Cassandra: the rows; in the default layout the client puts the values of a time together.
+FETCH r = latitude, longitude, velocity, fuel_consumption FROM readings FOR (SELECT 1);
+SELECT time, latitude, longitude, velocity, fuel_consumption FROM r ORDER BY time;
+
+-- name: one-truck-latest [cassandra]
+-- Cassandra answers it.
+LATEST r = latitude, longitude FROM readings FOR (SELECT 1);
+SELECT time, latitude, longitude FROM r;
+
+-- name: one-truck-hourly-avg [cassandra]
+-- Cassandra: the hourly values. The client: the order across partitions.
+FETCH r = avg(velocity) AS avg_velocity, max(fuel_consumption) AS max_fuel FROM readings FOR (SELECT 1) EVERY 1h;
+SELECT time AS hour, avg_velocity, max_fuel FROM r ORDER BY hour;
+
+-- name: fleet-last-hour-avg [cassandra]
+-- Cassandra: each truck's sum. The client: the means.
+FETCH r = sum(velocity) AS total, count(velocity) AS n FROM readings
+SINCE @TS('2026-01-03 23:00:00') UNTIL @TS('2026-01-04 00:00:00');
+SELECT CAST(series AS INTEGER) AS tags_id, sum(total) / sum(n) AS avg_velocity FROM r GROUP BY series;

@@ -10,6 +10,7 @@
   --font-sans: "Geist", "Geist Fallback", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "Geist Mono", "Geist Mono Fallback", ui-monospace, monospace;
   --font-heading: "Geist", "Geist Fallback", ui-sans-serif, system-ui, sans-serif;
+  --color-chart-16: var(--chart-16);
   --color-chart-15: var(--chart-15);
   --color-chart-13: var(--chart-13);
   --color-chart-12: var(--chart-12);
@@ -90,6 +91,7 @@
   --chart-12: #0F7C7A;
   --chart-13: #A0461E;
   --chart-15: #A832B8;
+  --chart-16: #1F5E2E;
   --radius: 0.375rem;
 }
 
@@ -131,6 +133,7 @@
   --chart-12: #4FA3A0;
   --chart-13: #E39A7B;
   --chart-15: #D77BE3;
+  --chart-16: #7FD08F;
 }
 
 @layer base {
