@@ -143,4 +143,5 @@ export const DECISION_PAGES: Record<string, () => Promise<{ default: MDXContent 
   "0080-temporary-files-are-closed": () => import("@spec/decisions/0080-temporary-files-are-closed.md"),
   "0081-rows-of-series-first": () => import("@spec/decisions/0081-rows-of-series-first.md"),
   "0087-what-needs-no-older-rows": () => import("@spec/decisions/0087-what-needs-no-older-rows.md"),
+  "0088-large-files-merged-in-parts": () => import("@spec/decisions/0088-large-files-merged-in-parts.md"),
 }

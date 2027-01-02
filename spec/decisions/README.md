@@ -124,6 +124,7 @@ missing.
 | 80 | [Temporary files of queries are closed between writing and reading](0080-temporary-files-are-closed.md) | Accepted | 2027-01-01 | High | In the repository |
 | 81 | [Queries of many series find the rows of these series first](0081-rows-of-series-first.md) | Accepted | 2027-01-02 | Medium | Partly |
 | 87 | [Whether anything has arrived is answered from the last-value index](0087-what-needs-no-older-rows.md) | Accepted | 2027-01-02 | High | In the repository |
+| 88 | [Files that are merged to remove copies are read in parts](0088-large-files-merged-in-parts.md) | Accepted | 2027-01-02 | High | In the repository |
 
 <!-- decisions:end -->
 

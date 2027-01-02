@@ -453,6 +453,16 @@ pub static SETTINGS: &[Setting] = &[
                       by the key, such as another engine's, are always merged.",
     },
     Setting {
+        name: "read-dedup-in-parts",
+        kind: Kind::Boolean,
+        default: DefaultValue::Value("true"),
+        levels: &[Level::Table, Level::Session],
+        since: "0.8.0",
+        description: "When the reader merges files to remove copies, several partitions read a file with more than one \
+                      row group, at the same time. Without it, one partition reads the row groups of a file one \
+                      after the other. If one of the files can have several rows of the same key, all are read whole.",
+    },
+    Setting {
         name: "filter-pushdown",
         kind: Kind::one_of::<AutoBool>(),
         default: DefaultValue::Value("auto"),
@@ -1022,6 +1032,7 @@ mod tests {
             property::INGEST_TIME_COLUMN,
             property::READ_DEDUP,
             property::READ_DEDUP_STRATEGY,
+            property::READ_DEDUP_IN_PARTS,
             property::FILTER_PUSHDOWN,
             property::IN_LIST_PRUNING,
             property::SERIES_ROW_LOOKUP,
@@ -1069,7 +1080,7 @@ mod tests {
         ] {
             assert_eq!(find(key).map(Setting::property).as_deref(), Some(key));
         }
-        assert_eq!(SETTINGS.len(), 63, "a new setting needs a property constant and an entry above");
+        assert_eq!(SETTINGS.len(), 64, "a new setting needs a property constant and an entry above");
     }
 
     /// A stated default is what the contract uses when the property is unset.

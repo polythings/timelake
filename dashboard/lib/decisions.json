@@ -752,5 +752,18 @@
     "summary": "SQL queries whose result stays the same without the older rows of a series read the last-value index (setting `last-value-index-queries`, on by default), if the snapshot's summary says that it has every series. Here they take 1 to 6 ms when repeated, however many rows the table has, and 37 to 48 ms the first time, most of it for opening the table. Conditions may be on the series key and a lower bound for the time. With an upper bound, the index is used if it leaves out no series' newest row. All other queries read the data files as before.",
     "specs": [6, 21],
     "issues": [57]
+  },
+  {
+    "number": 88,
+    "slug": "0088-large-files-merged-in-parts",
+    "title": "Files that are merged to remove copies are read in parts",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2027-01-02",
+    "confidence": "high",
+    "rawData": "all",
+    "summary": "When files are merged to remove copies, several partitions read the row groups of a large file at the same time (setting `read-dedup-in-parts`, on by default). The first query of raw rows of 100 to 1,000 series takes 31 to 68% less time. Repeated ones take about as long as before. If one of the files can have several rows of the same key, all are read whole, since the merge wouldn't keep the order of these rows.",
+    "specs": [12, 24],
+    "issues": []
   }
 ]
