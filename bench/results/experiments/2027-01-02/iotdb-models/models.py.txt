@@ -1,0 +1,174 @@
+"""IoTDB's table model and its tree model with the same rows: how fast they load, what they take, and five reads.
+
+    python models.py OUT.jsonl    # with a server (infra/servers.sh up iotdb), and the data of iiot at the scale tiny
+
+Tree model: one aligned device per tag, root.models.<machine>.<signal>, with the series value and quality. Both models
+get the same batches (an hour of arrivals, then windows of 5 minutes), in requests of the same number of rows. The tree
+model's requests have one tablet per device, as its API wants them.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import time
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
+from iotdb.thrift.rpc.ttypes import TSExecuteStatementReq, TSInsertTabletsReq
+
+from timebench.config import BenchConfig
+from timebench.systems import iotdb, look
+from timebench.workloads import TableSpec
+from timebench.workloads.iiot import Iiot, at
+from timebench.targets import Place, Target, Tuning
+
+RUNS = 20
+
+
+class Tree(iotdb.Connection):
+    """A session in the tree model."""
+
+    def __init__(self, config: BenchConfig) -> None:
+        from iotdb.thrift.rpc.IClientRPCService import Client
+        from iotdb.thrift.rpc.ttypes import TSOpenSessionReq
+        from thrift.protocol import TBinaryProtocol
+        from thrift.transport import TSocket, TTransport
+
+        host, _, port = config.iotdb.rpartition(":")
+        self.transport = TTransport.TFramedTransport(TSocket.TSocket(host, int(port)))
+        self.transport.open()
+        self.client = Client(TBinaryProtocol.TBinaryProtocolAccelerated(self.transport))
+        about = {"version": "V_1_0", "sql_dialect": "tree"}
+        opened = self.client.openSession(
+            TSOpenSessionReq(client_protocol=2, username="root", password="root", zoneId="UTC", configuration=about)
+        )
+        iotdb.check(opened.status)
+        self.session = opened.sessionId
+        self.statement = self.client.requestStatementId(self.session)
+
+    def rows(self, sql: str) -> int:
+        """Takes a query's whole answer, as Connection.query does, and returns its rows."""
+        blocks = self.query(sql).blocks
+        return sum(int(np.frombuffer(b, ">i4", 1, 4 + int(np.frombuffer(b, ">i4", 1)[0]))[0]) for b in blocks)
+
+
+COLUMNS = [iotdb.Column("value", "DOUBLE"), iotdb.Column("quality", "INT32")]
+
+
+def insert_tree(conn: Tree, data: pa.Table) -> None:
+    """Writes a batch, TABLET_ROWS rows or more a request, a tablet per device."""
+    order = pc.sort_indices(data, [("tag", "ascending"), ("time", "ascending")])
+    data = data.take(order).combine_chunks()
+    times = pc.cast(data["time"].cast(pa.timestamp("ms", tz="UTC")), pa.int64()).to_numpy()
+    rows = data.to_batches()[0]
+    runs = pc.run_end_encode(rows.column("tag"))
+    ends = [0, *runs.run_ends.to_pylist()]
+    tags = runs.values.to_pylist()
+    pending: list[tuple[str, int, int]] = []
+
+    def send() -> None:
+        if pending:
+            parts = [(f"root.models.{t}", rows.slice(a, b - a), times[a:b]) for t, a, b in pending]
+            request = TSInsertTabletsReq(
+                conn.session,
+                [p[0] for p in parts],
+                [["value", "quality"]] * len(parts),
+                [iotdb.tablet(COLUMNS, p[1]) for p in parts],
+                [p[2].astype(">i8").tobytes() for p in parts],
+                [[4, 1]] * len(parts),
+                [len(p[2]) for p in parts],
+                True,
+            )
+            iotdb.check(conn.client.insertTablets(request))
+            pending.clear()
+
+    for tag, a, b in zip(tags, ends, ends[1:], strict=False):
+        pending.append((tag, a, b))
+        if b - pending[0][1] >= iotdb.TABLET_ROWS:
+            send()
+    send()
+
+
+def insert(table: iotdb.IoTDB, data: pa.Table) -> None:
+    """Writes a batch in the table model, in the order that it has."""
+    times = pc.cast(data["time"].cast(pa.timestamp("ms", tz="UTC")), pa.int64()).to_numpy()
+    for rows, part in iotdb.pieces(data, times):
+        table.conn.insert("readings", table.columns["readings"], rows, part)
+
+
+def main(out: str) -> None:
+    config = BenchConfig.from_env()
+    workload = Iiot("tiny")
+    workload.prepare()
+    batches = [data for arrival in workload.stream() for _, data in arrival]
+    now = workload.stages()[-1].now
+    records = []
+
+    table = iotdb.IoTDB(Place(Target("local"), "models", "iotdb", Tuning.DEFAULT, config=config), "models")
+    table.reset()
+    table.create(TableSpec("readings", "time", ("tag",), dedup=True), workload.schema("readings"))
+    tree = Tree(config)
+    try:
+        tree.execute("DELETE DATABASE root.models")
+    except Exception:
+        pass
+    tree.execute("CREATE DATABASE root.models")
+    ways = {
+        "table, rows by time": lambda d: insert(table, d.sort_by("time")),
+        "table": lambda d: table.append("readings", d),
+        "tree": lambda d: insert_tree(tree, d),
+    }
+    for name, write in ways.items():
+        if name == "table":  # once more, into an empty table
+            table.reset()
+            table.create(TableSpec("readings", "time", ("tag",), dedup=True), workload.schema("readings"))
+        cpu = time.process_time()
+        began = time.perf_counter()
+        for data in batches:
+            write(data)
+        records.append({"model": name, "load_s": time.perf_counter() - began, "client_cpu_s": time.process_time() - cpu,
+                        "rows": sum(d.num_rows for d in batches)})
+    table.maintain()
+    tree.execute("FLUSH root.models")
+    records[1]["bytes"] = table.stats()["bytes"]
+    time.sleep(15)
+    regions = tree.query("SHOW DATA REGIONS OF DATABASE root.models").arrow()
+    records[2]["bytes"] = str(regions["TsFileSize"].to_pylist())
+    lit = lambda seconds: time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now - seconds))
+    day, all_ = lit(86400), lit(30 * 86400)
+    of = "FROM readings WHERE tag = 'M00007.pressure'"
+    device = "root.models.M00007.pressure"
+    reads = {
+        "newest value of one tag": (
+            f"SELECT last(time), last_by(value, time) {of}", f"SELECT LAST value FROM {device}"),
+        "newest value of every tag": (
+            "SELECT tag, last(time), last_by(value, time) FROM readings GROUP BY tag", "SELECT LAST value FROM root.models.**"),
+        "one tag, an hour": (
+            f"SELECT time, value {of} AND time >= {lit(3600)} ORDER BY time", f"SELECT value FROM {device} WHERE time >= {lit(3600)}"),
+        "one tag, a day": (
+            f"SELECT time, value {of} AND time >= {day} ORDER BY time", f"SELECT value FROM {device} WHERE time >= {day}"),
+        "one tag, hourly means of all its days": (
+            f"SELECT date_bin(1h, time), avg(value), min(value), max(value) {of} GROUP BY 1 ORDER BY 1",
+            f"SELECT avg(value), min_value(value), max_value(value) FROM {device} GROUP BY ([{lit(2 * 86400)}, {lit(0)}), 1h)"),
+    }
+    table_conn = iotdb.Connection(config, "bench_models")
+    for what, (sql, path) in reads.items():
+        for model in ("table", "tree"):
+            seconds = []
+            for _ in range(RUNS):
+                began = time.perf_counter()
+                answer = table_conn.query(sql) if model == "table" else tree.rows(path)
+                seconds.append(time.perf_counter() - began)
+            rows = look(answer).rows if model == "table" else answer
+            records.append({"model": model, "read": what, "first_ms": seconds[0] * 1000, "median_ms": float(np.median(seconds)) * 1000,
+                            "rows": rows, "sql": sql if model == "table" else path})
+    with open(out, "w") as file:
+        for record in records:
+            print(json.dumps(record), file=file)
+            print(record)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])

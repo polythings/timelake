@@ -3,7 +3,7 @@ number: 20
 title: Maintenance runs, retention and expiry
 area: Maintenance
 status: in-progress
-updated: 2026-12-25
+updated: 2026-12-26
 versions: [0.1.0, 0.3.0, 0.5.0, unreleased]
 related: [13, 19, 27]
 issues: [18, 50, 271, 313, 433, 443]
@@ -11,8 +11,9 @@ issues: [18, 50, 271, 313, 433, 443]
 
 # 20. Maintenance runs, retention and expiry
 
-**In progress** · updated 2026-12-25 · versions 0.1.0, 0.3.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Tuned on real data](milestones/real-data.md), [Technical preview](milestones/technical-preview.md)
+**In progress** · updated 2026-12-26 · versions 0.1.0, 0.3.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Tuned on real data](milestones/real-data.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 13](0013-wasm-writes.md), [spec 19](0019-compaction.md), [spec 27](0027-rollups.md)
+· decision records: [One append does the maintenance that several writers find due](decisions/0016-maintenance-in-turns.md), [A version is never older than the one before it](decisions/0071-times-that-go-back.md)
 
 ## Summary
 
@@ -165,12 +166,16 @@ An expiry that listed the files, or was about to, when another process did that 
       lose, as before. It happens in a table with less than 16 appends in the time that snapshots are kept, or with
       `max-snapshots` below that, and once the first commit with later rows has expired and nobody has merged.
     - Late rows in a cold partition make it due again: the count is from their commit.
-    - A row with a time far in the future makes every partition cold, as before. The count for each is from that commit
-      or from the partition's last file. If the row is removed, and a partition becomes cold later, the count is still
-      from that commit: more appends than one can do the merge, until its snapshot has expired.
+    - A row from the future counts as one of now (unreleased, #531): a partition is cold once the table has later rows
+      and that time has come by the clock. Before, one row in 100 years made every partition cold for good, and each
+      append rewrote the partition that it wrote to as a whole: in 100 appends of 200 rows, merges read 1,009,800 rows
+      instead of 149,800. The count is from the first commit after that time, or from the one with the later rows if
+      that came last. The first is known as long as a commit from before that time is listed. `timelake.newest-time`
+      stays as it is in the rows: with the time of the commits, it tells when both had come.
+    - A process with a clock that is behind finds a partition cold later, and leaves it to another one until then.
     - A table without a time column has no cold partitions, and its snapshots have no such time.
-  - The 10 minutes are by the times of the commits. After a commit by a clock that is ahead, the next ones get the same
-    time until the others have caught up. Until then, only the count of appends goes on.
+  - The 10 minutes are by the times of the commits. After a commit by a clock that is ahead, the next ones get
+    times just after it until the others have caught up. Until then, only the count of appends goes on.
   - Only appends that do maintenance count. Their snapshot says so (`timelake.maintains`): `all`, or `files` for the
     shared writer, which leaves rollups to the engine. Appends of 0.7.0 don't say it. They do all that is due, as before,
     and nobody waits for them.
@@ -192,11 +197,7 @@ An expiry that listed the files, or was about to, when another process did that 
     their appends.
   - `Table::maintain_after` runs the maintenance of appends made with `AppendOptions::maintain_later`, for a program that
     has something else to do between the two, such as an answer to a sender.
-  - Considered: a lease, an object that the process that does the maintenance creates and removes. It would cost each
-    append requests, and one that a dead process left has to run out.
-  - Considered: the first append after a commit whose number is a multiple of 8. It needs nothing in the summaries, but
-    then a table has 24 small files where one writer has 8, and a writer without maintenance takes a turn that nobody
-    does.
+  - Other ways to choose it: [decision 16](decisions/0016-maintenance-in-turns.md).
 - **How many small files there can be,** in a model of a table (`crates/timelake-format/tests/turns_model.rs`):
   random histories, the same in each run, of writers that append to one partition without a pause. An append takes one
   step, a merge two or four, and any of a merge's steps can fail or be the last of its process. The test fails if a table
@@ -269,7 +270,6 @@ An expiry that listed the files, or was about to, when another process did that 
 - [#18](https://github.com/polythings/timelake/issues/18) Maintenance: --shard i/n so concurrent runs don't repeat work
 - [#50](https://github.com/polythings/timelake/issues/50) Maintenance: delete orphan files
 - [#271](https://github.com/polythings/timelake/issues/271) Maintenance: expiry pages through all waiting lists of expired files
-- [#563](https://github.com/polythings/timelake/issues/563) Commits: appends that wait in the queue could go into one commit
 
 ## History
 
@@ -294,4 +294,7 @@ An expiry that listed the files, or was about to, when another process did that 
 - 2026-12-24: one append does the maintenance that several find due (#443).
 - 2026-12-25: an append's snapshot says how late its rows go. A cold partition was not taken over while others appended to
   the newest one: the merges there hid since when it was cold (#443).
+- 2026-12-25: a row from the future makes no partition cold before its time has come (#531).
 - 2026-12-25: the report counts the rows that retention dropped, and a load says so (#477).
+- 2026-12-26: `maintain` first repairs a table that other engines refuse because its times go back
+  ([spec 2](0002-commits.md), #744).

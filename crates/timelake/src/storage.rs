@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -42,6 +43,7 @@ use url::Url;
 
 pub use crate::block_cache::CacheStats;
 use crate::block_cache::{CacheConfig, Cached, CachedStore};
+use crate::contract::parse_duration;
 use crate::error::{Error, Result};
 use crate::rate_limit::RequestRate;
 pub use crate::requests::RequestStats;
@@ -70,14 +72,24 @@ pub struct Storage {
     warm_connections: usize,
     /// How a cold table load finds the newest version.
     version_lookup: VersionLookup,
+    /// The time between two writes of the same object.
+    overwrite_interval: Duration,
     /// The block cache under `store`, if on.
     cache: Option<Arc<CachedStore>>,
     /// The requests sent to the store.
     requests: Arc<Requests>,
     /// How much table metadata a lake on this store keeps in memory.
     metadata_cache_bytes: u64,
-    /// Whether the commits of a lake on this store wait in a queue.
-    commit_queue: bool,
+    /// How the commits of a lake on this store wait for each other.
+    commit_queue: CommitQueue,
+    /// Whether a commit returns before its version hint and head are written.
+    background_writes: bool,
+    /// About how many rows one step of a refresh reads, `None` for all at once.
+    refresh_rows: Option<u64>,
+    /// How many bytes of memory the queries of a refresh may take.
+    refresh_memory: Option<u64>,
+    /// Whether writers ask a catalog to wait, and a catalog does.
+    commit_requests: bool,
     /// Whether conditional writes need no test: one passed, the option is `off`, or the files are on the local disk.
     /// Clones share it.
     conditional_writes_trusted: Arc<AtomicBool>,
@@ -166,10 +178,41 @@ pub(crate) struct Listed {
     pub last_modified: DateTime<Utc>,
 }
 
-/// Storage option choosing whether the commits that a lake makes to the same table at the same time wait in a
-/// queue (spec 2): `on` (the default) or `off`. With `off`, they race as those of several processes do: one of them is
-/// committed, and the others try again.
+/// Storage option choosing how the commits that a lake makes to the same table at the same time wait for each other
+/// (spec 2):
+///
+/// - `on` (the default): in a queue, and the appends that wait there one behind the other go into one commit.
+/// - `one-by-one`: in a queue, and each is a commit of its own.
+/// - `off`: they don't. They race as those of several processes do: one is committed, and the others try again.
 pub const COMMIT_QUEUE_OPTION: &str = "timelake_commit_queue";
+
+/// The values of [`COMMIT_QUEUE_OPTION`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CommitQueue {
+    #[default]
+    On,
+    OneByOne,
+    Off,
+}
+
+/// Storage option choosing whether a commit leaves the version hint and the table's head to the background (spec 2):
+/// `on` (the default) or `off`. With `off`, it returns after they are written, for hosts that stop a process as soon as
+/// it has answered, as AWS Lambda does.
+pub const BACKGROUND_WRITES_OPTION: &str = "timelake_background_writes";
+
+/// Storage option choosing whether a writer that lost a version of a table to a REST catalog asks it to wait (spec 2),
+/// and whether a catalog does so: `on` (the default) or `off`.
+pub const COMMIT_REQUESTS_OPTION: &str = "timelake_commit_requests";
+
+/// Storage option: about how many rows of the raw table one step of a rollup's refresh reads (default 50,000,000),
+/// one bucket at least (spec 27). Each step is a commit, and a refresh that was stopped goes on after the last one. Fewer
+/// rows save more often, with more commits and files. With `0`, a refresh is one commit.
+pub const REFRESH_ROWS_OPTION: &str = "timelake_refresh_rows";
+
+/// Storage option: how many bytes of memory the queries of one refresh may take (default `0`: no limit). Each
+/// reads less time to fit, and what still doesn't is written to the disk. `REFRESH ROLLUP` in a session with a `memory-limit`
+/// goes by that.
+pub const REFRESH_MEMORY_BYTES_OPTION: &str = "timelake_refresh_memory_bytes";
 
 /// Storage option mapping a warehouse URL onto a local directory (see [`Storage::open`]).
 pub const LOCAL_ROOT_OPTION: &str = "timelake_local_root";
@@ -195,12 +238,26 @@ pub const LIST_PREFIX_OPTION: &str = "timelake_list_prefix";
 /// about 20 ms on cold scans and nothing on point queries.
 pub const WARM_CONNECTIONS_OPTION: &str = "timelake_warm_connections";
 
+/// Storage option: how many reads of data a lake may have open at the same time (default 64; 0: no limit): requests for a
+/// range of a data file, footers included, until the last byte is there. Reads of metadata and writes aren't held back.
+///
+/// Each open read has a connection of its own, and a new one looks up the store's name. A network interface on AWS may
+/// send 1,024 packets a second to the resolver. A query with some hundred new connections went past that, lost packets,
+/// and waited five seconds for its second try (spec 22).
+pub const OPEN_READS_OPTION: &str = "timelake_open_reads";
+
 /// Storage option limiting how many requests a second go to the store (spec 22): `adaptive` (the default), `off`, or a
 /// number. `adaptive` sets no limit until the store answers a request with 429 or 503, which ask for fewer: then half
 /// the rate they went at, raised by 5% of that rate each second without another such answer, and lifted at twice that
 /// rate. A number is a cap that always holds, lowered and raised in the same way. Requests for a table's metadata go
 /// before those for its data. With `off`, each throttled request is only retried after a delay.
 pub const REQUEST_RATE_OPTION: &str = "timelake_request_rate";
+
+/// Storage option setting how long to wait between two writes of the same object, for the two that every commit
+/// overwrites, a table's version hint and its head: a duration such as `1s`. A newer state replaces one that waits.
+/// Cloudflare R2 and Google Cloud Storage take about one write a second to the same object, and answer more with 429,
+/// so it is `1s` for them (R2 by its endpoint), and `0s` for others.
+pub const OVERWRITE_INTERVAL_OPTION: &str = "timelake_overwrite_interval";
 
 /// Storage option choosing the block cache (spec 22): `off`, `memory` (the default for object
 /// stores and HTTPS) or `disk` (memory and a directory shared by every process on the machine).
@@ -229,6 +286,8 @@ pub const METADATA_CACHE_BYTES_OPTION: &str = "timelake_metadata_cache_bytes";
 /// the same version and one loses its rows.
 pub const CONDITIONAL_WRITE_CHECK_OPTION: &str = "timelake_conditional_write_check";
 
+const DEFAULT_OPEN_READS: usize = 64;
+const DEFAULT_REFRESH_ROWS: u64 = 50_000_000;
 const DEFAULT_CACHE_MEMORY_BYTES: u64 = 256 << 20;
 const DEFAULT_CACHE_DISK_BYTES: u64 = 4 << 30;
 const DEFAULT_CACHE_BLOCK_BYTES: u64 = 1 << 20;
@@ -360,10 +419,26 @@ fn take_switch(options: &mut HashMap<String, String>, key: &str) -> Result<Optio
     options.remove(key).map(read).transpose()
 }
 
+/// Removes [`COMMIT_QUEUE_OPTION`] from `options`.
+fn take_commit_queue(options: &mut HashMap<String, String>) -> Result<CommitQueue> {
+    let Some(value) = options.remove(COMMIT_QUEUE_OPTION) else { return Ok(CommitQueue::default()) };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "on" => Ok(CommitQueue::On),
+        "one-by-one" => Ok(CommitQueue::OneByOne),
+        "off" => Ok(CommitQueue::Off),
+        _ => Err(Error::config(format!("{COMMIT_QUEUE_OPTION} must be on, one-by-one, or off, got {value:?}"))),
+    }
+}
+
 /// Removes option `key`, a number of bytes, from `options`.
 fn take_bytes(options: &mut HashMap<String, String>, key: &str, default: u64) -> Result<u64> {
+    take_number(options, key, "bytes", default)
+}
+
+/// Removes option `key`, a number of `what`, from `options`.
+fn take_number(options: &mut HashMap<String, String>, key: &str, what: &str, default: u64) -> Result<u64> {
     options.remove(key).map_or(Ok(default), |v| {
-        v.trim().parse().map_err(|_| Error::config(format!("{key} must be a number of bytes, got {v:?}")))
+        v.trim().parse().map_err(|_| Error::config(format!("{key} must be a number of {what}, got {v:?}")))
     })
 }
 
@@ -388,10 +463,9 @@ impl Backend {
         base: &str,
         options: &HashMap<String, String>,
         http: impl HttpConnector,
-        rate: RequestRate,
+        requests: Arc<Requests>,
     ) -> Result<Self> {
         let bucket = url.host_str().unwrap_or_default();
-        let requests = Arc::new(Requests::new(rate));
         let counting = RequestConnector::new(http, requests.clone());
         let plain = |store: Arc<dyn ObjectStore>| Self {
             store,
@@ -533,8 +607,21 @@ impl Storage {
     /// [`CONDITIONAL_WRITE_CHECK_OPTION`]).
     pub fn open(url: &Url, mut options: HashMap<String, String>) -> Result<Self> {
         let metadata_cache_bytes = take_bytes(&mut options, METADATA_CACHE_BYTES_OPTION, DEFAULT_METADATA_CACHE_BYTES)?;
-        let commit_queue = take_switch(&mut options, COMMIT_QUEUE_OPTION)?.unwrap_or(true);
-        Ok(Self { metadata_cache_bytes, commit_queue, ..Self::open_store(url, options, ReqwestConnector::default())? })
+        let commit_queue = take_commit_queue(&mut options)?;
+        let background_writes = take_switch(&mut options, BACKGROUND_WRITES_OPTION)?.unwrap_or(true);
+        let refresh_rows = take_number(&mut options, REFRESH_ROWS_OPTION, "rows", DEFAULT_REFRESH_ROWS)?;
+        let refresh_memory = take_bytes(&mut options, REFRESH_MEMORY_BYTES_OPTION, 0)?;
+        let commit_requests = take_switch(&mut options, COMMIT_REQUESTS_OPTION)?.unwrap_or(true);
+        let store = Self::open_store(url, options, ReqwestConnector::default())?;
+        Ok(Self {
+            metadata_cache_bytes,
+            commit_queue,
+            background_writes,
+            refresh_rows: Some(refresh_rows).filter(|rows| *rows > 0),
+            refresh_memory: Some(refresh_memory).filter(|bytes| *bytes > 0),
+            commit_requests,
+            ..store
+        })
     }
 
     pub(crate) fn open_store(
@@ -555,7 +642,7 @@ impl Storage {
             return Ok(storage);
         }
         let Backend { store, once, lister, endpoint, requests } =
-            Backend::open(url, &base, &options, http, read.request_rate)?;
+            Backend::open(url, &base, &options, http, Arc::new(Requests::new(read.request_rate, read.open_reads)))?;
         let listable = !matches!(scheme, "http" | "https");
         let endpoint = endpoint.or_else(|| options.get("endpoint").cloned());
         let (store, cached) = with_cache(store, &base, endpoint.as_deref(), cache);
@@ -567,6 +654,7 @@ impl Storage {
         storage.list_prefix = read.list_prefix(listings)?;
         storage.check = read.freshness_check(listings, storage.list_prefix)?;
         storage.version_lookup = read.version_lookup;
+        storage.overwrite_interval = read.overwrite_interval(scheme, endpoint.as_deref());
         storage.lister = lister;
         storage.disk = (scheme == "file").then(|| Arc::new(LocalFileSystem::new()));
         if conditional_writes == Some(false) || !storage.is_remote() {
@@ -592,10 +680,15 @@ impl Storage {
             check: FreshnessCheck::Head,
             warm_connections: 0,
             version_lookup: VersionLookup::List,
+            overwrite_interval: Duration::ZERO,
             cache: None,
             requests: Arc::default(),
             metadata_cache_bytes: DEFAULT_METADATA_CACHE_BYTES,
-            commit_queue: true,
+            commit_queue: CommitQueue::default(),
+            background_writes: true,
+            refresh_rows: Some(DEFAULT_REFRESH_ROWS),
+            refresh_memory: None,
+            commit_requests: true,
             conditional_writes_trusted: Arc::default(),
             upload_buffer: UPLOAD_BUFFER,
         })
@@ -606,14 +699,39 @@ impl Storage {
         self.cache.as_ref().map(|c| c.stats())
     }
 
+    /// How long to wait between two writes of the same object (see [`OVERWRITE_INTERVAL_OPTION`]).
+    pub(crate) fn overwrite_interval(&self) -> Duration {
+        self.overwrite_interval
+    }
+
     /// How much table metadata a lake on this store keeps (see [`METADATA_CACHE_BYTES_OPTION`]).
     pub(crate) fn metadata_cache_bytes(&self) -> u64 {
         self.metadata_cache_bytes
     }
 
-    /// Whether the commits of a lake on this store wait in a queue (see [`COMMIT_QUEUE_OPTION`]).
-    pub(crate) fn commit_queue(&self) -> bool {
+    /// How the commits of a lake on this store wait for each other (see [`COMMIT_QUEUE_OPTION`]).
+    pub(crate) fn commit_queue(&self) -> CommitQueue {
         self.commit_queue
+    }
+
+    /// Whether a commit returns before its version hint and head are written (see [`BACKGROUND_WRITES_OPTION`]).
+    pub(crate) fn background_writes(&self) -> bool {
+        self.background_writes
+    }
+
+    /// Whether a writer asks a catalog to wait, and a catalog waits (see [`COMMIT_REQUESTS_OPTION`]).
+    pub(crate) fn commit_requests(&self) -> bool {
+        self.commit_requests
+    }
+
+    /// About how many rows of the raw table one step of a refresh reads (see [`REFRESH_ROWS_OPTION`]). `None` for all.
+    pub(crate) fn refresh_rows(&self) -> Option<u64> {
+        self.refresh_rows
+    }
+
+    /// How many bytes of memory the queries of a refresh may take (see [`REFRESH_MEMORY_BYTES_OPTION`]).
+    pub(crate) fn refresh_memory(&self) -> Option<u64> {
+        self.refresh_memory
     }
 
     /// The requests sent to the store since it was opened, by any query, append or maintenance: retries included, and
@@ -628,6 +746,12 @@ impl Storage {
         Self::new(store, base.to_string(), true).unwrap()
     }
 
+    /// This store as one that takes a write of the same object only once in this time.
+    #[cfg(test)]
+    pub(crate) fn with_overwrite_interval(self, overwrite_interval: Duration) -> Self {
+        Self { overwrite_interval, ..self }
+    }
+
     /// This store as one across a network, whose client repeats requests, but not those that are sent once.
     #[cfg(test)]
     pub(crate) fn into_remote(mut self) -> Self {
@@ -636,10 +760,38 @@ impl Storage {
         self
     }
 
-    /// This store as `timelake_commit_queue=off` would open it.
+    /// This store as `timelake_commit_queue=<queue>` would open it.
     #[cfg(test)]
-    pub(crate) fn without_commit_queue(mut self) -> Self {
-        self.commit_queue = false;
+    pub(crate) fn queue_commits(mut self, queue: CommitQueue) -> Self {
+        self.commit_queue = queue;
+        self
+    }
+
+    /// This store as `timelake_refresh_rows=<rows>` would open it.
+    #[cfg(test)]
+    pub(crate) fn refresh_in(mut self, rows: u64) -> Self {
+        self.refresh_rows = Some(rows).filter(|rows| *rows > 0);
+        self
+    }
+
+    /// This store as `timelake_refresh_memory_bytes=<bytes>` would open it.
+    #[cfg(test)]
+    pub(crate) fn refresh_within(mut self, bytes: u64) -> Self {
+        self.refresh_memory = Some(bytes);
+        self
+    }
+
+    /// This store as `timelake_background_writes=off` would open it.
+    #[cfg(test)]
+    pub(crate) fn without_background_writes(mut self) -> Self {
+        self.background_writes = false;
+        self
+    }
+
+    /// This store as `timelake_commit_requests=off` would open it.
+    #[cfg(test)]
+    pub(crate) fn without_commit_requests(mut self) -> Self {
+        self.commit_requests = false;
         self
     }
 
@@ -1471,25 +1623,42 @@ struct ReadOptions {
     list_prefix: Option<ListPrefix>,
     /// Connections to open ahead of a cold load.
     warm_connections: usize,
+    /// Reads of data that may be open at the same time; 0 for no limit.
+    open_reads: usize,
     request_rate: RequestRate,
+    overwrite_interval: Option<Duration>,
 }
 
 impl ReadOptions {
     /// The reader's options among `options`, which loses them.
     fn take(options: &mut HashMap<String, String>) -> Result<Self> {
-        let warm_connections = match options.remove(WARM_CONNECTIONS_OPTION) {
-            Some(n) => n.trim().parse().map_err(|_| {
-                Error::config(format!("{WARM_CONNECTIONS_OPTION} must be a non-negative integer, got {n:?}"))
-            })?,
-            None => 0,
+        let mut take_number = |option: &str, default: usize| match options.remove(option) {
+            Some(n) => n
+                .trim()
+                .parse()
+                .map_err(|_| Error::config(format!("{option} must be a non-negative integer, got {n:?}"))),
+            None => Ok(default),
         };
+        let warm_connections = take_number(WARM_CONNECTIONS_OPTION, 0)?;
+        let open_reads = take_number(OPEN_READS_OPTION, DEFAULT_OPEN_READS)?;
         Ok(Self {
             freshness_check: take_option(options, FRESHNESS_CHECK_OPTION)?,
             version_lookup: take_option(options, VERSION_LOOKUP_OPTION)?.unwrap_or(VersionLookup::List),
             list_prefix: take_option(options, LIST_PREFIX_OPTION)?,
             warm_connections,
+            open_reads,
             request_rate: take_option(options, REQUEST_RATE_OPTION)?.unwrap_or_default(),
+            overwrite_interval: options
+                .remove(OVERWRITE_INTERVAL_OPTION)
+                .map(|s| parse_duration(&s).map_err(|e| Error::config(format!("{OVERWRITE_INTERVAL_OPTION}: {e}"))))
+                .transpose()?,
         })
+    }
+
+    /// The time between two writes of the same object in a store of `scheme` at `endpoint`.
+    fn overwrite_interval(&self, scheme: &str, endpoint: Option<&str>) -> Duration {
+        let one_a_second = scheme == "gs" || endpoint.is_some_and(|e| e.contains(".r2.cloudflarestorage.com"));
+        self.overwrite_interval.unwrap_or(if one_a_second { Duration::from_secs(1) } else { Duration::ZERO })
     }
 
     /// The prefix of listings in a store with these `listings` (`None`: it doesn't list by key prefix).
@@ -1597,7 +1766,6 @@ mod tests {
     use crate::testing::commits::{append, devices, expire, expiring, table_with};
     use crate::testing::{FaultyStore, Op, T0, answer, batch, opts, reopen_directory_bucket, schema};
     use crate::warehouse::Warehouse;
-    use std::time::Duration;
 
     /// Larger than `BufWriter`'s buffer, so the file is uploaded in parts.
     const LARGE: usize = 11 << 20;
@@ -1851,15 +2019,32 @@ mod tests {
     }
 
     #[test]
-    fn commits_wait_in_a_queue_unless_told() {
+    fn appends_that_wait_go_into_one_commit_unless_told() {
         let queue = |value: Option<&str>| {
             let options = value.map(|value| (COMMIT_QUEUE_OPTION.to_string(), value.to_string())).into_iter().collect();
             Storage::open(&Url::parse("memory://").unwrap(), options)
                 .map(|s| s.commit_queue())
                 .map_err(|e| e.to_string())
         };
-        assert_eq!([queue(None), queue(Some("on")), queue(Some(" Off "))], [Ok(true), Ok(true), Ok(false)]);
-        assert_eq!(queue(Some("1")), Err("timelake_commit_queue must be on or off, got \"1\"".to_string()));
+        assert_eq!([queue(None), queue(Some("on"))], [Ok(CommitQueue::On), Ok(CommitQueue::On)]);
+        assert_eq!(queue(Some("one-by-one")), Ok(CommitQueue::OneByOne));
+        assert_eq!(queue(Some(" Off ")), Ok(CommitQueue::Off));
+        let error = "timelake_commit_queue must be on, one-by-one, or off, got \"1\"";
+        assert_eq!(queue(Some("1")), Err(error.to_string()));
+    }
+
+    #[test]
+    fn catalogs_are_asked_to_wait_unless_told() {
+        let requests = |value: Option<&str>| {
+            let options =
+                value.map(|value| (COMMIT_REQUESTS_OPTION.to_string(), value.to_string())).into_iter().collect();
+            Storage::open(&Url::parse("memory://").unwrap(), options)
+                .map(|s| s.commit_requests())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!([requests(None), requests(Some("on")), requests(Some("off"))], [Ok(true), Ok(true), Ok(false)]);
+        let error = "timelake_commit_requests must be on or off, got \"1\"";
+        assert_eq!(requests(Some("1")), Err(error.to_string()));
     }
 
     /// The options of an S3, a GCS, and an Azure store whose URL names another bucket than they do.
@@ -1881,14 +2066,9 @@ mod tests {
     #[tokio::test]
     async fn requests_are_counted_for_a_bucket_from_the_options() {
         for (url, options) in stores() {
-            let backend = Backend::open(
-                &Url::parse(url).unwrap(),
-                url,
-                &options,
-                server_with_credentials(),
-                RequestRate::default(),
-            )
-            .unwrap();
+            let backend =
+                Backend::open(&Url::parse(url).unwrap(), url, &options, server_with_credentials(), Arc::default())
+                    .unwrap();
             backend.store.get(&Path::from("a.parquet")).await.unwrap();
             assert_eq!(backend.requests.stats().get, 1, "{url}");
         }
@@ -1976,6 +2156,28 @@ mod tests {
         assert_eq!(seen.iter().filter(|request| request.contains("?session")).count(), 1, "{seen:?}");
         let stats = storage.request_stats();
         assert_eq!((stats.get, stats.put, stats.bytes_read), (0, 1, 0), "{seen:?}");
+    }
+
+    /// #469: the stores that take one write a second to the same object.
+    #[tokio::test]
+    async fn the_overwrite_interval_goes_by_the_store() {
+        let r2 = ("aws_endpoint", "https://account.r2.cloudflarestorage.com");
+        let interval = |millis: &'static str| (OVERWRITE_INTERVAL_OPTION, millis);
+        for (url, options, seconds) in [
+            ("s3://lake", vec![], 0),
+            ("s3://lake", vec![r2], 1),
+            ("s3://lake", vec![r2, interval("0s")], 0),
+            ("s3://lake", vec![interval("5s")], 5),
+            ("gs://lake", vec![], 1),
+            ("memory://lake", vec![], 0),
+        ] {
+            let opened = options.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            let storage = Storage::open_store(&Url::parse(url).unwrap(), opened, server_with_credentials()).unwrap();
+            assert_eq!(storage.overwrite_interval(), Duration::from_secs(seconds), "{url} {options:?}");
+        }
+        let wrong = HashMap::from([(OVERWRITE_INTERVAL_OPTION.to_string(), "soon".to_string())]);
+        let error = Storage::open(&Url::parse("s3://lake").unwrap(), wrong).unwrap_err().to_string();
+        assert!(error.contains(OVERWRITE_INTERVAL_OPTION), "{error}");
     }
 
     /// What a listing of a table's versions and a look for the next one ask an S3 store for.
@@ -2262,6 +2464,16 @@ mod tests {
         let fast = Storage::open(&Url::parse("s3://b").unwrap(), HashMap::from([("aws_region".into(), "x".into())]));
         let fast = fast.unwrap();
         assert_eq!((fast.warm_connections, fast.version_lookup), (0, VersionLookup::List));
+
+        let open_reads = |n: Option<&str>| {
+            let mut options = n.map(|n| (OPEN_READS_OPTION.to_string(), n.to_string())).into_iter().collect();
+            ReadOptions::take(&mut options).map(|read| read.open_reads)
+        };
+        assert_eq!((open_reads(None).unwrap(), open_reads(Some("3")).unwrap()), (64, 3));
+        assert_eq!(
+            open_reads(Some("-1")).unwrap_err().to_string(),
+            "timelake_open_reads must be a non-negative integer, got \"-1\""
+        );
         let lookup = HashMap::from([(VERSION_LOOKUP_OPTION.to_string(), "sometimes".to_string())]);
         let err = Storage::open(&Url::parse("memory://").unwrap(), lookup).unwrap_err().to_string();
         assert_eq!(err, "timelake_version_lookup must be list or hint, got \"sometimes\"");

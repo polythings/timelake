@@ -27,21 +27,23 @@ use datafusion::logical_expr::{
 };
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 use datafusion::prelude::{cast, coalesce, ident, lit};
-use timelake_format::rollup::FunctionFamily;
+use timelake_format::rollup::{FunctionFamily, Weight};
 
 use super::PLANNING_REUSE;
-use super::gaps;
+use super::among::changes_of;
 use super::outside::outside;
 use super::provider::{Kind, TimelakeProvider, scan_under};
-use super::rollup::{aggregate_of, bucket_width, is_time, unalias};
+use super::rollup::{aggregate_of, bucket_width, casts_in_place, is_time, unalias};
 use super::settings::{READ_DEDUP, ROLLUP_ROUTING, VERSION_CHECK_INTERVAL};
 use super::signal::{Method, Output, state_type, udaf};
 use super::time;
+use super::{distribution, gaps};
 use crate::TableName;
 use crate::lake::Lake;
-use crate::ranges::{FAR, Ranges, ceil, complement, floor, merge, subtract};
+use crate::ranges::{FAR, Ranges, both, ceil, complement, floor, merge, subtract};
 use crate::rollup::{
-    Definition, Reflects, RollupFunction, changed, cut_buckets, field_ids, in_history, layout, partitions,
+    Definition, Reflects, RollupFunction, changed, cut_buckets, layout, no_bucket_yet, partitions, problem, rows_until,
+    segments, since_refresh,
 };
 use crate::table::{LiveEntry, Table};
 
@@ -50,6 +52,8 @@ use crate::table::{LiveEntry, Table};
 pub(super) struct Routes {
     version: u64,
     rollups: Vec<Candidate>,
+    /// The rollups that answer no query for now, and why.
+    pub(super) unused: Vec<(TableName, String)>,
 }
 
 #[derive(Debug)]
@@ -74,22 +78,35 @@ const SIGNAL_STATE_ROWS: u64 = 32;
 /// The same for the smaller gap runs and `m4` points, which cost a few readings each: a month's
 /// gaps from the 1-minute rollup 0.24 s against 1.2 s.
 const STATE_ROWS: u64 = 4;
+/// The same for distributions.
+const DISTRIBUTION_ROWS: u64 = 64;
 
 /// Routes by raw table, shared by a session and its optimizer rule.
 pub(super) type RouteMap = Arc<RwLock<HashMap<TableName, Arc<Routes>>>>;
 
 /// Works out the routes of raw table `name` for the next query with session `options`, or forgets
 /// them when it has no rollups to route to. The table version is confirmed current first, so the
-/// rule only routes a version that won't be replaced while it is scanned. Rollup `except` is left
-/// out (the one being refreshed).
-pub(super) async fn prepare(
-    lake: &Lake,
-    name: &TableName,
-    options: &ConfigOptions,
-    routes: &RouteMap,
-    except: Option<&TableName>,
-) {
-    let prepared = routes_for(lake, name, options, except).await;
+/// rule only routes a version that won't be replaced while it is scanned.
+pub(super) async fn prepare(lake: &Lake, name: &TableName, options: &ConfigOptions, routes: &RouteMap) {
+    let prepared = async {
+        let raw = lake.table_recent(name, VERSION_CHECK_INTERVAL.session(options), PLANNING_REUSE).await.ok()?;
+        // Before the check, which can cost a request.
+        if !has_routes(&raw, options) {
+            return None;
+        }
+        let raw = if raw.is_stale().await.ok()? { lake.load(name).await.ok()? } else { raw };
+        routes_of(&raw, options, None).await
+    };
+    keep(name, prepared.await, routes);
+}
+
+/// Works out the routes for a refresh of `rollup`, which reads this version of `raw`, whatever has been committed since:
+/// a narrower rollup that was refreshed from it has all of its rows.
+pub(super) async fn prepare_refresh(raw: &Table, rollup: &TableName, options: &ConfigOptions, routes: &RouteMap) {
+    keep(raw.name(), routes_of(raw, options, Some(rollup)).await, routes);
+}
+
+fn keep(name: &TableName, prepared: Option<Routes>, routes: &RouteMap) {
     let mut map = routes.write().unwrap_or_else(PoisonError::into_inner);
     match prepared {
         Some(r) => map.insert(name.clone(), Arc::new(r)),
@@ -97,49 +114,78 @@ pub(super) async fn prepare(
     };
 }
 
-async fn routes_for(
-    lake: &Lake,
-    name: &TableName,
-    options: &ConfigOptions,
-    except: Option<&TableName>,
-) -> Option<Routes> {
-    let interval = VERSION_CHECK_INTERVAL.session(options);
-    let mut raw = lake.table_recent(name, interval, PLANNING_REUSE).await.ok()?;
-    if raw.contract().rollups.is_empty() || !routable(&raw, options) {
+/// The times that rollup `name` of `raw` has right by its `routes`, in whole buckets of `width`.
+pub(super) fn right_of(routes: &RouteMap, raw: &TableName, name: &TableName, width: i64) -> Option<Ranges> {
+    let routes = routes.read().unwrap_or_else(PoisonError::into_inner).get(raw).cloned()?;
+    let clean = &routes.rollups.iter().find(|c| c.rollup.name() == name)?.clean;
+    Some(clean.iter().map(|r| ceil(r.start, width)..floor(r.end, width)).filter(|r| !r.is_empty()).collect())
+}
+
+fn has_routes(raw: &Table, options: &ConfigOptions) -> bool {
+    !raw.contract().rollups.is_empty() && routable(raw, options)
+}
+
+/// The routes of this version of `raw`, without rollup `except` (the one being refreshed).
+async fn routes_of(raw: &Table, options: &ConfigOptions, except: Option<&TableName>) -> Option<Routes> {
+    if !has_routes(raw, options) {
         return None;
     }
-    if raw.is_stale().await.ok()? {
-        raw = lake.load(name).await.ok()?;
-    }
+    let (lake, interval) = (raw.lake(), VERSION_CHECK_INTERVAL.session(options));
     let files = raw.files().await.ok()?;
-    let (raw, files) = (&raw, files.as_slice());
+    let files = files.as_slice();
     let names = raw.contract().rollups.iter().filter_map(|n| n.parse::<TableName>().ok());
     let candidates = names
         .filter(|n| Some(n) != except)
         .map(|rollup| async move { candidate(lake, raw, files, &rollup, interval).await });
-    let mut rollups: Vec<Candidate> = futures::future::join_all(candidates).await.into_iter().flatten().collect();
+    let (mut rollups, mut unused) = (vec![], vec![]);
+    for candidate in futures::future::join_all(candidates).await.into_iter().flatten() {
+        match candidate {
+            Ok(candidate) => rollups.push(candidate),
+            Err(problem) => unused.push(problem),
+        }
+    }
+    if except.is_some() {
+        // A rollup keeps what it takes from another one. So that one can't have rows from before the record of changes,
+        // which its own next refresh looks for.
+        rollups.retain(|c| !since_refresh(raw, &c.rollup).unrecorded);
+    }
     // The widest first: fewer rows to read and merge for the queries it answers.
     rollups.sort_by_key(|c| std::cmp::Reverse(c.def.width));
-    (!rollups.is_empty()).then_some(Routes { version: raw.version(), rollups })
+    (!rollups.is_empty() || !unused.is_empty()).then_some(Routes { version: raw.version(), rollups, unused })
 }
 
 /// Rollup `name` of `raw` (whose live files are `files`) as a candidate for its queries: what it
-/// has right of this version of `raw`. `None` if it isn't a rollup of `raw` or reflects a version
-/// `raw` went back from.
+/// has right of this version of `raw`. `None` if it isn't a rollup of `raw` or has nothing yet, and an error with
+/// the [`problem`] if none of it can be used.
 async fn candidate(
     lake: &Lake,
     raw: &Table,
     files: &[LiveEntry],
     name: &TableName,
     interval: Option<Duration>,
-) -> Option<Candidate> {
+) -> Option<Result<Candidate, (TableName, String)>> {
     let rollup = lake.table_recent(name, interval, PLANNING_REUSE).await.ok()?;
-    let def = Definition::of(&rollup).ok()?;
-    let reflects = Reflects::of(&rollup)?;
-    if def.source != *raw.name() || !in_history(raw, &rollup) || field_ids(&def, raw, &rollup).is_err() {
+    let def = Definition::of(&rollup).ok().filter(|def| def.source == *raw.name())?;
+    if !files.is_empty()
+        && let Some(problem) = no_bucket_yet(raw, &rollup)
+    {
+        return Some(Err((name.clone(), problem)));
+    }
+    Reflects::of(&rollup)?;
+    if let Some(problem) = problem(raw, (&rollup, &def)) {
+        return Some(Err((name.clone(), problem)));
+    }
+    // It has rows that this version doesn't have yet.
+    if rows_until(&rollup) > Some(raw.metadata().last_sequence_number()) {
         return None;
     }
-    let mut dirty = changed(raw, files, reflects.sequence(), def.width)?;
+    let mut dirty = vec![];
+    for segment in segments(raw, &rollup) {
+        dirty.extend(match segment.problem {
+            Some(_) => segment.times,
+            None => both(&changed(raw, files, segment.reflects.sequence(), def.width)?, &segment.times),
+        });
+    }
     let rollup_files = rollup.files().await.ok()?;
     let (gone, missing) = differences(raw, files, &rollup, &rollup_files, def.width)?;
     dirty.extend(missing);
@@ -150,7 +196,7 @@ async fn candidate(
     let from = from.map_or(-FAR, |t| ceil(t, def.width));
     let clean = complement(&merge(dirty), from, FAR);
     let raw_rows_per_row = rows(files) / rows(&rollup_files).max(1);
-    Some(Candidate { def, rollup: rollup.without_check(), clean, gone, raw_rows_per_row })
+    Some(Ok(Candidate { def, rollup: rollup.without_check(), clean, gone, raw_rows_per_row }))
 }
 
 /// Where `raw` and `rollup` don't cover the same time, judged by their files, since an earlier release kept no record
@@ -202,7 +248,8 @@ impl OptimizerRule for RollupRewrite {
         let options = config.options();
         plan.transform_down(|node| {
             let LogicalPlan::Aggregate(a) = &node else { return Ok(Transformed::no(node)) };
-            match self.route(a, &options)? {
+            let in_place = casts_in_place(a)?;
+            match self.route(in_place.as_ref().unwrap_or(a), &options)? {
                 Some(routed) => Ok(Transformed::yes(routed)),
                 None => Ok(Transformed::no(node)),
             }
@@ -216,6 +263,7 @@ struct Query<'a> {
     time: String,
     /// The bucket width, or `None` for a query over its whole time range.
     width: Option<i64>,
+    /// The columns it groups by, and those that a filter holds to one value, which would add no groups.
     keys: HashSet<&'a str>,
     aggregates: Vec<(RollupFunction, Option<String>)>,
     /// Inclusive bounds on the time column, in microseconds.
@@ -409,6 +457,8 @@ fn partial(e: &Expr, time: &str) -> Option<(Vec<Expr>, Merge)> {
             (vec![agg::sum(x.clone()), agg::count(x.clone())], Merge::Avg)
         }
         "m4" => (vec![whole], Merge::State(Box::new(|p| super::m4::m4_udaf().call(vec![p])))),
+        "distribution" => (vec![whole], of_distributions(Weight::Rows)),
+        "time_weighted_distribution" => (vec![whole], of_distributions(Weight::Time)),
         _ => {
             if !matches!(params.args.first(), Some(Expr::Column(c)) if c.name == time) {
                 return None;
@@ -433,6 +483,11 @@ fn partial(e: &Expr, time: &str) -> Option<(Vec<Expr>, Merge)> {
     })
 }
 
+/// Merges states of distributions.
+fn of_distributions(by: Weight) -> Merge {
+    Merge::State(Box::new(move |state| distribution::udaf(by).call(vec![state])))
+}
+
 /// How a rollup answers a query.
 enum Answer {
     /// Its rows as they are: the query's buckets and keys are the rollup's. The rollup columns
@@ -452,6 +507,11 @@ impl Candidate {
         if width % self.def.width != 0 || !q.keys.is_subset(&keys) || !self.enough_rows_per_row(q) {
             return None;
         }
+        // With fewer keys, several series' rows of one bucket merge, and nothing tells whose reading came first.
+        let first_or_last = |f| matches!(f, RollupFunction::FirstValue | RollupFunction::LastValue);
+        if keys != q.keys && q.aggregates.iter().any(|&(function, _)| first_or_last(function)) {
+            return None;
+        }
         // At the rollup's own buckets and keys, each row is a query row.
         if self.def.width == width
             && keys == q.keys
@@ -467,6 +527,7 @@ impl Candidate {
     fn enough_rows_per_row(&self, q: &Query<'_>) -> bool {
         let needs = q.aggregates.iter().map(|(f, _)| match f {
             RollupFunction::Signal(..) => SIGNAL_STATE_ROWS,
+            RollupFunction::Distribution(_) => DISTRIBUTION_ROWS,
             RollupFunction::M4 | RollupFunction::Gap(..) => STATE_ROWS,
             _ => 0,
         });
@@ -499,6 +560,11 @@ impl Candidate {
         self.in_layout(&a.name, &gaps::state_type())
     }
 
+    /// The rollup column storing the distribution `function` of `column`.
+    fn distribution(&self, function: RollupFunction, column: Option<&str>) -> Option<String> {
+        self.in_layout(&self.stored(function, column)?, &distribution::state_type())
+    }
+
     /// `column`, if the rollup stores it in the layout of `state`.
     fn in_layout(&self, column: &str, state: &DataType) -> Option<String> {
         let schema = self.rollup.schema();
@@ -514,6 +580,7 @@ impl Candidate {
         match function {
             RollupFunction::Signal(Output::State, method) => self.signal_state(Output::State, method, column),
             RollupFunction::Gap(gaps::Output::State, threshold) => self.gap_state(threshold),
+            RollupFunction::Distribution(_) => self.distribution(function, column),
             RollupFunction::Signal(..) | RollupFunction::Gap(..) => None,
             plain => self.stored(plain, column),
         }
@@ -536,6 +603,9 @@ impl Candidate {
             RollupFunction::LastValue => agg::last_value(stored(function)?, by_bucket()),
             // The stored points merge into the wider bucket's.
             RollupFunction::M4 => super::m4::m4_udaf().call(vec![stored(function)?]),
+            RollupFunction::Distribution(by) => {
+                distribution::udaf(by).call(vec![ident(self.distribution(function, column.as_deref())?)])
+            }
             // A mean of means weighted by the rows each counted.
             RollupFunction::Avg => {
                 let n = self.count_of(column.as_deref()?, q)?;
@@ -600,7 +670,8 @@ fn read_query(a: &Aggregate) -> Option<Query<'_>> {
     let time = table.contract().time_column.clone()?;
     filters.extend(scan.filters.iter());
 
-    let (width, keys) = grouping(&a.group_expr, &time)?;
+    let (width, mut keys) = grouping(&a.group_expr, &time)?;
+    keys.extend(filters.iter().filter_map(|f| fixed_key(f, &table)));
     let aggregates = a.aggr_expr.iter().map(|e| aggregate_of(e, &time)).collect::<Option<Vec<_>>>()?;
     let on_key = |e: &Expr| {
         let columns = e.column_refs();
@@ -609,8 +680,27 @@ fn read_query(a: &Aggregate) -> Option<Query<'_>> {
     if !joins.iter().all(|(_, on)| on.iter().all(|(l, _)| on_key(l))) {
         return None;
     }
-    let (from, to, key_filters) = split_filters(filters, &keys, &time)?;
+    let (from, to, key_filters) = split_filters(filters, &keys, &time, width)?;
     Some(Query { table, time, width, keys, aggregates, from, to, key_filters, key_joins: joins })
+}
+
+/// The series-key column that `filter` holds to one value. Not a floating-point one, of which 0.0 and -0.0 are equal but
+/// can be two series.
+fn fixed_key<'a>(filter: &'a Expr, table: &Table) -> Option<&'a str> {
+    let (column, value) = match filter {
+        Expr::BinaryExpr(BinaryExpr { left, op: Operator::Eq, right }) => match (left.as_ref(), right.as_ref()) {
+            (Expr::Column(c), value) | (value, Expr::Column(c)) => (c, value),
+            _ => return None,
+        },
+        Expr::InList(list) if !list.negated && list.list.len() == 1 => match list.expr.as_ref() {
+            Expr::Column(c) => (c, &list.list[0]),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let is_exact = table.schema().field_with_name(&column.name).is_ok_and(|f| !f.data_type().is_floating());
+    let is_key = table.contract().series_key.contains(&column.name);
+    (matches!(value, Expr::Literal(..)) && is_exact && is_key).then_some(column.name.as_str())
 }
 
 /// What a query groups by: a bucket's width (none for the whole time range), and key columns.
@@ -631,12 +721,20 @@ fn grouping<'a>(group_expr: &'a [Expr], time: &str) -> Option<(Option<i64>, Hash
 
 /// A query's filters as inclusive bounds (µs) on the time column, and the filters on grouping
 /// columns `keys`; `None` if one is neither.
-fn split_filters<'a>(filters: Vec<&'a Expr>, keys: &HashSet<&str>, time: &str) -> Option<(i64, i64, Vec<&'a Expr>)> {
+fn split_filters<'a>(
+    filters: Vec<&'a Expr>,
+    keys: &HashSet<&str>,
+    time: &str,
+    width: Option<i64>,
+) -> Option<(i64, i64, Vec<&'a Expr>)> {
     let (mut from, mut to) = (i64::MIN, i64::MAX);
     let mut key_filters = vec![];
     for f in filters {
         let columns = f.column_refs();
-        if !columns.is_empty() && columns.iter().all(|c| keys.contains(c.name.as_str())) {
+        let of_key = |name: &str| keys.contains(name);
+        // What changed in whole buckets of the query is in whole rows of a rollup, too.
+        let of_changes = changes_of(f).is_some_and(|c| width == Some(c.width()) && c.keys().all(of_key));
+        if of_changes || !columns.is_empty() && columns.iter().all(|c| of_key(&c.name)) {
             if !key_filters.contains(&f) {
                 key_filters.push(f);
             }
@@ -842,7 +940,11 @@ fn rollup_rows(
         builder = builder.filter(outside(bucket, gone))?;
     }
     for f in &q.key_filters {
-        builder = builder.filter(unqualified((*f).clone())?)?;
+        let f = unqualified((*f).clone())?.transform(|e| match e {
+            Expr::Column(c) if c.name == q.time => Ok(Transformed::yes(ident(&candidate.def.bucket))),
+            other => Ok(Transformed::no(other)),
+        })?;
+        builder = builder.filter(f.data)?;
     }
     for (right, on) in &q.key_joins {
         // The left expressions over the rollup's columns, qualified so they can't be the right side's.

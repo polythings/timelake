@@ -1,8 +1,8 @@
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
-use arrow::array::{RecordBatch, StringArray, UInt64Array};
+use arrow::array::{ArrayRef, BooleanArray, RecordBatch, StringArray, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::tree_node::TransformedResult;
 use datafusion::common::{DFSchema, TableReference};
@@ -17,6 +17,7 @@ use super::CATALOG;
 use super::catalog::{INFORMATION_SCHEMA, LakeCatalog};
 use super::decimal_literals::decimal_literals;
 use super::depth::{self, MaxDepth};
+use super::join_keys::keeping_join_keys;
 use super::limits::{QueryLimits, SessionMemory, check_time_buckets, query_timeout, within};
 use super::map_entries::split_map_entries;
 use super::provider::{TimelakeProvider, keys_known};
@@ -24,15 +25,16 @@ use super::query_stats::{PlanCounters, QueryResult, ScanStats, Shared};
 use super::rewrite::LatestRewrite;
 use super::rollup::{definition_of, refresh_session, rollup_frame};
 use super::route::{RollupRewrite, RouteMap, prepare};
-use super::settings::{SessionSettings, VERSION_CHECK_INTERVAL};
+use super::settings::{SessionSettings, VERSION_CHECK_INTERVAL, session};
 use super::statement::{self, Options, RollupStatement, Statement, only};
+use super::true_keys::{TrueKeys, TrueKeysInFrom, relying_on_true_keys};
 use crate::error::{Error, Result};
 use crate::lake::Lake;
 use crate::lvi;
-use crate::rollup::{Definition, Refresh, RollupRefresh};
+use crate::rollup::{Definition, Limits, New, Part, Refresh};
 use crate::{Chunk, TableOptions, parse_duration, property};
 use crate::{DEFAULT_NAMESPACE, Table, TableName};
-use timelake_format::rollup::FunctionFamily;
+use timelake_format::rollup::{FunctionFamily, Weight};
 
 /// Name of the helper column of [`Session::latest`]'s fallback query.
 const ROW_NUMBER: &str = "__timelake_row_number";
@@ -89,7 +91,9 @@ impl Session {
             .with_config(config)
             .with_default_features()
             .with_analyzer_rules(depth::analyzer_rules())
-            .with_optimizer_rules(depth::optimizer_rules())
+            .with_optimizer_rules(relying_on_true_keys(keeping_join_keys(depth::optimizer_rules())))
+            .with_relation_planners(vec![Arc::new(TrueKeysInFrom)])
+            .with_physical_optimizer_rules(super::same_names::physical_optimizer_rules())
             .with_optimizer_rule(Arc::new(LatestRewrite))
             .with_optimizer_rule(Arc::new(super::newest::NewestFirst))
             // Before the rule that sorts readings: rollups answer aggregates of a scan, not of rows that are sorted.
@@ -98,6 +102,7 @@ impl Session {
             .with_optimizer_rule(Arc::new(super::shared_state::SharedState))
             .with_optimizer_rule(Arc::new(super::asof::AsofFilterPushdown))
             .with_analyzer_rule(Arc::new(super::asof::AsofRule))
+            .with_analyzer_rule(Arc::new(TrueKeys))
             .with_query_planner(Arc::new(Planner))
             .build();
         let ctx = SessionContext::new_with_state(state);
@@ -227,7 +232,32 @@ impl Session {
             plan => plan?,
         };
         self.max_depth().check_plan(&plan)?;
-        Ok(self.ctx.execute_logical_plan(plan).await?)
+        let frame = self.ctx.execute_logical_plan(plan).await?;
+        let is_explain = matches!(statement, datafusion::sql::parser::Statement::Explain(e) if !e.options.analyze);
+        if !is_explain || !statement::aggregates(statement, self.ctx.state().aggregate_functions()) {
+            return Ok(frame);
+        }
+        self.with_unused_rollups(frame, &tables).await
+    }
+
+    /// The rows of an `EXPLAIN`, and one more with the rollups of `tables` that no query uses for now, and why, by the
+    /// last [`prepare`].
+    async fn with_unused_rollups(&self, explained: DataFrame, tables: &[Table]) -> Result<DataFrame> {
+        let unused: Vec<_> = {
+            let routes = self.routes.read().unwrap_or_else(PoisonError::into_inner);
+            let of = tables.iter().filter_map(|t| routes.get(t.name()));
+            of.flat_map(|r| r.unused.iter().map(|(name, problem)| format!("{name}: {problem}"))).collect()
+        };
+        if unused.is_empty() {
+            return Ok(explained);
+        }
+        // An `EXPLAIN` has to be the whole plan, so it can't be joined with other rows before it runs.
+        let schema = Arc::new(explained.schema().as_arrow().clone());
+        let mut rows = explained.collect().await?;
+        let row: [ArrayRef; 2] = [vec!["unused_rollups".to_string()], vec![unused.join("\n")]]
+            .map(|of| Arc::new(StringArray::from(of)) as _);
+        rows.push(RecordBatch::try_new(schema, row.to_vec())?);
+        Ok(self.ctx.read_batches(rows)?)
     }
 
     /// Loads what planning `statement` needs into the lake's caches, and returns the tables it reads.
@@ -254,27 +284,32 @@ impl Session {
         // Finding a table's rollups takes another round trip.
         if statement::aggregates(statement, state.aggregate_functions()) {
             let options = state.config().options();
-            let routes = names.iter().map(|n| prepare(&self.lake, n, options, &self.routes, None));
+            let routes = names.iter().map(|n| prepare(&self.lake, n, options, &self.routes));
             futures::future::join_all(routes).await;
         }
         Ok(tables.into_iter().flatten().collect())
     }
 
     /// `CREATE`, `DROP` or `REFRESH MATERIALIZED ROLLUP`: one row with the rollup, the rows
-    /// it took, and the rows of the raw table it will never have ([`Refresh`]).
+    /// it took, the rows of the raw table it will never have, and whether it still lacks others ([`Refresh`]).
     async fn execute_rollup(&self, statement: RollupStatement) -> Result<DataFrame> {
-        let (name, Refresh { rows, skipped }) = match statement {
-            RollupStatement::Create { name, query, options, if_not_exists } => {
+        let (name, Refresh { rows, skipped, more, .. }) = match statement {
+            RollupStatement::Create { name, query, options, if_not_exists, with_data } => {
                 let name = self.table_name(&name)?;
-                match self.lake.table(&name).await {
-                    Ok(_) if if_not_exists => (name, Refresh::default()),
-                    Ok(_) => return Err(Error::AlreadyExists(name.to_string())),
-                    Err(Error::NotFound(_)) => {
-                        let rows = self.create_rollup(&name, &query, options).await?;
-                        (name, Refresh { rows, skipped: 0 })
-                    }
+                let how = (if_not_exists, with_data);
+                let done = match self.lake.table(&name).await {
+                    Ok(there) => self.create_again(&name, &query, how, &there).await?,
+                    Err(Error::NotFound(_)) => match self.create_rollup(&name, &query, (options, with_data)).await {
+                        // Another process was faster.
+                        Err(Error::AlreadyExists(_)) if if_not_exists => {
+                            let there = self.lake.load(&name).await?;
+                            self.create_again(&name, &query, how, &there).await?
+                        }
+                        done => done?,
+                    },
                     Err(e) => return Err(e),
-                }
+                };
+                (name, done)
             }
             RollupStatement::Drop { name, if_exists } => {
                 let name = self.table_name(&name)?;
@@ -287,7 +322,9 @@ impl Session {
             }
             RollupStatement::Refresh { name } => {
                 let name = self.table_name(&name)?;
-                let done = crate::rollup::refresh(&self.lake, &name, None, RollupRefresh::Always).await?;
+                let memory = self.with_options(|options| session::<u64>(options, property::MEMORY_LIMIT));
+                let limits = Limits { memory: memory.filter(|bytes| *bytes > 0), ..Limits::default() };
+                let done = crate::rollup::refresh_listed(&self.lake, &name, limits).await?;
                 (name, done)
             }
         };
@@ -295,6 +332,7 @@ impl Session {
             Field::new("rollup", DataType::Utf8, false),
             Field::new("rows", DataType::UInt64, false),
             Field::new("rows_skipped", DataType::UInt64, false),
+            Field::new("more_to_refresh", DataType::Boolean, false),
         ]));
         let batch = RecordBatch::try_new(
             schema,
@@ -302,13 +340,51 @@ impl Session {
                 Arc::new(StringArray::from(vec![name.to_string()])),
                 Arc::new(UInt64Array::from(vec![rows])),
                 Arc::new(UInt64Array::from(vec![skipped])),
+                Arc::new(BooleanArray::from(vec![more])),
             ],
         )?;
         Ok(self.ctx.read_batch(batch)?)
     }
 
-    /// Creates rollup `name` defined by `query` and computes it. Returns the rows written.
-    async fn create_rollup(&self, name: &TableName, query: &str, options: Options) -> Result<u64> {
+    /// What `CREATE` does if there is a table `there` with the name: nothing or an error, unless it is the rollup, and its
+    /// creation isn't finished.
+    async fn create_again(
+        &self,
+        name: &TableName,
+        query: &str,
+        (if_not_exists, with_data): (bool, bool),
+        there: &Table,
+    ) -> Result<Refresh> {
+        let waits_for = crate::rollup::waits_for(there).await;
+        if !if_not_exists {
+            let why = waits_for.ok().flatten().map(|why| format!(", and its creation isn't finished: {why}"));
+            return Err(Error::AlreadyExists(format!("{name}{}", why.unwrap_or_default())));
+        }
+        if waits_for?.is_none() {
+            return Ok(Refresh::default());
+        }
+        let (raw, def, _) = self.definition(name, query).await?;
+        crate::rollup::go_on(&raw, there, &def, with_data).await
+    }
+
+    /// Creates rollup `name` defined by `query`, and computes it if it is to have data.
+    async fn create_rollup(
+        &self,
+        name: &TableName,
+        query: &str,
+        (options, with_data): (Options, bool),
+    ) -> Result<Refresh> {
+        let (raw, def, order) = self.definition(name, query).await?;
+        let session = refresh_session(&raw, name, None).await?;
+        let order: Vec<&str> = order.iter().map(String::as_str).collect();
+        let frame = rollup_frame(session.context(), &raw, &def, &Part::whole(Some(0..0)))?.select_columns(&order)?;
+        let schema = frame.schema().as_arrow().clone();
+        let opts = rollup_options(&def, options)?;
+        crate::rollup::create(&raw, New { name, def: &def, schema: &schema, opts, with_data }).await
+    }
+
+    /// The raw table and the rollup `name` that `query` defines, with its columns in the query's order.
+    async fn definition(&self, name: &TableName, query: &str) -> Result<(Table, Definition, Vec<String>)> {
         // Plan the definition as written: not routed to another rollup, and each function on its own.
         let mut config = self.ctx.copied_config();
         config.options_mut().set("timelake.rollup_routing", "false")?;
@@ -318,12 +394,7 @@ impl Session {
             return Err(Error::invalid(format!("rollup {name}: AS must be followed by one SELECT")));
         };
         let plan = planner.plan_sql(select).await?.into_optimized_plan()?;
-        let (raw, def, order) = definition_of(&plan, name)?;
-        let ctx = refresh_session(&self.lake, raw.name(), name).await?;
-        let order: Vec<&str> = order.iter().map(String::as_str).collect();
-        let frame = rollup_frame(&ctx, &raw, &def, Some(&[]))?.select_columns(&order)?;
-        let schema = frame.schema().as_arrow().clone();
-        crate::rollup::create(&raw, name, &def, &schema, rollup_options(&def, options)?).await
+        definition_of(&plan, name)
     }
 
     /// A table of the lake, in the session's default namespace when `name` has none.
@@ -389,6 +460,17 @@ impl Session {
             let query = within(timeout, spent, plan).await?;
             self.memory.limited(query, spent + started.elapsed())
         }
+    }
+
+    /// This session with at most one partition per `bytes` of its memory limit.
+    pub(super) fn with_partitions_of(mut self, bytes: usize) -> Self {
+        self.memory = SessionMemory::with_partitions_of(bytes);
+        self
+    }
+
+    /// The rows of `frame`, a query of this session, computed within its memory limit.
+    pub(crate) async fn rows_of(&self, frame: DataFrame) -> Result<Vec<RecordBatch>> {
+        Ok(self.memory.limited(frame, Duration::ZERO)?.collect().await?)
     }
 
     async fn plan_latest(&self, table: TableName) -> Result<DataFrame> {
@@ -482,6 +564,12 @@ fn register_functions(ctx: &SessionContext) {
         .chain(super::rolling::window_udfs())
     {
         ctx.register_udwf(f);
+    }
+    for by in [Weight::Rows, Weight::Time] {
+        ctx.register_udaf(super::distribution::udaf(by));
+    }
+    for f in super::distribution::readers() {
+        ctx.register_udf(f);
     }
     register_family(ctx, super::signal::udaf);
     register_family(ctx, super::gaps::udaf);

@@ -5,6 +5,7 @@
 //!
 //! ```text
 //! <warehouse>/timelake-tables.json                                  table index, for stores that can't list
+//! <warehouse>/_timelake/                                            what isn't a table's (see below)
 //! <warehouse>/<namespace>/<table>/metadata/v<N>.metadata.json       the commit point, written if absent
 //! <warehouse>/<namespace>/<table>/metadata/version-hint.text        "<N>", best effort
 //! <warehouse>/<namespace>/<table>/metadata/timelake-head            version N for readers (spec 7)
@@ -15,6 +16,9 @@
 //! <warehouse>/<namespace>/<table>/metadata/batch-ids-<uuid>.parquet the batch ids of an append, or of expired snapshots
 //! <warehouse>/<namespace>/<table>/data/<time>_<chunk>=<label>/<uuid>.parquet
 //! ```
+//!
+//! Namespaces that begin with `_` are Timelake's own: no table can be in one, and nobody lists them. `_timelake/` has what
+//! outlives a table or belongs to none, such as the rule sets of a pipeline ([`rule_sets_dir`]).
 
 use std::fmt::{Display, Write as _};
 
@@ -25,6 +29,9 @@ use crate::{Chunk, Contract, TABLES_INDEX};
 const HINT_FILE: &str = "version-hint.text";
 /// Name of the head object in a table's `metadata/` directory.
 pub const HEAD_FILE: &str = "timelake-head";
+
+/// The folder in a warehouse for what isn't a table's.
+const OWN: &str = "_timelake";
 
 /// How the names of the lists of expired files start.
 const EXPIRED_FILES: &str = "timelake-expired-";
@@ -141,6 +148,12 @@ pub fn ingest_dir(location: &str, pipeline: &str, what: &str, table: impl Displa
     format!("{location}/ingest/{pipeline}/{what}/{table}")
 }
 
+/// Where the rule sets of the pipeline `pipeline` of `timelake-ingest` for the table `table` are: numbered files in a
+/// folder for each. People write them, so they aren't in the table's folder, and stay if somebody drops it.
+pub fn rule_sets_dir(warehouse: &str, table: &TableName, pipeline: &str) -> String {
+    format!("{warehouse}/{OWN}/ingest/{table}/{pipeline}/rule-sets")
+}
+
 /// Whether the file at `uri` has a name that Timelake gives to a file of the table at `location`. Any other file
 /// there is another program's.
 pub fn is_timelakes(location: &str, uri: &str) -> bool {
@@ -177,13 +190,16 @@ fn is_metadata_name(name: &str) -> bool {
 }
 
 /// Whether `path` is that of a file in a folder of [`ingest_dir`]: `<pipeline>/<what>/<table>/<folder>/v<number>`, with one or
-/// more folders, and the end of a name that such files have.
+/// more folders, and the end of a name that such files have. Or one with rows, in `<folder>/rows`.
 fn is_ingest_path(path: &str) -> bool {
     let mut parts = path.splitn(4, '/').skip(2);
     let (table, file) = (parts.next(), parts.next().and_then(|path| path.rsplit_once('/')));
     let number = file.and_then(|(_, name)| name.strip_suffix(".parquet").or_else(|| name.strip_suffix(".json")));
     let number = number.and_then(|name| name.strip_prefix('v'));
-    table.is_some_and(is_uuid) && number.is_some_and(|number| number.parse::<u64>().is_ok())
+    let has_rows =
+        |(folder, name): (&str, &str)| folder.ends_with("/rows") && name.strip_suffix(".arrows").is_some_and(is_uuid);
+    table.is_some_and(is_uuid)
+        && (number.is_some_and(|number| number.parse::<u64>().is_ok()) || file.is_some_and(has_rows))
 }
 
 /// Whether `dir` is `<time>_<chunk>=<label>`.
@@ -308,6 +324,7 @@ mod tests {
             data_file_uri(&partition_dir(t, &day, None), v7),
             format!("{}/_all/v12.parquet", ingest_dir(t, "gateways", "rules", v4)),
             format!("{}/shard-1/v3.json", ingest_dir(t, "gateways", "telemetry", v4)),
+            format!("{}/_all/rows/{v4}.arrows", ingest_dir(t, "gateways", "rules", v4)),
         ];
         for uri in own {
             assert!(is_timelakes(t, &uri), "{uri}");
@@ -332,6 +349,8 @@ mod tests {
             format!("ingest/gateways/{v4}/_all/v1.parquet"),
             format!("ingest/gateways/rules/{v4}/v1.parquet"),
             format!("ingest/gateways/rules/{v4}/_all/readings.parquet"),
+            format!("ingest/gateways/rules/{v4}/_all/{v4}.arrows"),
+            format!("ingest/gateways/rules/{v4}/_all/rows/readings.arrows"),
             format!("ingest/gateways/rules/{v4}/_all/v1.csv"),
             "notes.txt".to_string(),
         ];

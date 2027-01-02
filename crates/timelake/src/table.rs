@@ -28,8 +28,8 @@ use crate::error::{Error, Result};
 use crate::footer::FileColumns;
 use crate::lake::Lake;
 use crate::storage::ETag;
-use crate::summary;
 use crate::write::{file_partition, partition_struct};
+use crate::{summary, times};
 
 /// A table at one committed version. Cheap to clone; call [`Table::refresh`] to see newer commits.
 ///
@@ -49,6 +49,7 @@ pub(crate) struct TableVersion {
     location: String,
     number: u64,
     metadata: Arc<TableMetadata>,
+    /// Not in the table itself: it is large, and so would be every future that has a table.
     contract: Arc<Contract>,
     schema: SchemaRef,
     /// The live files, when known without reading manifests (from the head, or derived by a commit).
@@ -62,6 +63,8 @@ pub(crate) struct TableVersion {
     file_columns: Arc<OnceLock<FileColumns>>,
     /// Whether a query has found the file of the last-value index gone.
     index_gone: Arc<AtomicBool>,
+    /// Whether other engines refuse this version, since [its times go back](timelake_format::times).
+    others_refuse: bool,
 }
 
 impl TableVersion {
@@ -298,6 +301,7 @@ impl Table {
         version: u64,
         metadata: TableMetadata,
     ) -> Result<Self> {
+        let metadata = times::in_order(metadata)?;
         let contract = Contract::of_table(metadata.properties(), &column_history(&metadata))?;
         contract.check_readable().map_err(|e| Error::invalid(format!("{name}: {e}")))?;
         let schema = Arc::new(schema_to_arrow_schema(metadata.current_schema())?);
@@ -313,6 +317,7 @@ impl Table {
             metadata_file: MetadataFile::default(),
             file_columns: Arc::default(),
             index_gone: Arc::default(),
+            others_refuse: false,
         };
         Ok(Self { lake, version })
     }
@@ -344,6 +349,17 @@ impl Table {
     pub(crate) fn without_index(mut self) -> Self {
         self.version.index_gone = Arc::new(AtomicBool::new(true));
         self
+    }
+
+    /// This version, which other engines refuse if `refused`, since its times go back ([`crate::times`]).
+    pub(crate) fn refused_by_others(mut self, refused: bool) -> Self {
+        self.version.others_refuse = refused;
+        self
+    }
+
+    /// Whether other engines refuse this version because its times go back.
+    pub(crate) fn others_refuse(&self) -> bool {
+        self.version.others_refuse
     }
 
     /// This version, read from or written to its metadata file with this `ETag`.
@@ -407,8 +423,8 @@ impl Table {
     /// A builder of the next version's metadata: this version's, with this version's file as the
     /// previous one.
     pub(crate) fn next_metadata(&self) -> TableMetadataBuilder {
-        let previous = Some(timelake_format::layout::metadata_uri(self.location(), self.version()));
-        TableMetadataBuilder::new_from_metadata(self.metadata().clone(), previous)
+        let previous = timelake_format::layout::metadata_uri(self.location(), self.version());
+        times::next(self.metadata(), previous)
     }
 
     /// The live files if they are known without reading manifests.
@@ -460,6 +476,16 @@ impl Table {
         self.version.number
     }
 
+    /// The version hint and the head of this table that a commit should have waited for, because
+    /// [`BACKGROUND_WRITES_OPTION`](crate::storage::BACKGROUND_WRITES_OPTION) is off, and that aren't written: their URIs, with the
+    /// reason. The commit is safe, and readers find its version without them. Empty if the option is on.
+    pub fn unwritten(&self) -> BTreeMap<String, String> {
+        if self.lake().storage().background_writes() {
+            return BTreeMap::new();
+        }
+        crate::background::unwritten(self.location())
+    }
+
     /// The Iceberg metadata of this version.
     pub fn metadata(&self) -> &TableMetadata {
         &self.version.metadata
@@ -487,8 +513,7 @@ impl Table {
     /// it was again. And Timelake 0.7.0 and older chose a row's partition by the time column's name, which can have gone
     /// to another column.
     pub(crate) fn partitions_tell_times(&self) -> bool {
-        let contract = self.contract();
-        contract.other_partitionings.is_empty() && !contract.key_names_moved
+        self.contract().partitions_tell_times()
     }
 
     /// The partition of `file`, as the number of a time chunk. `None` if the table has no partitions. If they
@@ -586,9 +611,13 @@ impl Table {
         }
     }
 
+    /// The manifests of `snapshot`, one of this table, with those of delete files.
+    pub async fn all_manifests_at(&self, snapshot: &SnapshotRef) -> Result<Arc<Vec<ManifestFile>>> {
+        self.lake.manifest_list(snapshot.manifest_list(), self.version.metadata.format_version()).await
+    }
+
     async fn manifests_at(&self, snapshot: &SnapshotRef) -> Result<Arc<Vec<ManifestFile>>> {
-        let manifests =
-            self.lake.manifest_list(snapshot.manifest_list(), self.version.metadata.format_version()).await?;
+        let manifests = self.all_manifests_at(snapshot).await?;
         match manifests.iter().find(|m| m.content != ManifestContentType::Data) {
             Some(m) => Err(self.has_deletes(&m.manifest_path)),
             None => Ok(manifests),
@@ -625,24 +654,46 @@ impl Table {
 
     /// The live data files of `snapshot`, one of this table.
     pub(crate) async fn files_at(&self, snapshot: &SnapshotRef) -> Result<Vec<LiveEntry>> {
-        let live = self.live_in(&self.manifests_at(snapshot).await?).await?;
-        match live.iter().find(|e| e.data_file.content_type() != DataContentType::Data) {
-            Some(e) => Err(self.has_deletes(e.data_file.file_path())),
-            None => Ok(live),
+        self.only_data(self.live_in(&self.manifests_at(snapshot).await?).await?)
+    }
+
+    /// The live data files of `snapshot`, one of this table, each with the id of the partition spec that it was written
+    /// with.
+    pub(crate) async fn files_with_specs(&self, snapshot: &SnapshotRef) -> Result<Vec<(i32, LiveEntry)>> {
+        let metadata = self.metadata();
+        if metadata.partition_specs_iter().len() == 1 {
+            let is_current = metadata.current_snapshot_id() == Some(snapshot.snapshot_id());
+            let files = if is_current { self.files().await? } else { Arc::new(self.files_at(snapshot).await?) };
+            let spec = metadata.default_partition_spec_id();
+            return Ok(files.iter().map(|file| (spec, file.clone())).collect());
         }
+        // A file's entry doesn't say it, and its manifest does.
+        let manifests = self.manifests_at(snapshot).await?;
+        let files = manifests.iter().map(|m| async {
+            let files = self.only_data(self.live_in(std::slice::from_ref(m)).await?)?;
+            Ok::<_, Error>(files.into_iter().map(|file| (m.partition_spec_id, file)))
+        });
+        Ok(futures::future::try_join_all(files).await?.into_iter().flatten().collect())
     }
 
     /// All live data files at `snapshot`, also if it has delete files: rows that those delete are still in the files.
     pub(crate) async fn data_files_at(&self, snapshot: &SnapshotRef) -> Result<Vec<LiveEntry>> {
-        let manifests =
-            self.lake.manifest_list(snapshot.manifest_list(), self.version.metadata.format_version()).await?;
+        let manifests = self.all_manifests_at(snapshot).await?;
         let of_data = |m: &&ManifestFile| m.content == ManifestContentType::Data;
         self.live_in(&manifests.iter().filter(of_data).cloned().collect::<Vec<_>>()).await
     }
 
-    async fn live_in(&self, manifests: &[ManifestFile]) -> Result<Vec<LiveEntry>> {
+    /// The files that `manifests`, some of this table's, have as live.
+    pub async fn live_in(&self, manifests: &[ManifestFile]) -> Result<Vec<LiveEntry>> {
         let loaded = futures::future::try_join_all(manifests.iter().map(|m| self.lake.manifest(m))).await?;
         Ok(loaded.iter().flat_map(|es| es.iter().filter(|e| e.status != ManifestStatus::Deleted).cloned()).collect())
+    }
+
+    fn only_data(&self, live: Vec<LiveEntry>) -> Result<Vec<LiveEntry>> {
+        match live.iter().find(|e| e.data_file.content_type() != DataContentType::Data) {
+            Some(e) => Err(self.has_deletes(e.data_file.file_path())),
+            None => Ok(live),
+        }
     }
 
     fn has_deletes(&self, path: &str) -> Error {

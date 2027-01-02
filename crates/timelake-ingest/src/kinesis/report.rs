@@ -47,6 +47,8 @@ pub(super) struct Reporter {
     status: Arc<StreamStatus>,
     /// For each shard, until when (ms) the table has it, and since when that is so.
     since: BTreeMap<String, (i64, Instant)>,
+    /// Why this process couldn't read any shard before. That holds until one answers.
+    cut_off: Option<String>,
     next: Instant,
     late: Say,
     failing: Say,
@@ -54,10 +56,10 @@ pub(super) struct Reporter {
 }
 
 impl Reporter {
-    pub(super) fn new(settings: Settings, clock: Clock, status: Arc<StreamStatus>) -> Self {
+    pub(super) fn new(settings: Settings, clock: Clock, status: Arc<StreamStatus>, cut_off: Option<String>) -> Self {
         let now = Instant::now();
         let [late, failing, stalled] = [now + SAY_FIRST, now, now].map(Say);
-        Self { settings, clock, status, since: BTreeMap::new(), next: now, late, failing, stalled }
+        Self { settings, clock, status, since: BTreeMap::new(), cut_off, next: now, late, failing, stalled }
     }
 
     /// Waits until it is time for the next report.
@@ -109,10 +111,14 @@ impl Reporter {
                 time(complete_until[*shard]),
             );
         }
+        if reading.has_read() {
+            self.cut_off = None;
+        }
         let stalled = stalled.len();
         let mut now = self.status.lock();
         (now.connected, now.stalled, now.complete_until) = (reading.is_connected(), stalled, complete_until);
-        now.failing = failing.map(|(what, problem, _)| format!("can't read {what}: {problem}"));
+        let failing = failing.map(|(what, problem, _)| format!("can't read {what}: {problem}"));
+        now.failing = failing.or_else(|| self.cut_off.clone());
     }
 
     /// Says so when the table is so far behind that records may be lost soon.

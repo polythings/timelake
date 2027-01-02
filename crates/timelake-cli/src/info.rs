@@ -32,8 +32,15 @@ impl fmt::Display for Text<'_> {
             writeln!(f, "retention  {retention}")?;
             if let Some(rollup) = &info.rollup {
                 writeln!(f, "rollup     of {}, buckets of {}", rollup.source, rollup.bucket)?;
+                if let Some(time) = rollup.kept_before_ms.and_then(chrono::DateTime::from_timestamp_millis) {
+                    let (time, source) = (time.format("%Y-%m-%dT%H:%M:%SZ"), &rollup.source);
+                    writeln!(
+                        f,
+                        "           no refresh changes buckets from before {time}: {source} dropped rows of them"
+                    )?;
+                }
                 if let Some(problem) = &rollup.problem {
-                    writeln!(f, "           not used or refreshed: {problem}")?;
+                    writeln!(f, "           not used: {problem}")?;
                 }
             }
         } else {
@@ -52,7 +59,8 @@ impl fmt::Display for Text<'_> {
             let when = chrono::DateTime::from_timestamp_millis(s.timestamp_ms).map(|t| t.format("%Y-%m-%dT%H:%M:%SZ"));
             let current = if Some(s.id) == info.current_snapshot { "  ← current" } else { "" };
             let when = when.map_or_default(|w| w.to_string());
-            writeln!(f, "  {:<20} {when} {:<8} {:>12} rows{current}", s.id, s.operation, s.total_records)?;
+            let shared = if s.appends > 1 { format!("  ({} appends)", s.appends) } else { String::new() };
+            writeln!(f, "  {:<20} {when} {:<8} {:>12} rows{shared}{current}", s.id, s.operation, s.total_records)?;
         }
         writeln!(f, "last-value {}", info.last_value_index.as_deref().unwrap_or("-"))?;
         if info.chunk.is_some() {

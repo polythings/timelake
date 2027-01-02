@@ -28,6 +28,8 @@ def test_results_are_typed(table: timelake.Table) -> None:
     duplicate: bool = result["duplicate"]
     maintenance: timelake.MaintainReport | None = result.get("maintenance")
     report: timelake.MaintainReport = table.maintain()
+    unfinished: list[timelake.UnfinishedRollup] = report["rollups_unfinished"]
+    assert unfinished == []
     seconds: float = report["seconds"]
     info: timelake.TableInfo = table.info()
     chunk: str | None = info["chunk"]

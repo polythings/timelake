@@ -1,0 +1,19 @@
+# 0.7.0, 4,500 random joins on local disk, as released, and with the join filter off
+default 148 wrong; 113 too few; 3 without IS NOT DISTINCT FROM
+   (0, 1, False, ' FROM (t0 FULL JOIN (t1 JOIN t2 ON (t2.k = (t1.k + t1.v))) ON (t0.k = (t1.v))) WHERE (t0.k = (t2.v))', [])
+   (0, 1, False, ' FROM (((t0 JOIN t1 ON (t0.k = (t1.v)) AND (t0.k = (t1.v))) JOIN t2 ON (t0.v = (t2.k + t2.v))) JOIN t3 ON (t3.k = (t1.v + t2.v)))', [])
+   (1, 0, False, ' FROM (t0 JOIN (t1 JOIN (t2 JOIN t3 ON (t2.k = (t3.k))) ON (t1.k = (t2.v + t3.v)) AND (t3.v = (t1.k))) ON (t2.v < (t0.v)) AND (t1.k < (t0.v)))', [(1, 4, 3, 4, 3, 1, 3, 3)])
+join filter off 55 wrong; 12 too few; 3 without IS NOT DISTINCT FROM
+   (3, 0, False, ' FROM (t0 JOIN (t1 JOIN t2 ON (t1.v = (t2.k))) ON (t0.v = (t2.v + t2.v)) AND (t0.v = (t2.v + t1.v)))', [(None, 2, None, 3, 3, 1)])
+   (3, 0, False, ' FROM ((t0 JOIN (t1 JOIN t2 ON (t1.v = (t2.k))) ON (t0.v = (t2.v + t2.v)) AND (t0.v = (t2.v + t1.v))) LEFT ANTI JOIN t3 ON (t3.v = (t0.k)) AND (t3.k = (t2.k + t0.v))) WHERE (t0.v < (t1.v + t2.k))', [(None, 2, None, 3, 3, 1)])
+   (1, 0, False, ' FROM (t0 JOIN (t1 JOIN (t2 JOIN t3 ON (t2.k = (t3.k))) ON (t1.k = (t2.v + t3.v)) AND (t3.v = (t1.k))) ON (t2.v < (t0.v)) AND (t1.k < (t0.v)))', [(1, 4, 3, 4, 3, 1, 3, 3)])
+
+# The same with timelake.filter_pushdown = false
+default 49 wrong; 13 too few; 3 without IS NOT DISTINCT FROM
+   (3, 0, False, ' FROM (t0 JOIN (t1 JOIN t2 ON (t1.v = (t2.k))) ON (t0.v = (t2.v + t2.v)) AND (t0.v = (t2.v + t1.v)))', [(None, 2, None, 3, 3, 1)])
+   (3, 0, False, ' FROM ((t0 JOIN (t1 JOIN t2 ON (t1.v = (t2.k))) ON (t0.v = (t2.v + t2.v)) AND (t0.v = (t2.v + t1.v))) LEFT ANTI JOIN t3 ON (t3.v = (t0.k)) AND (t3.k = (t2.k + t0.v))) WHERE (t0.v < (t1.v + t2.k))', [(None, 2, None, 3, 3, 1)])
+   (1, 0, False, ' FROM (t0 JOIN (t1 JOIN (t2 JOIN t3 ON (t2.k = (t3.k))) ON (t1.k = (t2.v + t3.v)) AND (t3.v = (t1.k))) ON (t2.v < (t0.v)) AND (t1.k < (t0.v)))', [(1, 4, 3, 4, 3, 1, 3, 3)])
+join filter off 44 wrong; 6 too few; 3 without IS NOT DISTINCT FROM
+   (3, 0, False, ' FROM (t0 JOIN (t1 JOIN t2 ON (t1.v = (t2.k))) ON (t0.v = (t2.v + t2.v)) AND (t0.v = (t2.v + t1.v)))', [(None, 2, None, 3, 3, 1)])
+   (3, 0, False, ' FROM ((t0 JOIN (t1 JOIN t2 ON (t1.v = (t2.k))) ON (t0.v = (t2.v + t2.v)) AND (t0.v = (t2.v + t1.v))) LEFT ANTI JOIN t3 ON (t3.v = (t0.k)) AND (t3.k = (t2.k + t0.v))) WHERE (t0.v < (t1.v + t2.k))', [(None, 2, None, 3, 3, 1)])
+   (1, 0, False, ' FROM (t0 JOIN (t1 JOIN (t2 JOIN t3 ON (t2.k = (t3.k))) ON (t1.k = (t2.v + t3.v)) AND (t3.v = (t1.k))) ON (t2.v < (t0.v)) AND (t1.k < (t0.v)))', [(1, 4, 3, 4, 3, 1, 3, 3)])

@@ -11,6 +11,9 @@ Next.js website (`dashboard/`) and benchmarks (`bench/`).
   with its status and the releases that changed it; milestones in `spec/milestones/` group them into the roadmap) and
   the docs (`dashboard/app/(site)/docs/*/page.mdx`).
   Agree on the design with the user before building something new.
+- Read the [decision records](spec/decisions/README.md) about the part you change before you try an idea: it may have been
+  measured already. **A record explains, it doesn't bind.** If you have a reason to doubt it (a mistake in the measurement,
+  changed code, other data), measure again and write a new record that supersedes the old one. Old records are only marked.
 
 ## Rules
 
@@ -20,6 +23,10 @@ Next.js website (`dashboard/`) and benchmarks (`bench/`).
 - **Fix the code, not the checks.** Don't loosen lint, type or format configs. Don't add `#[allow]`, `noqa`,
   `type: ignore` or `oxlint-disable` to get a check passing. Use `#[expect(..., reason = "...")]` or a targeted ignore
   with a reason only when the tool is genuinely wrong.
+- **Decisions are written down.** An idea that was measured or seriously considered and then accepted, rejected, or put off gets a
+  record in `spec/decisions/`, in the same pull request, or in one of its own if nothing else changes. It has the reason, the
+  numbers, and how to repeat them. Commit the raw results (`bench/results/experiments/`), or mark the record `raw-data: none`.
+  Never write a number that you can't point to.
 - **Keep things in sync:** a change in behaviour updates the docs, the tests and `CHANGELOG.md` (under `Unreleased`) in
   the same commit. A change to the Python bindings updates `_timelake.pyi`. A change to `timelake-wasm` or
   `timelake-format` gets a rebuilt WASM bundle (`bun run build:wasm` in `packages/timelake-client`).
@@ -30,10 +37,15 @@ Next.js website (`dashboard/`) and benchmarks (`bench/`).
   and its milestone's status when that changes; a change to the plan changes the milestones. Then
   `uv run python scripts/spec_index.py` updates the indexes, the roadmap and the website's lists.
   Open questions and tasks are GitHub issues, linked from the spec, not paragraphs in it.
+- **Conventional Commits.** Commit messages and pull request titles are `type(scope): description`, with the types and
+  scopes in CONTRIBUTING.md, "Commits". The title becomes the commit on `main`, so a breaking change needs its `!` there.
 - **Ideas, not code.** Never copy or translate another project's code. Credit ideas from open-source projects
   where they're used and in `PRIOR_ART.md`; never name open-core, dual-licensed or commercial products as a source
   (CONTRIBUTING.md, "Credit").
 - **Don't run Prettier or ESLint.** Formatting is oxfmt, linting oxlint, Python ruff, Rust rustfmt and clippy.
+- **Everything public stays generic.** Code, docs, specs, decision records, commits, issues, and pull requests don't name a
+  company, product, or customer of anyone who tries Timelake, and have no data, rates, record shapes, timings, or designs from a
+  private deployment. Numbers come from this repository's benchmarks and from made-up streams.
 - **Never commit secrets** or `.env*` files. Don't touch AWS, Vercel settings, Docker containers or other services
   unless asked.
 - **Tests run offline.** No network, AWS or benchmark data in tests.

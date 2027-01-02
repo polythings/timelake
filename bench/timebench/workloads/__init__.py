@@ -32,6 +32,8 @@ class TableSpec:
     """None for a dimension table."""
     series_key: tuple[str, ...] = ()
     """The columns that identify one series (Timelake's series key; TimescaleDB's segment-by)."""
+    chunk: str | None = None
+    """How much time a partition covers (``day`` or ``month``), where it isn't what the system does by itself."""
     dedup: bool = False
     """Rows may arrive twice: one row per series key and time counts, where the system can keep it so."""
 
@@ -51,6 +53,19 @@ class Query:
         """The query in a reader's SQL for a run of ``tuning``; ``now`` (epoch seconds) is the data's present."""
         tuned = self.variants.get(f"{reader} {Tuning.TUNED}") if tuning == Tuning.TUNED else None
         return apply_dialect(tuned or self.variants.get(reader, self.sql), DIALECTS[reader], now)
+
+
+def suite_queries(suite: str) -> list[Query]:
+    """The queries of a suite, each with the versions that readers have of it."""
+    plain: dict[str, str] = {}
+    variants: dict[str, dict[str, str]] = {}
+    for name, sql in raw_queries(suite):
+        query, _, reader = name.partition(" ")
+        if reader:  # `-- name: foo [clickhouse]`, or `[timelake tuned]` for tuned runs only
+            variants.setdefault(query, {})[reader.strip("[]")] = sql
+        else:
+            plain[query] = sql
+    return [Query(suite, name, sql, variants.get(name, {})) for name, sql in plain.items()]
 
 
 Batch = tuple[str, "pa.Table"]
@@ -81,7 +96,7 @@ class Workload(ABC):
     default_scale: ClassVar[str]
     namespace: ClassVar[str]
     """The namespace (schema) the tables are created in."""
-    tables: ClassVar[tuple[TableSpec, ...]]
+    tables: tuple[TableSpec, ...]
     suites: ClassVar[tuple[str, ...]]
     """Query suites (``queries/<suite>``)."""
     dashboard_suite: ClassVar[str | None] = None
@@ -92,6 +107,8 @@ class Workload(ABC):
     """The suite of small reads of one series (``timebench reads``), with ``@SERIES`` for the series."""
     live_table: ClassVar[str | None] = None
     """The time-series table whose newest timestamp tells how fresh a reader's view is."""
+    live_column: ClassVar[str | None] = None
+    """A column of it that (nearly) every row has a value in, for systems that are asked for values and not for rows."""
     span_days: float
     """How many days of data the workload holds (scales its costs to a month)."""
 
@@ -150,18 +167,7 @@ class Workload(ABC):
 
     def queries(self) -> list[Query]:
         """All queries of the workload's suites."""
-        out: list[Query] = []
-        for suite in self.suites:
-            plain: dict[str, str] = {}
-            variants: dict[str, dict[str, str]] = {}
-            for name, sql in raw_queries(suite):
-                query, _, reader = name.partition(" ")
-                if reader:  # `-- name: foo [clickhouse]`, or `[timelake tuned]` for tuned runs only
-                    variants.setdefault(query, {})[reader.strip("[]")] = sql
-                else:
-                    plain[query] = sql
-            out += [Query(suite, n, sql, variants.get(n, {})) for n, sql in plain.items()]
-        return out
+        return [query for suite in self.suites for query in suite_queries(suite)]
 
     def tuning_statements(self, system: str) -> list[str]:
         """What a tuned run of ``system`` runs after creating the tables: its precomputation (D23).
@@ -190,12 +196,17 @@ class Workload(ABC):
         # Placeholders take no nested parentheses: the maximum comes from a subquery.
         newest = f"SELECT max({time_column}) AS newest FROM {self.live_table}"
         sql = f"SELECT CAST(floor(@EPOCH(newest)) AS BIGINT) AS newest FROM ({newest}) AS t"
-        return Query("probe", "freshness", sql)
+        variants = {"iotdb": sql.replace("BIGINT", "INT64")}  # its name for the type
+        if self.live_column:  # Cassandra: the newest value of each series. The client: the newest of their times.
+            fetch = f"LATEST r = {self.live_column} FROM {self.live_table}; "
+            variants["cassandra"] = fetch + sql.replace(newest, "SELECT max(time) AS newest FROM r")
+        return Query("probe", "freshness", sql, variants)
 
 
 def workloads() -> dict[str, type[Workload]]:
     """All workloads by name."""
     from timebench.workloads.iiot import Iiot
+    from timebench.workloads.tenants import Tenants
     from timebench.workloads.tsbs import TsbsDevops, TsbsIot
 
-    return {w.name: w for w in (TsbsIot, TsbsDevops, Iiot)}
+    return {w.name: w for w in (TsbsIot, TsbsDevops, Iiot, Tenants)}

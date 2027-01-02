@@ -12,10 +12,12 @@ use chrono::Datelike;
 #[cfg(feature = "write")]
 use parquet::file::metadata::ParquetMetaData;
 
+use crate::changed_rows::ChangedRows;
 use crate::history::RolledBack;
 use crate::keys::{ColumnHistory, KeyIds};
 use crate::value::{
-    AutoBool, AutoMaintainBy, Choice, Compression, CompressionError, FloatEncoding, ReadDedupStrategy, SeriesOrder,
+    AutoBool, AutoMaintainBy, Choice, Compression, CompressionError, FloatEncoding, ReadDedupStrategy, RefreshBy,
+    SeriesOrder,
 };
 use crate::{FORMAT_VERSION, FormatError, FormatVersion, Result, property};
 
@@ -233,6 +235,9 @@ pub struct Contract {
     /// Inline auto-maintenance rewrites a partition whole once the table holds data newer than the
     /// partition's end by this much (`None`: never).
     pub compact_cold_after: Option<Duration>,
+    /// The maintenance after an append refreshes rollups with at most this many values (rows × columns) of the table, and
+    /// later appends go on (`None`: it does all that is due).
+    pub inline_maintenance_values: Option<u64>,
     /// The Timelake reader removes copies of a `(series…, time)` when reading.
     pub read_dedup: bool,
     /// How the Timelake reader removes copies.
@@ -241,6 +246,8 @@ pub struct Contract {
     pub filter_pushdown: AutoBool,
     /// The Timelake reader prunes row groups and pages with `IN` lists of more than 20 values.
     pub in_list_pruning: bool,
+    /// The Timelake reader looks up the rows of the series that a query asks for before it reads other columns.
+    pub series_row_lookup: bool,
     /// `ORDER BY time DESC LIMIT k` reads time partitions newest first and stops early.
     pub newest_first: bool,
     /// How the signal aggregates get readings in time order.
@@ -268,11 +275,20 @@ pub struct Contract {
     pub dropped_before: Option<i64>,
     /// What rollbacks took out of the table's history.
     pub rolled_back: RolledBack,
+    /// What commits whose snapshots have expired did to the rows the table had. `None`: nothing tells.
+    pub changed_rows: Option<ChangedRows>,
     /// The Timelake reader may answer queries on this table from its rollups.
     pub rollup_routing: bool,
     /// For a rollup: inline maintenance of its raw table refreshes it once its last refresh is this
     /// old (`None`: never).
     pub rollup_refresh_interval: Option<Duration>,
+    /// For a rollup: whether a refresh computes the series that changed or all of them.
+    pub rollup_refresh_by: RefreshBy,
+    /// For a rollup: a refresh compares what it computes with what is stored, and writes only the rows that differ.
+    pub rollup_skip_equal_rows: bool,
+    /// For a rollup: how long the statement that creates it can go without a commit before others go on with it (`None`:
+    /// they never do).
+    pub rollup_create_timeout: Option<Duration>,
     /// The Timelake reader uses a table version it loaded or checked for this long before
     /// checking for a newer one.
     pub version_check_interval: Duration,
@@ -299,10 +315,12 @@ impl Contract {
     const DEFAULT_MAX_BATCH_IDS: usize = 100_000;
     const DEFAULT_COMPACT_MIN_FILES: usize = 8;
     const DEFAULT_COMPACT_COLD_AFTER: Duration = Duration::from_secs(3600);
+    const DEFAULT_INLINE_MAINTENANCE_VALUES: u64 = 15_000_000;
     const DEFAULT_HEAD_FORMAT: &str = "arrow";
     const DEFAULT_HEAD_INLINE_BYTES: u64 = 1 << 20;
     const DEFAULT_HEAD_READ_BYTES: u64 = 4 << 20;
     const DEFAULT_ROLLUP_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+    const DEFAULT_ROLLUP_CREATE_TIMEOUT: Duration = Duration::from_mins(5);
     const DEFAULT_VERSION_CHECK_INTERVAL: Duration = Duration::from_secs(1);
     const DEFAULT_COMMIT_TIMEOUT: Duration = Duration::from_mins(1);
 
@@ -337,10 +355,13 @@ impl Contract {
                 .duration_or_off(property::EXPIRED_FILE_RETENTION, Self::DEFAULT_EXPIRED_FILE_RETENTION)?,
             compact_min_files: p.number(property::COMPACT_MIN_FILES, Self::DEFAULT_COMPACT_MIN_FILES)?,
             compact_cold_after: p.duration_or_off(property::COMPACT_COLD_AFTER, Self::DEFAULT_COMPACT_COLD_AFTER)?,
+            inline_maintenance_values: p
+                .number_or_off(property::INLINE_MAINTENANCE_VALUES, Self::DEFAULT_INLINE_MAINTENANCE_VALUES)?,
             read_dedup: p.flag(property::READ_DEDUP, p.flag(property::DEDUP, false)?)?,
             read_dedup_strategy: p.choice(property::READ_DEDUP_STRATEGY, ReadDedupStrategy::Merge)?,
             filter_pushdown: p.choice(property::FILTER_PUSHDOWN, AutoBool::Auto)?,
             in_list_pruning: p.flag(property::IN_LIST_PRUNING, true)?,
+            series_row_lookup: p.flag(property::SERIES_ROW_LOOKUP, true)?,
             newest_first: p.flag(property::NEWEST_FIRST, true)?,
             series_order: p.choice(property::SERIES_ORDER, SeriesOrder::Auto)?,
             window_series_order: p.choice(property::WINDOW_SERIES_ORDER, AutoBool::Auto)?,
@@ -357,9 +378,14 @@ impl Contract {
             rollups: p.list(property::ROLLUPS),
             dropped_before: p.optional_number(property::DROPPED_BEFORE)?.map(|ms: i64| ms.saturating_mul(1000)),
             rolled_back: p.get(property::ROLLED_BACK).map_or_else(|| Ok(RolledBack::default()), str::parse)?,
+            changed_rows: p.get(property::CHANGED_ROWS).map(str::parse).transpose()?,
             rollup_routing: p.flag(property::ROLLUP_ROUTING, true)?,
             rollup_refresh_interval: p
                 .duration_or_off(property::ROLLUP_REFRESH_INTERVAL, Self::DEFAULT_ROLLUP_REFRESH_INTERVAL)?,
+            rollup_refresh_by: p.choice(property::ROLLUP_REFRESH_BY, RefreshBy::Auto)?,
+            rollup_skip_equal_rows: p.flag(property::ROLLUP_SKIP_EQUAL_ROWS, false)?,
+            rollup_create_timeout: p
+                .duration_or_off(property::ROLLUP_CREATE_TIMEOUT, Self::DEFAULT_ROLLUP_CREATE_TIMEOUT)?,
             version_check_interval: p
                 .duration(property::VERSION_CHECK_INTERVAL)?
                 .unwrap_or(Self::DEFAULT_VERSION_CHECK_INTERVAL),
@@ -396,6 +422,13 @@ impl Contract {
     /// its chunks as partition values. In another partitioning, readers would skip files by them.
     pub fn check_partitioning(&self, spec: i32) -> Result<()> {
         self.other_partitioning(spec, "it is")
+    }
+
+    /// Whether the partition of every file is that of its rows' times. Another program can have partitioned the table in
+    /// another way, also if it is as it was again. And Timelake 0.7.0 and older chose a row's partition by the time
+    /// column's name, which can have gone to another column.
+    pub fn partitions_tell_times(&self) -> bool {
+        self.other_partitionings.is_empty() && !self.key_names_moved
     }
 
     /// The same for the partition spec of a manifest. Merged with others, its files would be listed in the current one.
@@ -554,6 +587,12 @@ impl Properties<'_> {
         })
     }
 
+    /// A number, or `None` for `off`.
+    fn number_or_off<T: FromStr>(&self, key: &str, default: T) -> Result<Option<T>> {
+        self.get(key)
+            .map_or(Ok(Some(default)), |s| parse_number_or_off(s).map_err(|e| FormatError::new(format!("{key} {e}"))))
+    }
+
     /// A number that means something only when it is set.
     fn optional_number(&self, key: &str) -> Result<Option<i64>> {
         self.get(key).map(|_| self.number(key, 0)).transpose()
@@ -619,6 +658,14 @@ pub fn parse_duration(s: &str) -> Result<Duration> {
 /// Parses a duration as [`parse_duration`] does, or `off` (in any case) as `None`.
 pub fn parse_duration_or_off(s: &str) -> Result<Option<Duration>> {
     if s.trim().eq_ignore_ascii_case("off") { Ok(None) } else { parse_duration(s).map(Some) }
+}
+
+/// Parses a non-negative integer, or `off` (in any case) as `None`.
+pub(crate) fn parse_number_or_off<T: FromStr>(s: &str) -> Result<Option<T>> {
+    if s.eq_ignore_ascii_case("off") {
+        return Ok(None);
+    }
+    s.parse().map(Some).map_err(|_| FormatError::new(format!("must be a non-negative integer or off, got {s:?}")))
 }
 
 /// Whole microseconds of `d`, at most `i64::MAX` (settings can name durations of centuries).

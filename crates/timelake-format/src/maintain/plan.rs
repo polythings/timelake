@@ -67,14 +67,20 @@ pub struct MaintainOptions {
     /// of rewriting whole partitions, so write amplification stays logarithmic while micro-batches
     /// stream in.
     pub tiered: bool,
-    /// In tiered mode, partitions whose end is this much older than the newest data in the table
-    /// are rewritten whole once they have two small files, touched by the append or not: data
+    /// In tiered mode, partitions whose end is this much older than the newest data in the table, and
+    /// than now, are rewritten whole once they have two small files, touched by the append or not: data
     /// stops arriving there, and one sorted, duplicate-free file reads fastest.
     pub cold_after: Option<Duration>,
     /// Stop compacting once the files this run read reach this many bytes (at least one group is
     /// compacted); the next run continues. Merges that were lost to another process count too, and after one of them the
     /// run only merges what still fits.
     pub max_bytes: Option<u64>,
+    /// Stop refreshing rollups after about this many values (rows × columns) of the table, for all rollups together;
+    /// the next run continues. Buckets that were computed for nothing, since another process committed first, count too.
+    pub max_values: Option<u64>,
+    /// Stop refreshing rollups after about this time, for all of them together, once the step that is on its way is done
+    /// (the engine only); the next run continues. At least one step is taken if there is one to take.
+    pub max_refresh_time: Option<Duration>,
     /// Which of the table's rollups to bring up to date, after compaction.
     pub rollups: RollupRefresh,
     /// Build the last-value index if the table has none (the engine only): another engine has committed, or a program
@@ -96,6 +102,8 @@ impl Default for MaintainOptions {
             tiered: false,
             cold_after: None,
             max_bytes: None,
+            max_values: None,
+            max_refresh_time: None,
             rollups: RollupRefresh::Always,
             index: true,
             turns: None,
@@ -168,6 +176,8 @@ impl MaintainOptions {
             tiered: true,
             cold_after: contract.compact_cold_after,
             max_bytes: None,
+            max_values: contract.inline_maintenance_values,
+            max_refresh_time: None,
             rollups: RollupRefresh::Due,
             index: false,
             turns,
@@ -217,14 +227,27 @@ pub struct MaintainReport {
     pub files_dropped: usize,
     /// Rows in them, with those of a series and time that a later row had replaced.
     pub rows_dropped: u64,
-    /// The partitions that count as dropped although they are there: Timelake 0.7.0 or older dropped them without a
-    /// record, by what the rollups count, and rows arrived for them later. Their buckets in the rollups stay as they
-    /// are, and queries on the raw table read its rows. Only the run that begins the record names them.
+    /// The partitions that count as dropped by retention although nothing says so. Their buckets in the rollups stay as
+    /// they are, and queries on the raw table read its rows. Either rows arrived for them after Timelake 0.7.0 or older
+    /// dropped them, by what the rollups count. Or the snapshots that show who removed rows have expired: then these are
+    /// the last one that can have been dropped, and the earlier ones that are there or that rows are known to have been
+    /// deleted from. Only the run that records them names them.
     pub partitions_taken_for_dropped: Vec<String>,
     /// Rollups that took new rows.
     pub rollups_refreshed: usize,
     /// Rows appended to them.
     pub rollup_rows: u64,
+    /// Those of them that were computed only for the series that changed. The others are from buckets that were computed
+    /// for all series: many of them changed, nothing told which did, or `rollup-refresh-by` says so.
+    pub rollup_rows_by_series: u64,
+    /// Rows computed for rollups in vain: another process finished the same refresh first.
+    pub rows_lost: u64,
+    /// A rollup still lacks rows that a later run gives it: this one stopped at `max_values` or `max_refresh_time`.
+    pub more_to_refresh: bool,
+    /// The rollups of the table that don't have all of their buckets yet, since the first computation of them hasn't ended.
+    /// If the table is a rollup itself and its raw table doesn't list it, this one. Only a run by itself looks for them,
+    /// not the maintenance after an append.
+    pub rollups_unfinished: Vec<UnfinishedRollup>,
     /// Rows rollups will never have, counted for each rollup: retention dropped them, or the rest of their bucket,
     /// before a refresh saw them. Counted by file, so rows that they do have count too once compaction merged both.
     pub rollup_rows_skipped: u64,
@@ -249,9 +272,21 @@ pub struct MaintainReport {
     /// Files with batch ids that another program had deleted, now replaced by empty ones. The batches that were in them
     /// count as new. Only a run by itself looks for them, not the maintenance after an append.
     pub batch_id_files_lost: usize,
+    /// Whether other engines refused the table because its [times went back](crate::times), and this run wrote a
+    /// version that they read. An append does so by itself, and its maintenance doesn't report it.
+    pub times_put_in_order: bool,
     /// Time taken.
     #[serde(rename = "seconds", serialize_with = "seconds")]
     pub duration: Duration,
+}
+
+/// A rollup whose creation hasn't ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct UnfinishedRollup {
+    /// Its name.
+    pub rollup: String,
+    /// What it lacks, and how to go on.
+    pub reason: String,
 }
 
 fn seconds<S: Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
@@ -268,9 +303,13 @@ impl MaintainReport {
             && self.objects_kept == 0
             && self.objects_outside == 0
             && self.batch_id_files_lost == 0
+            && !self.times_put_in_order
             && self.partitions_taken_for_dropped.is_empty()
             && self.rollups_refreshed == 0
             && self.rollup_rows_skipped == 0
+            && self.rows_lost == 0
+            && !self.more_to_refresh
+            && self.rollups_unfinished.is_empty()
             && !self.index_built
     }
 
@@ -373,7 +412,7 @@ pub fn compaction_plan(
     opts: &MaintainOptions,
     now_micros: i64,
 ) -> CompactionPlan {
-    let cold = cold_partitions(contract, files, opts);
+    let cold = cold_partitions(contract, files, opts, now_micros);
     let expired = retention_plan(contract, now_micros, None, files);
     let expired: HashSet<usize> = expired.unwrap_or_default().files.into_iter().collect();
     let mut groups: Vec<MergeGroup> = vec![];
@@ -435,7 +474,7 @@ struct Due<'a> {
     partition: Option<i32>,
     /// How many small files it takes for a merge.
     min_files: usize,
-    /// If the partition is cold, the time that rows had to come from for that.
+    /// If the partition is cold, the time that had to come for that, and that rows had to be from.
     cold: Option<i64>,
 }
 
@@ -449,8 +488,9 @@ impl Due<'_> {
         let Some(turns) = &self.opts.turns else { return vec![group] };
         let written = self.opts.partitions.as_ref().is_none_or(|given| given.contains(&self.partition));
         if let Some(from) = self.cold {
-            let moved_on = turns.moved_on(self.files, from);
-            return if turns.merge(self.ready(&group), Some(moved_on), written) { vec![group] } else { vec![] };
+            let since = turns.cold_since(self.files, from);
+            let takes = since.is_some_and(|since| turns.merge(self.ready(&group), Some(since), written));
+            return if takes { vec![group] } else { vec![] };
         }
         let mut merged: Vec<Vec<usize>> = vec![];
         let mut joins = false;
@@ -548,13 +588,22 @@ fn whole_or_small_runs(
     run.chunk_by(|a, b| small(a) == small(b)).filter(|r| small(&r[0]) && r.len() >= 2).map(<[usize]>::to_vec).collect()
 }
 
-/// In tiered mode, the partitions whose end is `cold_after` or more before the newest time in the
-/// table (the files' upper bounds): data has moved on from them. Each with the time from which rows make it so.
-fn cold_partitions(contract: &Contract, files: &[PlanFile<'_>], opts: &MaintainOptions) -> HashMap<Option<i32>, i64> {
+/// In tiered mode, the partitions whose end is `cold_after` or more before the newest time in the table (the files'
+/// upper bounds), and before `now_micros`: data has moved on from them. Each with the time that had to come for that.
+///
+/// A row from the future, of a device with a wrong clock, says nothing about the partitions that still get rows. If they
+/// were cold, each append would rewrite its partition whole.
+fn cold_partitions(
+    contract: &Contract,
+    files: &[PlanFile<'_>],
+    opts: &MaintainOptions,
+    now_micros: i64,
+) -> HashMap<Option<i32>, i64> {
     let (true, Some(cold_after), Some(chunk)) = (opts.tiered, opts.cold_after, contract.chunk) else {
         return HashMap::new();
     };
     let Some(newest) = files.iter().filter_map(|f| f.newest_time).max() else { return HashMap::new() };
+    let newest = newest.min(now_micros);
     let from = |p: i32| Some(chunk.end_micros(p).ok()?.saturating_add(duration_micros(cold_after)));
     let partitions: HashSet<i32> = files.iter().filter_map(|f| f.partition).collect();
     let cold = partitions.into_iter().filter_map(|p| Some((Some(p), from(p).filter(|from| *from <= newest)?)));
@@ -670,6 +719,8 @@ pub fn retention_plan(
 pub struct SnapshotTime {
     /// Its id.
     pub id: i64,
+    /// Its sequence number. Snapshots can have the same time, as those that a catalog commits together.
+    pub sequence_number: i64,
     /// When it was made (ms since the epoch).
     pub timestamp_ms: i64,
 }
@@ -689,7 +740,7 @@ pub fn expired_snapshots<S: BuildHasher>(
         return vec![];
     }
     let mut newest_first = snapshots.to_vec();
-    newest_first.sort_by_key(|s| std::cmp::Reverse(s.timestamp_ms));
+    newest_first.sort_by_key(|s| std::cmp::Reverse((s.sequence_number, s.timestamp_ms)));
     let cutoff = c.snapshot_cutoff_ms(now_ms);
     newest_first
         .iter()
@@ -929,11 +980,13 @@ mod tests {
         let c = contract(&[]);
         let files = [file("a", 1, 90 * MB, 1), file("b", 1, 90 * MB, 5), file("c", 2, MB, 2)];
         let summary = HashMap::from([(summary::MAINTAINS.to_string(), "all".to_string())]);
+        // The partition is cold from the time of the second commit.
+        let from = Chunk::Day.start_micros(2).unwrap();
         for (own, merged) in [(5, vec![vec![0, 1]]), (6, vec![])] {
-            let commits = (1..=own).map(|n| PastCommit::new(n, n, &summary));
+            let commits = (1..=own).map(|n| PastCommit::new(n, from / 1000 + n - 2, &summary));
             let turns = Turns::new(commits, Appended::new(own, [Some(1)].into()));
             let opts = MaintainOptions { turns: Some(turns), ..MaintainOptions::default() };
-            let (partition, cold) = (Some(1), Chunk::Day.start_micros(2).ok());
+            let (partition, cold) = (Some(1), Some(from));
             let due = Due { contract: &c, files: &files, opts: &opts, partition, min_files: 2, cold };
             assert_eq!(due.of(vec![0, 1]), merged, "append {own}");
         }
@@ -1055,9 +1108,23 @@ mod tests {
         };
         let mut files = vec![file("a", day(1), 1000, 1), file("b", day(1), 1000, 2), file("c", day(3), 1000, 3)];
         files[2].newest_time = Some(3 * DAY + 1);
-        assert_eq!(groups(&compaction_plan(&c, &files, &opts, 0)), [vec![0, 1]]);
+        // Day 1 is over for an hour. A backfill of old rows is merged at any later time.
+        let cold = 2 * DAY + 3600 * 1_000_000;
+        for now in [cold, 3 * DAY + 1, 20_000 * DAY] {
+            assert_eq!(groups(&compaction_plan(&c, &files, &opts, now)), [vec![0, 1]], "{now}");
+        }
+        // With a row from 100 years ahead, day 1 isn't over before that. Neither is it with a clock that is behind.
+        for newest in [3 * DAY + 1, 36_500 * DAY] {
+            files[2].newest_time = Some(newest);
+            assert_eq!(compaction_plan(&c, &files, &opts, cold - 1).groups, [], "{newest}");
+            assert_eq!(groups(&compaction_plan(&c, &files, &opts, cold)), [vec![0, 1]], "{newest}");
+        }
+        // The clock alone doesn't make it cold: the next rows of a backfill can be of the same day.
+        files[2].newest_time = Some(cold - 1);
+        assert_eq!(compaction_plan(&c, &files, &opts, 20_000 * DAY).groups, []);
+        files[2].newest_time = Some(cold);
         opts.cold_after = None;
-        assert_eq!(compaction_plan(&c, &files, &opts, 0).groups, []);
+        assert_eq!(compaction_plan(&c, &files, &opts, 20_000 * DAY).groups, []);
     }
 
     /// The merged file takes the place of the newest one in it: a file of the same commit that stays beside it can have
@@ -1235,7 +1302,7 @@ mod tests {
         let c = contract(&[(property::MIN_SNAPSHOTS, "2"), (property::MAX_SNAPSHOTS, "4")]);
         let now = 10_000_000;
         let snapshots: Vec<SnapshotTime> =
-            (1..=6).map(|id| SnapshotTime { id, timestamp_ms: now - 1000 * (7 - id) }).collect();
+            (1..=6).map(|id| SnapshotTime { id, sequence_number: id, timestamp_ms: now - 1000 * (7 - id) }).collect();
         // All within the retention (1 hour): only those past max_snapshots go.
         assert_eq!(expired_snapshots(&c, &snapshots, Some(6), &HashSet::<i64>::new(), now), [2, 1]);
         assert_eq!(expired_snapshots(&c, &snapshots, Some(6), &HashSet::from([1]), now), [2]);
@@ -1244,6 +1311,21 @@ mod tests {
         assert_eq!(expired_snapshots(&c, &snapshots, Some(3), &HashSet::<i64>::new(), later), [4, 2, 1]);
         let kept = contract(&[(property::KEEP_SNAPSHOTS_UNTIL, &(later + 1).to_string())]);
         assert_eq!(expired_snapshots(&kept, &snapshots, Some(6), &HashSet::<i64>::new(), later), Vec::<i64>::new());
+    }
+
+    /// Those of a TypeScript writer up to 0.7.0 whose clock was behind have the time of the change before them, and those
+    /// that a catalog commits together have one, too.
+    #[test]
+    fn of_snapshots_with_the_same_time_expiry_keeps_the_last_ones() {
+        let c = contract(&[(property::MIN_SNAPSHOTS, "2"), (property::MAX_SNAPSHOTS, "4")]);
+        let made = 10_000_000;
+        let snapshots: Vec<SnapshotTime> =
+            (1..=6).map(|id| SnapshotTime { id, sequence_number: id, timestamp_ms: made }).collect();
+        for order in [snapshots.clone(), snapshots.into_iter().rev().collect()] {
+            let expired = |now| expired_snapshots(&c, &order, Some(6), &HashSet::<i64>::new(), now);
+            assert_eq!(expired(made - 7_200_000), [2, 1], "the clock is two hours behind");
+            assert_eq!(expired(made + 7_200_000), [4, 3, 2, 1]);
+        }
     }
 
     /// Only versions older than the metadata log go, whatever its length: commits rely on it (see

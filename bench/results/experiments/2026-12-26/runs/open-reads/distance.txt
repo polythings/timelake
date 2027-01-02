@@ -1,0 +1,28 @@
+c099 past, gap 16 KiB, 64 parts         share        0.85 s (from 0.78 to 10.75)  cpu  1.10  peak   301 MiB
+requests: 2421 (2420 GET, 0 HEAD, 1 LIST, 0 PUT, 0 DELETE), 0 throttled, 133903816 bytes received
+c099 past, gap 16 KiB, 32 parts         share        0.94 s (from 0.90 to 0.95)  cpu  0.92  peak   253 MiB
+requests: 2421 (2420 GET, 0 HEAD, 1 LIST, 0 PUT, 0 DELETE), 0 throttled, 133903816 bytes received
+c099 past, gap 16 KiB, 8 parts          share        2.02 s (from 1.98 to 2.05)  cpu  0.92  peak   239 MiB
+requests: 2421 (2420 GET, 0 HEAD, 1 LIST, 0 PUT, 0 DELETE), 0 throttled, 133903816 bytes received
+c099 past, gap 64 KiB, 64 parts         share        0.77 s (from 0.71 to 0.83)  cpu  1.06  peak   284 MiB
+requests: 2056 (2055 GET, 0 HEAD, 1 LIST, 0 PUT, 0 DELETE), 0 throttled, 147265850 bytes received
+c099 past, gap 64 KiB, 32 parts         share        0.98 s (from 0.89 to 1.01)  cpu  0.91  peak   257 MiB
+requests: 2056 (2055 GET, 0 HEAD, 1 LIST, 0 PUT, 0 DELETE), 0 throttled, 147265850 bytes received
+c099 past, gap 64 KiB, 8 parts          share        1.99 s (from 1.94 to 2.02)  cpu  0.91  peak   247 MiB
+requests: 2056 (2055 GET, 0 HEAD, 1 LIST, 0 PUT, 0 DELETE), 0 throttled, 147265850 bytes received
+c099 past, gap 256 KiB, 64 parts        share        0.75 s (from 0.60 to 0.84)  cpu  1.09  peak   295 MiB
+requests: 1326 (1325 GET, 0 HEAD, 1 LIST, 0 PUT, 0 DELETE), 0 throttled, 301874890 bytes received
+c099 past, gap 256 KiB, 32 parts        share        0.95 s (from 0.92 to 1.00)  cpu  1.03  peak   272 MiB
+requests: 1326 (1325 GET, 0 HEAD, 1 LIST, 0 PUT, 0 DELETE), 0 throttled, 301874890 bytes received
+c099 past, gap 256 KiB, 8 parts         share        2.01 s (from 1.92 to 2.07)  cpu  1.02  peak   253 MiB
+requests: 1326 (1325 GET, 0 HEAD, 1 LIST, 0 PUT, 0 DELETE), 0 throttled, 301874890 bytes received
+c099 past, gap 1 MiB, 64 parts          share        0.81 s (from 0.74 to 0.81)  cpu  1.33  peak   319 MiB
+requests: 596 (595 GET, 0 HEAD, 1 LIST, 0 PUT, 0 DELETE), 0 throttled, 501768679 bytes received
+c099 past, gap 1 MiB, 32 parts          share        0.94 s (from 0.90 to 0.99)  cpu  1.27  peak   278 MiB
+requests: 596 (595 GET, 0 HEAD, 1 LIST, 0 PUT, 0 DELETE), 0 throttled, 501768679 bytes received
+c099 past, gap 1 MiB, 8 parts           share        1.97 s (from 1.90 to 2.01)  cpu  1.17  peak   254 MiB
+requests: 596 (595 GET, 0 HEAD, 1 LIST, 0 PUT, 0 DELETE), 0 throttled, 501768679 bytes received
+c099 share                              share        0.76 s (from 0.62 to 0.99)  cpu  1.27  peak   279 MiB
+requests: 596 (595 GET, 0 HEAD, 1 LIST, 0 PUT, 0 DELETE), 0 throttled, 469003326 bytes received
+c099 main-like: cached whole            share        0.92 s (from 0.85 to 5.18)  cpu  1.49  peak   463 MiB
+requests: 859 (858 GET, 0 HEAD, 1 LIST, 0 PUT, 0 DELETE), 0 throttled, 491116264 bytes received

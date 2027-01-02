@@ -155,6 +155,34 @@ const OBJECTS: &[(&str, &[(&str, &str)])] = &[
             ("properties", "{string}"),
         ],
     ),
+    (
+        "PlanTableScan",
+        &[
+            ("*status", "string"),
+            ("*plan-id", "string"),
+            ("file-scan-tasks", "[FileScanTask]"),
+            ("plan-tasks", "[string]"),
+            ("delete-files", "[DataFile]"),
+        ],
+    ),
+    (
+        "FileScanTask",
+        &[("*data-file", "DataFile"), ("delete-file-references", "[integer]"), ("residual-filter", "any")],
+    ),
+    (
+        "DataFile",
+        &[
+            ("*spec-id", "integer"),
+            ("*partition", "[any]"),
+            ("*content", "string"),
+            ("*file-path", "string"),
+            ("*file-format", "string"),
+            ("*file-size-in-bytes", "integer"),
+            ("*record-count", "integer"),
+            ("split-offsets", "[integer]"),
+            ("sort-order-id", "integer"),
+        ],
+    ),
 ];
 
 /// Panics unless `answer` is what the specification has for the request.
@@ -172,6 +200,7 @@ pub(crate) fn check(method: &Method, path: &str, status: u16, answer: &Value) {
         ("GET", ["v1", "namespaces", _, "tables"]) => "ListTables",
         ("POST", ["v1", "namespaces", _, "tables"]) | ("GET", ["v1", "namespaces", _, "tables", _]) => "LoadTable",
         ("POST", ["v1", "namespaces", _, "tables", _]) => "CommitTable",
+        ("POST", ["v1", "namespaces", _, "tables", _, "plan"]) => "PlanTableScan",
         _ => panic!("{method} {path} isn't in the specification as the tests have it"),
     };
     if let Err(why) = fits(answer, what) {

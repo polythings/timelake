@@ -122,7 +122,8 @@ impl Change {
         let steps = match self {
             Self::Append => {
                 append(&table, &NEW).await;
-                return crate::flush().await;
+                crate::flush().await;
+                return;
             }
             Self::Compaction => MaintainOptions { compact: true, ..steps },
             Self::Retention => MaintainOptions { retention: true, ..steps },

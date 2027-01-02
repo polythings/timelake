@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The writers that need a JVM: only on the machine of a run (infra/jvm.sh), never for the tests. -->
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>dev.timelake.bench</groupId>
+  <artifactId>jvmwriter</artifactId>
+  <version>1</version>
+  <properties>
+    <maven.compiler.release>17</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <buildDirectory>${project.basedir}/target</buildDirectory>
+    <arrow.version>20.0.0</arrow.version>
+    <paimon.version>2.1.1</paimon.version>
+    <hadoop.version>3.4.2</hadoop.version>
+    <awssdk.version>2.29.52</awssdk.version>
+    <hudi.version>1.2.1</hudi.version>
+  </properties>
+  <build>
+    <directory>${buildDirectory}</directory>
+  </build>
+  <dependencies>
+    <dependency><groupId>org.apache.arrow</groupId><artifactId>arrow-vector</artifactId><version>${arrow.version}</version></dependency>
+    <dependency><groupId>org.apache.arrow</groupId><artifactId>arrow-memory-unsafe</artifactId><version>${arrow.version}</version></dependency>
+    <dependency><groupId>com.fasterxml.jackson.core</groupId><artifactId>jackson-databind</artifactId><version>2.21.7</version></dependency>
+    <dependency><groupId>org.slf4j</groupId><artifactId>slf4j-simple</artifactId><version>2.0.17</version></dependency>
+    <dependency><groupId>org.apache.paimon</groupId><artifactId>paimon-bundle</artifactId><version>${paimon.version}</version></dependency>
+    <dependency><groupId>org.apache.paimon</groupId><artifactId>paimon-s3</artifactId><version>${paimon.version}</version></dependency>
+    <dependency><groupId>org.apache.hadoop</groupId><artifactId>hadoop-client-api</artifactId><version>${hadoop.version}</version></dependency>
+    <dependency><groupId>org.apache.hadoop</groupId><artifactId>hadoop-client-runtime</artifactId><version>${hadoop.version}</version></dependency>
+    <dependency><groupId>org.apache.hudi</groupId><artifactId>hudi-java-client</artifactId><version>${hudi.version}</version></dependency>
+    <dependency><groupId>org.apache.hadoop</groupId><artifactId>hadoop-aws</artifactId><version>${hadoop.version}</version>
+      <!-- 640 MB with every AWS service. The parts that S3 needs are below. -->
+      <exclusions><exclusion><groupId>software.amazon.awssdk</groupId><artifactId>bundle</artifactId></exclusion></exclusions>
+    </dependency>
+    <dependency><groupId>software.amazon.awssdk</groupId><artifactId>s3</artifactId><version>${awssdk.version}</version></dependency>
+    <dependency><groupId>software.amazon.awssdk</groupId><artifactId>s3-transfer-manager</artifactId><version>${awssdk.version}</version></dependency>
+    <dependency><groupId>software.amazon.awssdk</groupId><artifactId>sts</artifactId><version>${awssdk.version}</version></dependency>
+    <dependency><groupId>software.amazon.awssdk</groupId><artifactId>apache-client</artifactId><version>${awssdk.version}</version></dependency>
+    <dependency><groupId>software.amazon.awssdk</groupId><artifactId>netty-nio-client</artifactId><version>${awssdk.version}</version></dependency>
+    <!-- Hudi leaves these to Spark or Flink; the versions are those that it is built with. -->
+    <dependency><groupId>org.apache.avro</groupId><artifactId>avro</artifactId><version>1.11.4</version></dependency>
+    <dependency><groupId>org.apache.parquet</groupId><artifactId>parquet-avro</artifactId><version>1.13.1</version></dependency>
+    <dependency><groupId>org.apache.parquet</groupId><artifactId>parquet-hadoop</artifactId><version>1.13.1</version></dependency>
+    <dependency><groupId>com.esotericsoftware</groupId><artifactId>kryo-shaded</artifactId><version>4.0.2</version></dependency>
+    <dependency><groupId>org.apache.cassandra</groupId><artifactId>java-driver-core</artifactId><version>4.19.4</version></dependency>
+  </dependencies>
+</project>

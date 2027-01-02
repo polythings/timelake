@@ -26,7 +26,7 @@ rollups, join filters, planning. Was P10 of the performance plan.
 | # | Spec | Status | Versions |
 |---:|---|---|---|
 | 6 | [Last-value index](../0006-last-value-index.md) | In progress | 0.1.0, 0.5.0, unreleased |
-| 24 | [Pruning with long IN lists](../0024-in-list-pruning.md) | Done | 0.7.0 |
+| 24 | [Pruning with long IN lists](../0024-in-list-pruning.md) | Done | 0.7.0, unreleased |
 | 27 | [Materialized rollups](../0027-rollups.md) | Done | 0.5.0, 0.7.0, unreleased |
 
 <!-- specs:end -->

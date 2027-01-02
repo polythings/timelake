@@ -1,0 +1,30 @@
+sum of 1 column  no limit, 1 MiB        p50  0.59 s  p95  0.78  max  0.78  peak   497 MiB    421 requests,   247 connections,    11 segments sent again, 0 of 8 over 4 s
+sum of 1 column  32 limit, 1 MiB        p50  0.49 s  p95  0.51  max  0.51  peak   453 MiB    421 requests,    36 connections,     0 segments sent again, 0 of 8 over 4 s
+sum of 1 column  64 limit, 1 MiB        p50  0.42 s  p95  0.60  max  0.60  peak   478 MiB    421 requests,    91 connections,     2 segments sent again, 0 of 8 over 4 s
+sum of 1 column  128 limit, 1 MiB       p50  0.56 s  p95  0.66  max  0.66  peak   488 MiB    421 requests,   164 connections,     9 segments sent again, 0 of 8 over 4 s
+sum of 1 column  256 limit, 1 MiB       p50  0.62 s  p95  0.82  max  0.82  peak   509 MiB    421 requests,   251 connections,     4 segments sent again, 0 of 8 over 4 s
+sum of 1 column  no limit, 4 MiB        p50  0.41 s  p95  0.53  max  0.53  peak   481 MiB    121 requests,    72 connections,     0 segments sent again, 0 of 8 over 4 s
+sum of 1 column  32 limit, 4 MiB        p50  0.37 s  p95  0.47  max  0.47  peak   469 MiB    121 requests,    35 connections,     0 segments sent again, 0 of 8 over 4 s
+sum of 1 column  64 limit, 4 MiB        p50  0.38 s  p95  0.49  max  0.49  peak   482 MiB    121 requests,    71 connections,     0 segments sent again, 0 of 8 over 4 s
+sum of 1 column  128 limit, 4 MiB       p50  0.39 s  p95  0.46  max  0.46  peak   484 MiB    121 requests,    71 connections,     0 segments sent again, 0 of 8 over 4 s
+sum of 1 column  256 limit, 4 MiB       p50  0.39 s  p95  0.49  max  0.49  peak   483 MiB    121 requests,    72 connections,     5 segments sent again, 0 of 8 over 4 s
+sum of 1 column  no limit, 8 MiB        p50  0.41 s  p95  0.49  max  0.49  peak   503 MiB     73 requests,    43 connections,     0 segments sent again, 0 of 8 over 4 s
+sum of 1 column  64 limit, 8 MiB        p50  0.41 s  p95  0.46  max  0.46  peak   492 MiB     73 requests,    43 connections,     0 segments sent again, 0 of 8 over 4 s
+sum of 1 column  no limit, whole MiB    p50  0.40 s  p95  0.43  max  0.43  peak   501 MiB     56 requests,    35 connections,     0 segments sent again, 0 of 8 over 4 s
+sum of 1 column  64 limit, whole MiB    p50  0.40 s  p95  0.47  max  0.47  peak   503 MiB     56 requests,    35 connections,     0 segments sent again, 0 of 8 over 4 s
+sum of 1 column  cache off              p50  0.33 s  p95  0.35  max  0.35  peak   227 MiB     56 requests,    35 connections,     0 segments sent again, 0 of 8 over 4 s
+sum of 3         no limit, 1 MiB        p50  5.24 s  p95  5.34  max  5.34  peak   958 MiB   1116 requests,   676 connections,   127 segments sent again, 8 of 8 over 4 s
+sum of 3         32 limit, 1 MiB        p50  1.12 s  p95  1.16  max  1.16  peak   570 MiB   1101 requests,    36 connections,     0 segments sent again, 0 of 8 over 4 s
+sum of 3         64 limit, 1 MiB        p50  0.81 s  p95  0.95  max  0.95  peak   601 MiB   1099 requests,    80 connections,     3 segments sent again, 0 of 8 over 4 s
+sum of 3         128 limit, 1 MiB       p50  0.98 s  p95  1.07  max  1.07  peak   773 MiB   1109 requests,   151 connections,    23 segments sent again, 0 of 8 over 4 s
+sum of 3         256 limit, 1 MiB       p50  1.10 s  p95  1.25  max  1.25  peak   927 MiB   1115 requests,   328 connections,    52 segments sent again, 0 of 8 over 4 s
+sum of 3         no limit, 4 MiB        p50  0.87 s  p95  0.98  max  0.98  peak   840 MiB    302 requests,   186 connections,     8 segments sent again, 0 of 8 over 4 s
+sum of 3         32 limit, 4 MiB        p50  0.77 s  p95  0.86  max  0.86  peak   684 MiB    301 requests,    35 connections,     0 segments sent again, 0 of 8 over 4 s
+sum of 3         64 limit, 4 MiB        p50  0.80 s  p95  0.84  max  0.84  peak   801 MiB    302 requests,    72 connections,     5 segments sent again, 0 of 8 over 4 s
+sum of 3         128 limit, 4 MiB       p50  0.86 s  p95  1.02  max  1.02  peak   844 MiB    302 requests,   136 connections,     7 segments sent again, 0 of 8 over 4 s
+sum of 3         256 limit, 4 MiB       p50  0.86 s  p95  0.90  max  0.90  peak   868 MiB    302 requests,   182 connections,    13 segments sent again, 0 of 8 over 4 s
+sum of 3         no limit, 8 MiB        p50  0.86 s  p95  0.90  max  0.90  peak   854 MiB    152 requests,    94 connections,     2 segments sent again, 0 of 8 over 4 s
+sum of 3         64 limit, 8 MiB        p50  0.82 s  p95  0.87  max  0.87  peak   804 MiB    152 requests,    67 connections,     0 segments sent again, 0 of 8 over 4 s
+sum of 3         no limit, whole MiB    p50  0.92 s  p95  0.97  max  0.97  peak  1016 MiB     56 requests,    35 connections,     0 segments sent again, 0 of 8 over 4 s
+sum of 3         64 limit, whole MiB    p50  0.93 s  p95  0.97  max  0.97  peak  1024 MiB     56 requests,    35 connections,     0 segments sent again, 0 of 8 over 4 s
+sum of 3         cache off              p50  0.92 s  p95  0.95  max  0.95  peak   507 MiB     56 requests,    35 connections,     0 segments sent again, 0 of 8 over 4 s

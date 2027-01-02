@@ -6,6 +6,7 @@ export const FAILED_TITLE = "Failed or timed out"
 
 /** Systems without any result and why, then the queries that failed or timed out, by reader. */
 export function FailedPanel({ missing, failed }: { missing: Missing[]; failed: Failure[] }) {
+  const limit = failed.find((f) => f.limit)?.limit
   const byEngine = Map.groupBy(failed, (f) => f.engine)
   return (
     <Panel title="Per reader">
@@ -29,6 +30,12 @@ export function FailedPanel({ missing, failed }: { missing: Missing[]; failed: F
             </li>
           ))}
       </ul>
+      {limit && (
+        <p className="mt-2 text-xs text-muted-foreground">
+          A query times out if its first run and its repeats together take more than {limit} s. The limit is the same
+          for every system.
+        </p>
+      )}
       <TimeoutsInDoubt names={failed.flatMap((f) => (f.doubtful ? [f.engine] : []))} />
     </Panel>
   )

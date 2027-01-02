@@ -160,6 +160,59 @@ fn duckdb_is_not_sent_to_an_index_that_does_not_count() {
     assert!(out.contains(&format!("v{}.metadata.json", version + 1)) && !out.contains("read_parquet"), "{out}");
 }
 
+/// Each run with a limit computes a part of what is due, and says whether more is left.
+#[test]
+fn a_refresh_goes_on_with_the_next_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let warehouse = dir.path().join("warehouse");
+    let csv = dir.path().join("readings.csv");
+    let csv_path = csv.to_str().unwrap();
+    std::fs::write(&csv, "time,device,value\n2026-01-09T00:00:00Z,1,1.5\n").unwrap();
+    timelake(&warehouse, &["import", "iot.readings", csv_path, "--time-column", "time", "--series-key", "device"]);
+    let create = "CREATE MATERIALIZED ROLLUP iot.daily AS SELECT device, time_bucket(INTERVAL '1 day', time) AS day, \
+                  max(value) AS peak FROM iot.readings GROUP BY device, day";
+    timelake(&warehouse, &["sql", create]);
+    let days = [1, 2, 3, 4].map(|day| format!("2026-01-0{day}T00:00:00Z,1,{day}.0\n")).concat();
+    std::fs::write(&csv, format!("time,device,value\n{days}")).unwrap();
+    timelake(&warehouse, &["append", "iot.readings", csv_path]);
+
+    let more = "; more to refresh, run again";
+    for limit in [["--max-refresh-values", "1"], ["--max-refresh-values", "1"], ["--max-refresh-time", "10m"]] {
+        let (out, _) = timelake(&warehouse, &[&["maintain", "iot.readings", "--no-compact"], &limit[..]].concat());
+        assert_eq!(out.contains(more), limit[1] == "1", "{limit:?}: {out}");
+        assert!(out.contains("refreshed 1 rollups"), "{limit:?}: {out}");
+    }
+    let (out, _) =
+        timelake(&warehouse, &["sql", "--format", "csv", "SELECT count(*) AS n, sum(peak) AS s FROM iot.daily"]);
+    assert_eq!(out, "n,s\n5,11.5\n");
+    let (_, err) = failing(&warehouse, &["maintain", "--max-refresh-time", "soon"]);
+    assert!(err.contains("--max-refresh-time"), "{err}");
+}
+
+/// A rollup that is only defined is named until maintenance has filled it.
+#[test]
+fn rollups_without_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let warehouse = dir.path().join("warehouse");
+    let csv = dir.path().join("readings.csv");
+    std::fs::write(&csv, "time,device,value\n2026-01-01T00:00:00Z,1,1.5\n2026-01-02T00:00:00Z,1,2.5\n").unwrap();
+    let csv = csv.to_str().unwrap();
+    timelake(&warehouse, &["import", "iot.readings", csv, "--time-column", "time", "--series-key", "device"]);
+    let create = "CREATE MATERIALIZED ROLLUP IF NOT EXISTS iot.daily AS \
+                  SELECT device, time_bucket(INTERVAL '1 day', time) AS day, max(value) AS peak \
+                  FROM iot.readings GROUP BY device, day WITH NO DATA";
+    let (out, _) = timelake(&warehouse, &["sql", "--format", "csv", create]);
+    assert_eq!(out, "rollup,rows,rows_skipped,more_to_refresh\niot.daily,0,0,true\n");
+    let (out, _) = timelake(&warehouse, &["info", "iot.readings"]);
+    assert!(out.contains("rollup iot.daily: it doesn't have all of its buckets yet"), "{out}");
+    let (out, _) = timelake(&warehouse, &["maintain", "iot.readings", "--no-rollups"]);
+    assert!(out.contains("rollup iot.daily isn't finished: it doesn't have all of its buckets yet"), "{out}");
+    let (out, _) = timelake(&warehouse, &["maintain", "iot.readings", "--max-refresh-time", "1m"]);
+    assert!(out.contains("refreshed 1 rollups (2 rows)") && !out.contains("isn't finished"), "{out}");
+    let (out, _) = timelake(&warehouse, &["sql", "--format", "csv", create]);
+    assert_eq!(out, "rollup,rows,rows_skipped,more_to_refresh\niot.daily,0,0,false\n");
+}
+
 #[test]
 fn rollups_from_sql() {
     let dir = tempfile::tempdir().unwrap();
@@ -177,7 +230,10 @@ fn rollups_from_sql() {
                   FROM iot.readings GROUP BY device, day; \
                   SELECT device, peak FROM iot.daily ORDER BY device, day";
     let (out, _) = timelake(&warehouse, &["sql", "--format", "csv", create]);
-    assert_eq!(out, "rollup,rows,rows_skipped\niot.daily,3,0\ndevice,peak\n1,2.5\n2,10.0\n2,11.0\n");
+    assert_eq!(
+        out,
+        "rollup,rows,rows_skipped,more_to_refresh\niot.daily,3,0,false\ndevice,peak\n1,2.5\n2,10.0\n2,11.0\n"
+    );
 
     write("2026-01-01T12:00:00Z,1,9.0\n");
     timelake(&warehouse, &["append", "iot.readings", csv_path]);
@@ -302,6 +358,25 @@ fn upgrade_and_rollback() {
 /// Runs `timelake -w <warehouse> <args…>`, expecting it to fail; returns stderr.
 fn fails(warehouse: &Path, args: &[&str]) -> String {
     failing(warehouse, args).1
+}
+
+/// The query fails once its rows are in temporary files, while other threads still write and read some.
+#[test]
+fn a_failed_query_leaves_no_temporary_files() {
+    const QUERY: &str = "SELECT sum(r / (v - 1500000)) FROM (SELECT v, row_number() OVER (ORDER BY v) AS r FROM \
+                         (SELECT (value * 7919) % 3000017 AS v FROM generate_series(1, 3000000)))";
+    let dir = tempfile::tempdir().unwrap();
+    let temporary = dir.path().join("temporary");
+    std::fs::create_dir(&temporary).unwrap();
+    for _ in 0..5 {
+        let mut query = Command::new(env!("CARGO_BIN_EXE_timelake"));
+        query.arg("-w").arg(dir.path().join("warehouse")).args(["sql", "--set", "memory-limit=34000000", QUERY]);
+        let ended = query.env("TMPDIR", &temporary).output().unwrap();
+        let said = String::from_utf8_lossy(&ended.stderr);
+        assert!(!ended.status.success() && said.contains("Divide by zero"), "{said}");
+        let left: Vec<_> = temporary.read_dir().unwrap().map(|entry| entry.unwrap().path()).collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
 }
 
 #[test]

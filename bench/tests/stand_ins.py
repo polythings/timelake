@@ -1,19 +1,34 @@
-"""Stand-ins for the database servers, for ``test_clock.py``: they answer its queries, and nothing else.
+"""Stand-ins for the database servers: they answer the queries of ``SQL``, and nothing else.
 
-``python stand_ins.py`` serves PostgreSQL's protocol and InfluxDB's Arrow Flight, and prints their ports.
+``python stand_ins.py`` serves PostgreSQL's protocol, InfluxDB's Arrow Flight, and IoTDB's sessions, and prints their
+ports. The files that ClickHouse and QuestDB make over HTTP are only for ``test_export.py``.
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import http.server
+import io
 import json
 import socketserver
 import struct
 import threading
-from typing import ClassVar, override
+import urllib.parse
+from typing import TYPE_CHECKING, ClassVar, override
 
 import pyarrow as pa
+import pyarrow.csv as pacsv
+import pyarrow.parquet as pq
+from iotdb.thrift.common.ttypes import TSStatus
+from iotdb.thrift.rpc import IClientRPCService
+from iotdb.thrift.rpc.ttypes import TSExecuteStatementResp, TSFetchResultsResp, TSOpenSessionResp
 from pyarrow import flight
+from thrift.protocol import TBinaryProtocol
+from thrift.server import TServer
+from thrift.transport import TSocket, TTransport
+
+if TYPE_CHECKING:
+    from iotdb.thrift.rpc.ttypes import TSExecuteStatementReq
 
 TIMES = [dt.datetime(2026, 1, 1, minute=m, tzinfo=dt.timezone.utc) for m in range(3)]
 ROWS = pa.table(
@@ -41,6 +56,16 @@ def answer_to(sql: str) -> pa.Table | None:
     return next((ANSWERS[kind] for kind, query in SQL.items() if query == sql), None)
 
 
+def file_of(answer: pa.Table, file_format: str) -> bytes:
+    """An answer as a file: ``parquet``, or ``csv`` with a header."""
+    out = io.BytesIO()
+    if file_format == "parquet":
+        pq.write_table(answer, out)
+    else:
+        pacsv.write_csv(answer, out)
+    return out.getvalue()
+
+
 class Postgres(socketserver.StreamRequestHandler):
     """As much of PostgreSQL's protocol as psycopg needs for a statement, with answers in the binary format."""
 
@@ -63,14 +88,34 @@ class Postgres(socketserver.StreamRequestHandler):
             body = self.rfile.read(self.number() - 4)
             if kind == b"P":
                 sql = body.split(b"\0")[1].decode()
-            self.reply(kind, answer_to(sql))
+            if kind == b"Q":
+                sql = body.rstrip(b"\0").decode()
+            if kind in {b"E", b"Q"} and sql.startswith("COPY ("):
+                self.copy(sql)
+                if kind == b"Q":
+                    self.send(b"Z", b"I")
+                continue
+            nothing = sql.endswith(" LIMIT 0")
+            answer = answer_to(sql.removesuffix(" LIMIT 0"))
+            self.reply(kind, answer.slice(0, 0) if answer and nothing else answer)
+
+    def copy(self, sql: str) -> None:
+        """Sends an answer as CSV, a few bytes at a time: a piece needn't end where a row does."""
+        answer = answer_to(sql.removeprefix("COPY (").removesuffix(") TO STDOUT (FORMAT csv, HEADER)"))
+        assert answer is not None, sql
+        rows = file_of(answer, "csv")
+        self.send(b"H", struct.pack("!bh", 0, answer.num_columns) + b"\0\0" * answer.num_columns)
+        for start in range(0, len(rows), 7):
+            self.send(b"d", rows[start : start + 7])
+        self.send(b"c")
+        self.send(b"C", f"COPY {answer.num_rows}\0".encode())
 
     def number(self) -> int:
         """Reads a message's length."""
         return struct.unpack("!i", self.rfile.read(4))[0]
 
     def reply(self, kind: bytes, answer: pa.Table | None) -> None:
-        """Answers one message; a statement sent by itself (``Q``) is a setting."""
+        """Answers one message; a statement sent by itself (``Q``) is a setting, or asks only for the columns."""
         match kind:
             case b"P":
                 self.send(b"1")
@@ -86,6 +131,9 @@ class Postgres(socketserver.StreamRequestHandler):
                     fields = b"".join(struct.pack("!i", len(v)) + v for v in values)
                     self.send(b"D", struct.pack("!h", len(values)) + fields)
                 self.send(b"C", f"SELECT {answer.num_rows}\0".encode())
+            case b"Q" if answer is not None:
+                self.describe(answer)
+                self.send(b"C", b"SELECT 0\0")
             case b"E" | b"Q":
                 self.send(b"C", b"SET\0")
         if kind in {b"S", b"Q"}:
@@ -126,12 +174,138 @@ class Influx(flight.FlightServerBase):
         return flight.RecordBatchStream(answer_to(json.loads(ticket.ticket)["sql_query"]))
 
 
+class IoTDB:
+    """IoTDB's sessions: rows come in blocks of two, the first with the answer and the others when asked for."""
+
+    KINDS: ClassVar[dict[pa.DataType, tuple[int, str, int, str]]] = {
+        pa.timestamp("us", tz="UTC"): (8, "TIMESTAMP", 2, ">i8"),
+        pa.float64(): (4, "DOUBLE", 2, ">f8"),
+    }
+    """A type's number, its name, how a column of it is encoded, and its numbers."""
+    TEXT = (11, "STRING", 3, "")
+
+    def __init__(self) -> None:
+        self.rest: list[bytes] = []
+
+    def openSession(self, _: object) -> TSOpenSessionResp:  # noqa: N802 (the protocol's name)
+        return TSOpenSessionResp(TSStatus(200), 3, 1)
+
+    def requestStatementId(self, _: int) -> int:  # noqa: N802 (the protocol's name)
+        return 1
+
+    def executeQueryStatementV2(self, request: TSExecuteStatementReq) -> TSExecuteStatementResp:  # noqa: N802 (the protocol's name)
+        answer = answer_to(request.statement or "")
+        if answer is None:
+            return TSExecuteStatementResp(TSStatus(701, message="Unknown statement"))
+        kinds = [self.KINDS.get(t, self.TEXT)[1] for t in answer.schema.types]
+        first, *self.rest = [self.block(answer.slice(at, 2)) for at in range(0, max(answer.num_rows, 1), 2)]
+        return TSExecuteStatementResp(
+            TSStatus(200),
+            queryId=1,
+            columns=answer.schema.names,
+            dataTypeList=kinds,
+            queryResult=[first],
+            moreData=bool(self.rest),
+        )
+
+    def fetchResultsV2(self, _: object) -> TSFetchResultsResp:  # noqa: N802 (the protocol's name)
+        block = self.rest.pop(0)
+        return TSFetchResultsResp(TSStatus(200), True, True, queryResult=[block], moreData=bool(self.rest))
+
+    def block(self, rows: pa.Table) -> bytes:
+        """Rows as the server serializes them."""
+        kinds = [self.KINDS.get(t, self.TEXT) for t in rows.schema.types]
+        head = struct.pack(">i", len(kinds)) + bytes(k[0] for k in kinds) + struct.pack(">i", rows.num_rows)
+        times = b"\0" + bytes(8 * rows.num_rows)
+        return head + bytes([2, *(k[2] for k in kinds)]) + times + b"".join(map(self.column, rows.columns, kinds))
+
+    def column(self, values: pa.ChunkedArray, kind: tuple[int, str, int, str]) -> bytes:
+        """A column without nulls."""
+        if kind == self.TEXT:
+            texts = [str(v).encode() for v in values.to_pylist()]
+            return b"\0" + b"".join(struct.pack(">i", len(t)) + t for t in texts)
+        if pa.types.is_timestamp(values.type):
+            values = values.cast(pa.timestamp("ms", tz="UTC")).cast(pa.int64())
+        return b"\0" + values.to_numpy().astype(kind[3]).tobytes()
+
+
+def serve_iotdb() -> int:
+    """Serves IoTDB's sessions in a thread; the port."""
+    socket = TSocket.TServerSocket("127.0.0.1", 0)
+    socket.listen()
+    server = TServer.TThreadedServer(
+        IClientRPCService.Processor(IoTDB()),
+        socket,
+        TTransport.TFramedTransportFactory(),
+        TBinaryProtocol.TBinaryProtocolAcceleratedFactory(),
+        daemon=True,
+    )
+    vars(socket)["listen"] = lambda: None  # it listens already
+    threading.Thread(target=server.serve, daemon=True).start()
+    assert socket.handle
+    return socket.handle.getsockname()[1]
+
+
+class Files(http.server.BaseHTTPRequestHandler):
+    """The files that ClickHouse and QuestDB make of a query, sent in chunks as they send them."""
+
+    protocol_version = "HTTP/1.1"
+    asked: ClassVar[list[dict[str, str]]] = []
+    """The parameters of every request for a file."""
+
+    @override
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+    @property
+    def parameters(self) -> dict[str, str]:
+        """What the address asks for."""
+        return dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query))
+
+    def do_GET(self) -> None:
+        """QuestDB's ``/exp``."""
+        assert self.path.startswith("/exp?")
+        self.file(self.parameters["query"], self.parameters["fmt"])
+
+    def do_POST(self) -> None:
+        """A statement to ClickHouse: what its client asks when it connects, or a query for a file."""
+        sql = self.rfile.read(int(self.headers["Content-Length"])).decode()
+        if "version()" in sql:
+            self.chunks(b"26.8.28.14\tUTC\n")
+        elif "system.settings" in sql:
+            self.chunks(b"")
+        elif " AS check" in sql:
+            self.chunks(b"\x01\x01\x05check\x05UInt8\x01")
+        else:
+            query, _, file_format = sql.rpartition("\n FORMAT ")
+            self.file(query, {"Parquet": "parquet", "CSVWithNames": "csv"}[file_format])
+
+    def file(self, sql: str, file_format: str) -> None:
+        """Answers with the rows of a query."""
+        self.asked.append(self.parameters)
+        answer = answer_to(sql)
+        assert answer is not None, sql
+        self.chunks(file_of(answer, file_format))
+
+    def chunks(self, body: bytes) -> None:
+        """Sends a body whose length isn't said before."""
+        self.send_response(200)
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        for start in range(0, len(body), 100):
+            piece = body[start : start + 100]
+            self.wfile.write(f"{len(piece):x}\r\n".encode() + piece + b"\r\n")
+        self.wfile.write(b"0\r\n\r\n")
+
+
 def main() -> None:
-    """Serves both until the process is stopped."""
+    """Serves them until the process is stopped."""
     postgres = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Postgres)
     influx = Influx("grpc+tcp://127.0.0.1:0")
     threading.Thread(target=postgres.serve_forever, daemon=True).start()
-    print(json.dumps({"postgres": postgres.server_address[1], "influx": influx.port}), flush=True)
+    print(
+        json.dumps({"postgres": postgres.server_address[1], "influx": influx.port, "iotdb": serve_iotdb()}), flush=True
+    )
     influx.serve()
 
 

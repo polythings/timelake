@@ -5,14 +5,14 @@ import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import path from "node:path"
 
 import { Lake, TableWriter, memoryStore, r2Store, type MaintainReport, type R2BucketLike } from "../src/index"
-import { buildFixture, type Fixture } from "./fixture"
+import { buildFixture, PROGRAMS_MS, testPrograms, type Fixture } from "./fixture"
 import { dirStore } from "./store"
 
 let fx: Fixture
 
 beforeAll(() => {
   fx = buildFixture()
-})
+}, PROGRAMS_MS)
 afterAll(() => fx?.close())
 
 const count = (table: string) => Number(fx.sql(`SELECT count(*) AS n FROM ${table}`)[0]?.n)
@@ -57,7 +57,7 @@ test("rows appended from JavaScript read back in the engine and the client", asy
   expect(fx.cli("info", "iot.live")).toContain("files")
 })
 
-test("the engine and the client find a warehouse whose name has a space", async () => {
+testPrograms("the engine and the client find a warehouse whose name has a space", async () => {
   const spaced = buildFixture("my lake")
   try {
     const latest = () => new Lake(spaced.url).table("iot.readings").latest()
@@ -128,6 +128,20 @@ test("values are written as they are, or not at all", async () => {
   await writer.append([{ time, price: "1.23", n: 2, name: 5 }])
   const rows = fx.sql("SELECT CAST(time AS VARCHAR) AS time, CAST(price AS VARCHAR) AS price, n, name FROM iot.exact")
   expect(rows).toEqual([{ time, price: "1.23", n: 2, name: "5" }])
+})
+
+test("NaN, infinity, and invalid Dates never become null", async () => {
+  const schema = "time:timestamptz,value:double,n:long,price:decimal(10,2),seen:timestamptz"
+  fx.cli("create", "iot.nan", "--schema", schema, "--time-column", "time")
+  const writer = new TableWriter(dirStore(fx.dir), fx.url, "iot.nan")
+  await writer.append([Number.NaN, Infinity, -Infinity, null].map((value, time) => ({ time, value })))
+  const rows = fx.sql("SELECT CAST(value AS VARCHAR) AS value FROM iot.nan ORDER BY time")
+  expect(rows.map((r) => r.value ?? null)).toEqual(["NaN", "inf", "-inf", null])
+  for (const value of [Number.NaN, Infinity, -Infinity])
+    for (const column of ["n", "price"])
+      await expect(writer.append([{ time: 9, [column]: value }])).rejects.toThrow(/can't be stored/)
+  await expect(writer.append([{ time: 9, seen: new Date("no date") }])).rejects.toThrow(/seen: invalid Date/)
+  expect(count("iot.nan")).toBe(4)
 })
 
 test("bad rows are rejected before anything is written", async () => {
@@ -258,6 +272,10 @@ test("appends compact small files inline, and maintain compacts the rest", async
     partitionsTakenForDropped: true,
     rollupsRefreshed: true,
     rollupRows: true,
+    rollupRowsBySeries: true,
+    rowsLost: true,
+    moreToRefresh: true,
+    rollupsUnfinished: true,
     rollupRowsSkipped: true,
     indexBuilt: true,
     indexBytesRead: true,
@@ -267,6 +285,7 @@ test("appends compact small files inline, and maintain compacts the rest", async
     objectsKept: true,
     objectsOutside: true,
     batchIdFilesLost: true,
+    timesPutInOrder: true,
     seconds: true,
     version: true,
   } satisfies Record<keyof MaintainReport, true>

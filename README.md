@@ -91,7 +91,7 @@ SELECT * FROM iceberg_scan('s3://lake/wh/iot/readings');   -- reads metadata/ver
 | **Warehouse** | A root location. Tables live at `<warehouse>/<namespace>/<table>/`. |
 | **Time-series table** | Has a `time_column` (required, NOT NULL) and optionally a `series_key` (e.g. `device_id`). Partitioned by `chunk` (hour/day/month) and sorted by `(series_key…, time)`. |
 | **Plain table** | No time column: device metadata, dimensions. Unpartitioned. |
-| **Commit** | Every `append` is one atomic Iceberg snapshot. Commits use put-if-absent on `vN.metadata.json`, so concurrent writers are safe without a catalog service. |
+| **Commit** | Every `append` is atomic: all of its rows come with one Iceberg snapshot, or none do. Appends that wait for each other in one process can share it. Commits use put-if-absent on `vN.metadata.json`, so concurrent writers are safe without a catalog service. |
 | **Last-value index** | A small Parquet file per snapshot with the newest row per series. Used by `latest()` and by automatic query rewrites. |
 | **Maintenance** | Size-tiered compaction inline after appends; full re-sort/dedup, retention and snapshot expiry via `maintain`. |
 
@@ -107,6 +107,7 @@ SELECT * FROM iceberg_scan('s3://lake/wh/iot/readings');   -- reads metadata/ver
 | `timelake.auto-maintain-by` | `one-append` | With several writers, one append does the maintenance that is due, not all of them (`every-append`) |
 | `timelake.compact-min-files` | `8` | Inline compaction merges a size tier once it has this many files |
 | `timelake.compact-cold-after` | `1h` | Inline maintenance rewrites a partition whole once newer data is this far past its end (`off`: size tiers only) |
+| `timelake.inline-maintenance-values` | 15,000,000 | Inline maintenance after one append stops refreshing rollups after reading about this many values (rows × columns) of the table, and the next appends go on (`off`: it refreshes all that is due) |
 | `timelake.read-dedup` | as `timelake.dedup` | The Timelake reader returns only the latest write of each `(series, time)`; `SET timelake.read_dedup = false` per session |
 | `timelake.target-file-size-bytes` | 256 MiB | Compaction output size |
 | `timelake.row-group-rows` | 1048576 | Parquet row group size (page indexes keep single-series reads selective) |

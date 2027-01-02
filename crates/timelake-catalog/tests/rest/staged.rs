@@ -339,6 +339,25 @@ async fn of_two_that_staged_a_table_one_creates_it() {
     assert_eq!(client.get(TABLE).await.1, created);
 }
 
+/// The client writes the files between staging the table and creating it, which can take long, and its clock and the
+/// catalog's can differ.
+#[tokio::test]
+async fn the_first_rows_can_be_older_than_a_minute_or_from_a_clock_that_is_ahead() {
+    // The second is a table without a time column.
+    for properties in [by_device(), json!({"owner": "ada"})] {
+        for from_now_ms in [-600_000, 600_000] {
+            let (store, client) = empty().await;
+            let staged = stage(&client, &properties).await;
+            let mut first = snapshot(&store, &staged, &[(0, 1, 1.0)], Writes::Data).await;
+            first["timestamp-ms"] = json!(first["timestamp-ms"].as_i64().unwrap() + from_now_ms);
+            let (status, created) = client.post(TABLE, &create(&staged, Some(&first))).await;
+            assert_eq!(status, 200, "{from_now_ms}, {properties}: {created}");
+            serde_json::from_value::<TableMetadata>(created["metadata"].clone()).unwrap();
+            assert_eq!(rows(&store).await, "|0|1|1.0|");
+        }
+    }
+}
+
 /// A client that doesn't know what became of its commit can send it again: the table is there once, with its rows once.
 #[tokio::test]
 async fn a_commit_that_is_repeated_creates_one_table() {

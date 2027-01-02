@@ -18,11 +18,11 @@
     "title": "Commits",
     "area": "Tables and storage",
     "status": "done",
-    "updated": "2026-12-25",
+    "updated": "2026-12-26",
     "versions": ["0.1.0", "0.2.0", "unreleased"],
     "summary": "Every append, compaction and upgrade is one atomic Iceberg commit, made by Timelake's own commit layer on iceberg-rust's public types. Concurrent writers are safe without a catalog service: a conflicting commit is rebased and retried. Commits take three steps: everything uploaded in parallel, one conditional write, and a listing that confirms it.",
     "related": [1, 3, 11],
-    "issues": [26, 39, 312, 518],
+    "issues": [26, 39, 312, 518, 583, 744],
     "milestones": ["v0", "fast-first-queries", "real-data", "technical-preview"]
   },
   {
@@ -34,8 +34,8 @@
     "updated": "2026-12-25",
     "versions": ["0.1.0", "unreleased"],
     "summary": "Tables are committed through the object store alone: `vN.metadata.json` written with put-if-absent, plus a version hint, in the layout of Iceberg's Hadoop catalog. Plain DuckDB and Spark read the tables with no catalog service, and concurrent writers need nothing but the bucket.",
-    "related": [2, 7, 32],
-    "issues": [],
+    "related": [2, 7, 22, 32],
+    "issues": [469],
     "milestones": ["v0"]
   },
   {
@@ -70,11 +70,11 @@
     "title": "Last-value index",
     "area": "Tables and storage",
     "status": "in-progress",
-    "updated": "2026-12-25",
+    "updated": "2026-12-26",
     "versions": ["0.1.0", "0.5.0", "unreleased"],
     "summary": "The latest row of every series, kept in a small Parquet file per snapshot, so \"the current state of every device\" is answered in a few requests instead of a scan. Latest-row queries are rewritten onto it automatically. It works at hundreds of thousands of series; making its cost per commit independent of the series count is open.",
     "related": [4, 7, 12, 19, 21],
-    "issues": [19, 57, 119, 120, 288, 290, 361, 366, 481, 555],
+    "issues": [19, 57, 119, 120, 288, 290, 361, 366, 481, 555, 618],
     "milestones": ["v0", "millions-of-series"]
   },
   {
@@ -109,7 +109,7 @@
     "title": "Settings",
     "area": "Tables and storage",
     "status": "done",
-    "updated": "2026-10-20",
+    "updated": "2026-12-30",
     "versions": ["0.5.0", "unreleased"],
     "summary": "Every engine feature has a setting that turns it on or off or picks its behaviour, at the table, session or call level, declared once in a registry that drives validation, `SHOW`, the CLI and the docs.",
     "related": [4, 21],
@@ -161,7 +161,7 @@
     "title": "Writes from WebAssembly",
     "area": "Writing",
     "status": "done",
-    "updated": "2026-12-25",
+    "updated": "2026-12-26",
     "versions": ["0.6.0", "unreleased"],
     "summary": "Append to and maintain tables from Cloudflare Workers and other JavaScript runtimes: the shared write path (rows, file writer, Iceberg manifests, commits, maintenance) in `timelake-format`, driven by `@timelake/client` through a store. Built and measured in workerd.",
     "related": [2, 7, 19],
@@ -174,11 +174,11 @@
     "title": "Hot tier and seconds-fresh reads",
     "area": "Writing",
     "status": "planned",
-    "updated": "2026-10-12",
+    "updated": "2026-12-26",
     "versions": [],
     "summary": "Data visible to the Timelake reader within about a second of being written, before it is committed to the lake. Freshness comes in three modes: lake only (built), an object-store WAL (about 1 s, no extra infrastructure), and a managed hot store (sub-second); the reader merges the hot tier after each commit's WAL high-water mark.",
     "related": [11, 21, 36],
-    "issues": [40, 53, 86, 107],
+    "issues": [40, 53, 86, 107, 611],
     "milestones": ["fresh-data", "technical-preview"]
   },
   {
@@ -186,12 +186,12 @@
     "slug": "0015-backfill",
     "title": "Backfill",
     "area": "Writing",
-    "status": "planned",
-    "updated": "2026-10-11",
-    "versions": [],
-    "summary": "Load months or years of history into a live table with one command: written in the final layout, staged on an Iceberg branch, validated, published atomically, resumable, with rollups refreshed afterwards. Existing rows win on conflict by default.",
-    "related": [14, 16, 19],
-    "issues": [],
+    "status": "in-progress",
+    "updated": "2026-12-26",
+    "versions": ["unreleased"],
+    "summary": "Load months or years of history into a table that is in use: written in the final layout beside the table, published in one commit, resumable, with rollups refreshed afterwards. Existing rows win on conflict by default. What it costs should depend on the rows that are loaded, not on the size of the table.",
+    "related": [2, 14, 16, 19, 27],
+    "issues": [679, 680],
     "milestones": ["data-lifecycle", "technical-preview"]
   },
   {
@@ -213,7 +213,7 @@
     "title": "Deletes",
     "area": "Writing",
     "status": "planned",
-    "updated": "2026-10-11",
+    "updated": "2026-12-24",
     "versions": [],
     "summary": "Deletes never mutate data: a logical delete adds deletion vectors and an audit record and can be undone; retention drops whole partitions (built); a purge is the explicit, audited, irreversible exception.",
     "related": [18, 27],
@@ -226,11 +226,11 @@
     "title": "GDPR erasure",
     "area": "Writing",
     "status": "planned",
-    "updated": "2026-10-11",
+    "updated": "2026-12-26",
     "versions": [],
     "summary": "Erasure of a data subject: an immediate logical delete across every table, then a batched physical purge (daily by default, `--now` on demand, alerts past 7 days) that reaches every copy, verified and certified without logging personal data.",
     "related": [17, 35],
-    "issues": [],
+    "issues": [353, 575],
     "milestones": ["data-lifecycle", "technical-preview"]
   },
   {
@@ -252,7 +252,7 @@
     "title": "Maintenance runs, retention and expiry",
     "area": "Maintenance",
     "status": "in-progress",
-    "updated": "2026-12-25",
+    "updated": "2026-12-26",
     "versions": ["0.1.0", "0.3.0", "0.5.0", "unreleased"],
     "summary": "The jobs Timelake replaces Glue with (compaction, rollup refresh, retention, snapshot expiry and file cleanup) run inline after appends when thresholds are met, or as one stateless `timelake maintain` command. Nothing outside Timelake has to be scheduled. Orphan-file cleanup and sharded runs are open.",
     "related": [13, 19, 27],
@@ -265,11 +265,11 @@
     "title": "Timelake reader",
     "area": "Reading",
     "status": "in-progress",
-    "updated": "2026-12-25",
+    "updated": "2027-01-02",
     "versions": ["0.1.0", "unreleased"],
     "summary": "The Timelake reader (CLI, Rust, Python, and a WebAssembly reader for JavaScript) runs SQL on DataFusion over Timelake tables, and uses what a generic engine doesn't know: dedup on read, the last-value index, rollup routing, series-aware scans, time-series functions, and I/O tuned for object storage. Plain DuckDB still reads the same tables ([spec 1](0001-iceberg-tables.md)).",
     "related": [1, 6, 12, 22, 27, 33],
-    "issues": [17, 32, 36, 56, 62, 285, 286, 291, 541],
+    "issues": [17, 32, 36, 56, 62, 285, 286, 291, 541, 785],
     "milestones": ["v0"]
   },
   {
@@ -278,11 +278,11 @@
     "title": "Block cache",
     "area": "Reading",
     "status": "done",
-    "updated": "2026-12-23",
+    "updated": "2026-12-26",
     "versions": ["0.5.0", "0.7.0", "unreleased"],
     "summary": "A caching layer under every read: immutable objects (data files, manifests, index files) in 1 MiB blocks, in memory and optionally on local disk shared by processes, with a read's missing blocks fetched together in GETs of at most 1 MiB. Repeat queries on S3 run at local speed.",
-    "related": [7, 21, 23],
-    "issues": [42, 71, 85, 88, 278],
+    "related": [3, 7, 21, 23],
+    "issues": [42, 71, 85, 88, 278, 469, 636, 671, 708, 713],
     "milestones": ["fast-first-queries"]
   },
   {
@@ -291,7 +291,7 @@
     "title": "Filter pushdown",
     "area": "Reading",
     "status": "done",
-    "updated": "2026-12-24",
+    "updated": "2027-01-02",
     "versions": ["0.7.0", "unreleased"],
     "summary": "Late materialization: the reader applies filters while decoding Parquet and decodes the other columns only for rows that pass. It helps on local disk and costs a round trip per row group on object storage, so the default turns it on for local files only.",
     "related": [21, 22],
@@ -304,9 +304,9 @@
     "title": "Pruning with long IN lists",
     "area": "Reading",
     "status": "done",
-    "updated": "2026-10-18",
-    "versions": ["0.7.0"],
-    "summary": "`column IN (…)` filters of more than 20 values skip row groups and pages whose range holds none of the values, which DataFusion's pruning leaves alone. On object storage the same pruning uses a join's runtime filter, so a dashboard over a list of devices reads only their pages.",
+    "updated": "2027-01-02",
+    "versions": ["0.7.0", "unreleased"],
+    "summary": "`column IN (…)` filters of more than 20 values skip row groups and pages whose range holds none of the values, which DataFusion's pruning leaves alone. On object storage the same pruning uses a join's runtime filter, so a dashboard over a list of devices reads only their pages. Where many rows are left in those pages, the scan finds the rows of the series first and reads only these of the other columns.",
     "related": [4, 21],
     "issues": [103, 121],
     "milestones": ["fast-first-queries", "millions-of-series"]
@@ -343,11 +343,11 @@
     "title": "Materialized rollups",
     "area": "Reading",
     "status": "done",
-    "updated": "2026-12-25",
+    "updated": "2027-01-02",
     "versions": ["0.5.0", "0.7.0", "unreleased"],
     "summary": "A rollup is a Timelake table of aggregates per time bucket, defined in SQL, refreshed incrementally from the raw table's changed buckets, and used automatically by the reader with exact answers. Coarser queries and fewer keys are answered by re-aggregating a rollup, and wider rollups are computed from narrower ones.",
     "related": [12, 28, 30, 31],
-    "issues": [15, 136],
+    "issues": [15, 136, 616, 638, 679, 763, 777],
     "milestones": ["time-series-sql", "millions-of-series"]
   },
   {
@@ -360,7 +360,7 @@
     "versions": ["0.1.0", "0.7.0", "unreleased"],
     "summary": "Time-series SQL functions with descriptive names and pandas aliases: bucketing, gap filling, selection, statistics, quantiles, changes, time-weighted aggregates, downsampling, rolling windows. Functions with a design of their own have their own spec; the rest are listed here with their issues. Built so far: `time_bucket`, `time_buckets`, the fills, the signal aggregates, the gap aggregates, `m4`, and `first`, `last` and `value_at`.",
     "related": [29, 30, 31, 33],
-    "issues": [124, 125, 126, 127],
+    "issues": [124, 126, 127],
     "milestones": ["time-series-sql"]
   },
   {
@@ -408,10 +408,10 @@
     "title": "REST catalog",
     "area": "Integrations",
     "status": "in-progress",
-    "updated": "2026-12-25",
+    "updated": "2026-12-26",
     "versions": ["unreleased"],
-    "summary": "`timelake-catalog`, an Iceberg REST catalog that is optional and can scale to zero, so Snowflake, Trino, Athena and Spark attach to Timelake tables in place. Beyond the standard API it queues commits, caches metadata and plans scans with Timelake's indexes. Built: the part of the API for reading and changing tables, as a library and a program over the object-store catalog ([spec 3](0003-object-store-catalog.md)). To come: a metadata cache, commit queueing, scan planning, and commit events.",
-    "related": [2, 3, 27, 34, 35],
+    "summary": "`timelake-catalog`, an Iceberg REST catalog that is optional and can scale to zero, so Snowflake, Trino, Athena and Spark attach to Timelake tables in place. Beyond the standard API it queues commits, caches metadata and plans scans with Timelake's indexes. Built: the part of the API for reading and changing tables, as a library and a program over the object-store catalog ([spec 3](0003-object-store-catalog.md)), with the metadata of tables cached, and appends that wait for each other committed together. It plans scans by the bounds of columns. To come: planning with more than those.",
+    "related": [2, 3, 7, 27, 34, 35],
     "issues": [129],
     "milestones": ["any-engine", "technical-preview"]
   },
@@ -447,7 +447,7 @@
     "title": "Multitenancy",
     "area": "Integrations",
     "status": "planned",
-    "updated": "2026-12-25",
+    "updated": "2026-12-26",
     "versions": [],
     "summary": "Documented patterns for many tenants: a shared table with a tenant column, a namespace per tenant, or a bucket per tenant, with their isolation and cost, plus credential vending and per-tenant retention, rollups and quotas.",
     "related": [18, 32, 40],
@@ -460,11 +460,11 @@
     "title": "Ingestion and rules",
     "area": "Services",
     "status": "in-progress",
-    "updated": "2026-12-25",
+    "updated": "2027-01-02",
     "versions": ["unreleased"],
     "summary": "A library-first pipeline for ingestion with in-stream rules (thresholds, flatlines, heartbeats, anomalies), deployable embedded, on Lambda, as a container or at the edge, writing alarms to an events table and real-time sinks.",
     "related": [2, 11, 14, 37, 42],
-    "issues": [48, 109, 110, 113, 270, 426, 446, 482, 483, 484, 485, 486, 488, 490, 492, 493],
+    "issues": [48, 109, 110, 113, 270, 426, 482, 483, 484, 485, 486, 488, 490, 492, 493, 704],
     "milestones": ["fresh-data", "technical-preview"]
   },
   {
@@ -564,11 +564,13 @@
     "title": "Benchmark harness: timebench",
     "area": "Benchmarks",
     "status": "in-progress",
-    "updated": "2026-12-26",
+    "updated": "2027-01-02",
     "versions": [],
     "summary": "One reproducible suite run against Timelake and every alternative with each system's own tooling: TSBS IoT and DevOps plus lake-specific workloads (streaming ingest, late data, maintenance, cost), local and on object storage, every run kept with its commit, and a weekly regression run.",
     "related": [8, 45, 46],
-    "issues": [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 326, 436, 581],
+    "issues": [
+      64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 326, 436, 581, 612, 644, 645, 770, 771
+    ],
     "milestones": ["v0", "benchmarks"]
   },
   {
@@ -609,5 +611,18 @@
     "related": [1, 2, 7, 9, 12, 13, 21, 24],
     "issues": [189, 190, 191, 193],
     "milestones": ["formats"]
+  },
+  {
+    "number": 49,
+    "slug": "0049-distributions",
+    "title": "Distributions",
+    "area": "SQL functions",
+    "status": "done",
+    "updated": "2026-12-31",
+    "versions": ["unreleased"],
+    "summary": "A fan that turns at 1,200 rpm for 40 minutes of an hour and is off for 20 has an average of 800 rpm, a speed that it never had. `distribution(value)` and `time_weighted_distribution(time, value)` keep which values there were, and how often or for how long, in one small state. A rollup stores it. Percentiles, histograms, the time above a limit, the mean while running, and the groups that the values fall into are read from it, for any limit that is chosen later and for wider buckets.",
+    "related": [27, 28, 30],
+    "issues": [125, 632],
+    "milestones": ["time-series-sql"]
   }
 ]

@@ -1,0 +1,83 @@
+//! A refresh of several rollups of a table that gets rows meanwhile (spec 27).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use super::deleted_rows::{HOUR, check_buckets, refresh_only, refreshed};
+use super::tests::{WIDTHS, check_answers, days, days_ago};
+use super::*;
+use crate::Session;
+use crate::testing::{FaultyStore, Op, answer, batch, no_maintenance, reopen};
+
+async fn append(store: &Arc<FaultyStore>, rows: RecordBatch) {
+    reopen(store).table("iot.r").await.unwrap().append(&[rows], no_maintenance()).await.unwrap();
+    crate::flush().await;
+}
+
+/// Refreshes the rollups, and appends `late` rows each time that one is about to be committed. Returns which files were
+/// read after the first commit.
+pub(super) async fn refresh_while_rows_come(store: &Arc<FaultyStore>, late: &RecordBatch) -> Vec<String> {
+    let gates = WIDTHS.map(|(name, _)| store.hold(Op::Put, &format!("iot/{name}/metadata/*.metadata.json")));
+    let refresh = {
+        let store = Arc::clone(store);
+        tokio::spawn(async move { refresh_only(&store).await })
+    };
+    let mut first = None;
+    for mut gate in gates {
+        let ended = async {
+            while !refresh.is_finished() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        };
+        // Nothing may be due in a rollup.
+        let arrived = tokio::select! { _ = gate.arrived() => true, () = ended => false };
+        if arrived {
+            append(store, late.clone()).await;
+            first.get_or_insert(store.gets());
+            gate.release();
+        }
+    }
+    refresh.await.unwrap();
+    store.open_gates();
+    first.map_or_else(Vec::new, |first| store.read().split_off(first))
+}
+
+/// Each append brings a reading at the start and one at the end of each day, so that by the bounds of its files, all
+/// buckets of the day have changed.
+#[tokio::test(flavor = "multi_thread")]
+async fn wider_rollups_come_from_narrower_ones_while_rows_come() {
+    let store = refreshed(&[6, 5, 0]).await;
+    for (name, _) in WIDTHS {
+        // To find the series that changed, it would read the new files of the raw table.
+        let rollup = reopen(&store).table(&format!("iot.{name}")).await.unwrap();
+        rollup.set_properties(&[("rollup-refresh-by", Some("time"))]).await.unwrap();
+    }
+    append(&store, days(&[6, 5], 5, &[1, 2, 3])).await;
+    let files = reopen(&store).table("iot.r").await.unwrap().files().await.unwrap();
+    let late = [6, 5].map(|age| [(days_ago(age) + 1, 1, 1.0), (days_ago(age) + 24 * HOUR - 1, 2, 1.0)]).concat();
+    let read = refresh_while_rows_come(&store, &batch(&late)).await;
+
+    let raw = |path: &&String| files.iter().any(|f| f.data_file.file_path().ends_with(path.as_str()));
+    assert_eq!(read.iter().filter(raw).collect::<Vec<_>>(), Vec::<&String>::new());
+    assert!(read.iter().any(|path| path.contains("iot/r_hour/data/")), "{read:?}");
+    check_answers(&store, "rows came meanwhile").await;
+    refresh_only(&store).await;
+    check_buckets(&store, "the next refresh").await;
+}
+
+/// The rollups are refreshed after a session has loaded their table, from rows that came later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_with_an_older_version_gets_no_newer_rows() {
+    let store = refreshed(&[6, 5, 0]).await;
+    let session = Session::new(reopen(&store));
+    let query = "SELECT time_bucket(INTERVAL '1 day', time) AS b, count(*) FROM iot.r GROUP BY b ORDER BY b";
+    answer(&session, "SET timelake.version_check_interval = '1h'").await.unwrap();
+    answer(&session, "SET timelake.rollup_routing = false").await.unwrap();
+    let before = answer(&session, query).await.unwrap();
+    append(&store, days(&[6, 5], 5, &[1, 2, 3])).await;
+    refresh_only(&store).await;
+    answer(&session, "SET timelake.rollup_routing = true").await.unwrap();
+    assert_eq!(answer(&session, query).await.unwrap(), before);
+    answer(&session, "SET timelake.version_check_interval = '0s'").await.unwrap();
+    assert_ne!(answer(&session, query).await.unwrap(), before);
+}

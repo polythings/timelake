@@ -126,9 +126,27 @@ def test_a_server_is_started_again_only_if_its_options_changed(tmp_path: Path) -
 
     assert (runs(), runs()) == (1, 1)
     options = tmp_path / "options"
-    assert "-p 29900:9000" in options.read_text()
+    assert ":29900:9000" in options.read_text()
     options.write_text(options.read_text().replace("29900", "59900"))
     assert (runs(), runs()) == (2, 2)
+
+
+def test_influxdb_takes_more_options_for_one_run(tmp_path: Path) -> None:
+    env = {**servers(tmp_path), "INFLUXDB_OPTIONS": "--wal-files-per-snapshot 100"}
+    subprocess.run(["bash", INFRA / "servers.sh", "up", "influxdb3"], cwd=tmp_path, env=env, check=True)
+    assert "--wal-files-per-snapshot 100" in (tmp_path / "options").read_text()
+
+
+ALL = re.findall(r"^ALL=\((.*)\)", (INFRA / "servers.sh").read_text(), re.MULTILINE)[0].split()
+
+
+@pytest.mark.parametrize("server", ALL)
+def test_a_server_listens_on_this_machine_only(tmp_path: Path, server: str) -> None:
+    """Their passwords are in the repository."""
+    subprocess.run(["bash", INFRA / "servers.sh", "up", server], cwd=tmp_path, env=servers(tmp_path), check=True)
+    ports = re.findall(r"(?:-p|--publish)[ =](\S+)", (tmp_path / "options").read_text())
+    assert ports
+    assert [port for port in ports if not port.startswith("127.0.0.1:")] == []
 
 
 def test_a_server_starts_with_the_data_directory_that_it_took_over(tmp_path: Path) -> None:
@@ -168,6 +186,25 @@ def test_a_server_that_does_not_come_up_is_named(tmp_path: Path) -> None:
     assert "questdb didn't come up" in done.stderr
     assert "no space left on device" in done.stderr
     assert "influxdb3" not in done.stdout
+
+
+def test_a_server_without_a_container_is_stopped_by_its_own_processes(tmp_path: Path) -> None:
+    """The file of its processes may be older than the machine's last start, and name another program's."""
+    waits = [sys.executable, "-c", "import time; time.sleep(60)"]
+    home = tmp_path / "data/iotdb"
+    home.mkdir(parents=True)
+    with subprocess.Popen([*waits, f"{home}/conf"]) as own, subprocess.Popen(waits) as another:
+        (home / "pids").write_text(f"{own.pid}\n{another.pid}\n")
+        reaped = threading.Thread(target=own.wait)
+        reaped.start()
+        down = ["bash", INFRA / "servers.sh", "down", "iotdb"]
+        subprocess.run(down, cwd=tmp_path, env=servers(tmp_path), check=True, timeout=30)
+        reaped.join(timeout=5)
+        ended = own.returncode, another.poll()
+        another.kill()
+    assert ended == (-15, None)
+    assert not (home / "pids").exists()
+    assert not (tmp_path / "calls").exists(), "Docker has nothing to do with it"
 
 
 def test_no_port_can_be_an_outgoing_connections() -> None:

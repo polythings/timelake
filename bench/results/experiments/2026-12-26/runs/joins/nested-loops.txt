@@ -1,0 +1,68 @@
+=== KP: main as it is
+test a_key_of_two_tables_is_kept ... FAILED
+test null_is_found_where_it_is_equal ... ok
+test random_joins_match_nested_loops has been running for over 60 seconds
+test random_joins_match_nested_loops ... FAILED
+119 of 4000 joins are wrong:
+test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 111.31s
+error: test failed, to rerun pass `-p timelake --test joins`
+wrong 119 too few 44 too many 69 without IS NOT DISTINCT 26
+   558 5 not 0 SELECT t0.k, t0.v, t0.at, t1.k, t1.v, t1.at FROM (x.t0 t0 RIGHT JOIN x.t1 t1 ON (t0.k = (t1.v + t1.k))) WHERE (t0.k IS NOT DISTINCT FROM (t1.k))
+   1559 4 not 0 SELECT t0.k, t0.v, t0.at, t1.k, t1.v, t1.at FROM (x.t0 t0 JOIN x.t1 t1 ON (t1.v IS NOT DISTINCT FROM (t0.v + t0.k))) WHERE (t0.k = (t1.k + t1.v))
+   6 4 not 3 SELECT t0.k, t0.v, t0.at FROM (x.t0 t0 LEFT ANTI JOIN ((x.t1 t1 JOIN x.t2 t2 USING (k)) LEFT JOIN x.t3 t3 ON (t3.k < (t1.v + t2.v))) ON (t0.k < (t1.v + t2.k)) AND (t0.v IS NOT DISTINCT FROM (t2.v)))
+   2729 1 not 0 SELECT t0.k, t0.v, t0.at FROM (x.t0 t0 LEFT SEMI JOIN (x.t1 t1 JOIN (x.t2 t2 JOIN x.t3 t3 ON (t3.v = (t2.k + t2.v))) ON (t1.v IS NOT DISTINCT FROM (t3.k)) AND (t1.k < (t2.k))) ON (t2.k = (t0.v + t0.k)))
+   2240 4 not 5 SELECT t0.k, t0.v, t0.at FROM (x.t0 t0 LEFT ANTI JOIN ((x.t1 t1 LEFT SEMI JOIN x.t2 t2 ON (t2.k IS NOT DISTINCT FROM (t1.k))) JOIN (x.t3 t3 JOIN x.t4 t4 ON (t3.k = (t4.v))) ON (t1.v = (t3.v + t4.k))) ON (t3.v = (t0.k)) AND (t0.v IS NOT DISTINCT FROM (t3.k)))
+   1795 0 not 2 SELECT t0.k, t0.v, t0.at, t1.k, t1.v, t1.at, t2.k, t2.v, t2.at FROM ((x.t0 t0 JOIN x.t1 t1 USING (k)) JOIN x.t2 t2 ON (t2.v = (t1.v + t1.k))) WHERE (t0.k < (t2.k + t2.k))
+=== KPF: main, join filter off
+test a_key_of_two_tables_is_kept ... FAILED
+test null_is_found_where_it_is_equal ... ok
+test random_joins_match_nested_loops has been running for over 60 seconds
+test random_joins_match_nested_loops ... FAILED
+87 of 4000 joins are wrong:
+test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 102.76s
+error: test failed, to rerun pass `-p timelake --test joins`
+wrong 87 too few 10 too many 76 without IS NOT DISTINCT 14
+   558 5 not 0 SELECT t0.k, t0.v, t0.at, t1.k, t1.v, t1.at FROM (x.t0 t0 RIGHT JOIN x.t1 t1 ON (t0.k = (t1.v + t1.k))) WHERE (t0.k IS NOT DISTINCT FROM (t1.k))
+   1559 4 not 0 SELECT t0.k, t0.v, t0.at, t1.k, t1.v, t1.at FROM (x.t0 t0 JOIN x.t1 t1 ON (t1.v IS NOT DISTINCT FROM (t0.v + t0.k))) WHERE (t0.k = (t1.k + t1.v))
+   2729 1 not 0 SELECT t0.k, t0.v, t0.at FROM (x.t0 t0 LEFT SEMI JOIN (x.t1 t1 JOIN (x.t2 t2 JOIN x.t3 t3 ON (t3.v = (t2.k + t2.v))) ON (t1.v IS NOT DISTINCT FROM (t3.k)) AND (t1.k < (t2.k))) ON (t2.k = (t0.v + t0.k)))
+   2240 4 not 5 SELECT t0.k, t0.v, t0.at FROM (x.t0 t0 LEFT ANTI JOIN ((x.t1 t1 LEFT SEMI JOIN x.t2 t2 ON (t2.k IS NOT DISTINCT FROM (t1.k))) JOIN (x.t3 t3 JOIN x.t4 t4 ON (t3.k = (t4.v))) ON (t1.v = (t3.v + t4.k))) ON (t3.v = (t0.k)) AND (t0.v IS NOT DISTINCT FROM (t3.k)))
+   2043 18 not 0 SELECT t0.k, t0.v, t0.at, t1.k, t1.v, t1.at, t2.k, t2.v, t2.at FROM (x.t0 t0 JOIN (x.t1 t1 JOIN x.t2 t2 ON (t1.v = (t2.k))) ON (t0.v IS NOT DISTINCT FROM (t2.v + t1.v)) AND (t0.v < (t1.k + t1.k)))
+   2677 6 not 0 SELECT t0.k, t0.v, t0.at, t1.k, t1.v, t1.at, t2.k, t2.v, t2.at FROM (x.t0 t0 JOIN (x.t1 t1 JOIN x.t2 t2 ON (t1.v < (t2.k))) ON (t0.v = (t2.k + t1.k)) AND (t2.v IS NOT DISTINCT FROM (t0.k + t0.k)))
+=== P: rules for keys only
+test a_key_of_two_tables_is_kept ... ok
+test null_is_found_where_it_is_equal ... ok
+test random_joins_match_nested_loops has been running for over 60 seconds
+test random_joins_match_nested_loops ... FAILED
+48 of 4000 joins are wrong:
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 123.42s
+error: test failed, to rerun pass `-p timelake --test joins`
+wrong 48 too few 39 too many 5 without IS NOT DISTINCT 15
+   558 5 not 0 SELECT t0.k, t0.v, t0.at, t1.k, t1.v, t1.at FROM (x.t0 t0 RIGHT JOIN x.t1 t1 ON (t0.k = (t1.v + t1.k))) WHERE (t0.k IS NOT DISTINCT FROM (t1.k))
+   6 4 not 3 SELECT t0.k, t0.v, t0.at FROM (x.t0 t0 LEFT ANTI JOIN ((x.t1 t1 JOIN x.t2 t2 USING (k)) LEFT JOIN x.t3 t3 ON (t3.k < (t1.v + t2.v))) ON (t0.k < (t1.v + t2.k)) AND (t0.v IS NOT DISTINCT FROM (t2.v)))
+   1795 0 not 2 SELECT t0.k, t0.v, t0.at, t1.k, t1.v, t1.at, t2.k, t2.v, t2.at FROM ((x.t0 t0 JOIN x.t1 t1 USING (k)) JOIN x.t2 t2 ON (t2.v = (t1.v + t1.k))) WHERE (t0.k < (t2.k + t2.k))
+   1396 8 not 10 SELECT t0.k, t0.v, t0.at, t1.k, t1.v, t1.at, t2.k, t2.v, t2.at FROM ((x.t0 t0 LEFT JOIN x.t1 t1 ON (t0.v = (t1.k))) JOIN x.t2 t2 ON (t2.k IS NOT DISTINCT FROM (t0.v + t1.k)))
+   3482 0 not 2 SELECT t0.k, t0.v, t0.at, t1.k, t1.v, t1.at FROM ((x.t0 t0 JOIN x.t1 t1 ON (t0.v = (t1.k + t1.k))) LEFT SEMI JOIN x.t2 t2 ON (arrow_cast(t2.at, 'Timestamp(Microsecond, Some("+05:30"))') IS NOT DISTINCT FROM (arrow_cast(t1.at, 'Timestamp(Microsecond, Some("UTC"))'))))
+   3462 0 not 1 SELECT t0.k, t0.v, t0.at, t1.k, t1.v, t1.at, t2.k, t2.v, t2.at FROM (x.t0 t0 JOIN (x.t1 t1 JOIN x.t2 t2 USING (k)) ON (arrow_cast(t2.at, 'Timestamp(Microsecond, Some("UTC"))') = (arrow_cast(t0.at, 'Timestamp(Microsecond, Some("UTC"))'))))
+=== PF: rules for keys only, join filter off
+test a_key_of_two_tables_is_kept ... ok
+test null_is_found_where_it_is_equal ... ok
+test random_joins_match_nested_loops has been running for over 60 seconds
+test random_joins_match_nested_loops ... FAILED
+7 of 4000 joins are wrong:
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 102.07s
+error: test failed, to rerun pass `-p timelake --test joins`
+wrong 7 too few 3 too many 4 without IS NOT DISTINCT 0
+   558 5 not 0 SELECT t0.k, t0.v, t0.at, t1.k, t1.v, t1.at FROM (x.t0 t0 RIGHT JOIN x.t1 t1 ON (t0.k = (t1.v + t1.k))) WHERE (t0.k IS NOT DISTINCT FROM (t1.k))
+   3765 3 not 0 SELECT t0.k, t0.v, t0.at, t1.k, t1.v, t1.at, t2.k, t2.v, t2.at FROM (x.t0 t0 RIGHT JOIN (x.t1 t1 JOIN x.t2 t2 ON (arrow_cast(t1.at, 'Timestamp(Microsecond, Some("UTC"))') = (arrow_cast(t2.at, 'Timestamp(Microsecond, Some("UTC"))')))) ON (t2.v = (t0.v + t0.k))) WHERE (t0.k IS NOT DISTINCT FROM (t1.k))
+   3167 2 not 5 SELECT t0.k, t0.v, t0.at, t1.k, t1.v, t1.at, t2.k, t2.v, t2.at FROM ((x.t0 t0 JOIN x.t1 t1 ON (arrow_cast(t1.at, 'Timestamp(Microsecond, Some("UTC"))') IS NOT DISTINCT FROM (arrow_cast(t0.at, 'Timestamp(Microsecond, Some("UTC"))'))) AND (t1.v < (t0.k + t0.v))) RIGHT JOIN x.t2 t2 ON (t2.k = (t1.k + t0.k)) AND (arrow_cast(t2.at, 'Timestamp(Microsecond, Some("UTC"))') = (arrow_cast(t1.at, 'Timestamp(Microsecond, Some("UTC"))')))) WHERE (t0.v IS NOT DISTINCT FROM (t1.v + t2.k))
+   1330 1 not 5 SELECT t0.k, t0.v, t0.at, t1.k, t1.v, t1.at, t2.k, t2.v, t2.at, t3.k, t3.v, t3.at FROM ((x.t0 t0 JOIN (x.t1 t1 NATURAL LEFT JOIN x.t2 t2) ON (arrow_cast(t0.at, 'Timestamp(Microsecond, Some("America/Denver"))') = (arrow_cast(t2.at, 'Timestamp(Microsecond, Some("UTC"))'))) AND (arrow_cast(t0.at, 'Timestamp(Microsecond, Some("UTC"))') IS NOT DISTINCT FROM (arrow_cast(t2.at, 'Timestamp(Microsecond, Some("+05:30"))')))) RIGHT JOIN x.t3 t3 ON (t3.v IS NOT DISTINCT FROM (t0.v + t2.v))) WHERE (t0.v IS N
+   2986 0 not 5 SELECT t0.k, t0.v, t0.at, t3.k, t3.v, t3.at, t4.k, t4.v, t4.at FROM (((x.t0 t0 LEFT SEMI JOIN (x.t1 t1 JOIN x.t2 t2 USING (k)) ON (arrow_cast(t2.at, 'Timestamp(Microsecond, Some("UTC"))') < (arrow_cast(t0.at, 'Timestamp(Microsecond, Some("UTC"))')))) LEFT JOIN x.t3 t3 ON (arrow_cast(t0.at, 'Timestamp(Microsecond, Some("America/Denver"))') = (arrow_cast(t3.at, 'Timestamp(Microsecond, Some("UTC"))')))) RIGHT JOIN x.t4 t4 ON (t4.k = (t0.k + t3.k)) AND (arrow_cast(t3.at, 'Timestamp(Microsecond, Some
+   3843 5 not 2 SELECT t0.k, t0.v, t0.at, t1.k, t1.v, t1.at, t2.k, t2.v, t2.at, t3.k, t3.v, t3.at, t4.k, t4.v, t4.at FROM (((x.t0 t0 RIGHT JOIN (x.t1 t1 NATURAL FULL JOIN x.t2 t2) ON (arrow_cast(t1.at, 'Timestamp(Microsecond, Some("UTC"))') IS NOT DISTINCT FROM (arrow_cast(t0.at, 'Timestamp(Microsecond, Some("America/Denver"))')))) JOIN x.t3 t3 ON (t1.v < (t3.k)) AND (arrow_cast(t0.at, 'Timestamp(Microsecond, Some("UTC"))') = (arrow_cast(t3.at, 'Timestamp(Microsecond, Some("America/Denver"))')))) RIGHT JOIN x.t
+=== : all rules
+test a_key_of_two_tables_is_kept ... ok
+test null_is_found_where_it_is_equal ... ok
+test random_joins_match_nested_loops has been running for over 60 seconds
+test random_joins_match_nested_loops ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 117.81s
+wrong 0 too few 0 too many 0 without IS NOT DISTINCT 0
+test query::same_names::tests::datafusion_needs_this ... ok

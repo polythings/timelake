@@ -2,11 +2,12 @@
 //! acknowledgements. A crash between any two of these leaves batches unacknowledged, never
 //! acknowledged and missing.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -22,7 +23,8 @@ use crate::gauge::Share;
 use crate::prepare::Steps;
 use crate::receipt::{Committed, Rejection, Reply};
 use crate::rules::{Rules, WHOLE};
-use crate::stats::{Counters, add};
+use crate::stats::{Counters, Timer, add};
+use crate::target::Target;
 
 /// How many reasons an acknowledgement carries; the dead-letter table has all of them.
 const REJECTIONS_LISTED: usize = 20;
@@ -93,6 +95,8 @@ pub(crate) struct Ready {
     reply: Reply,
     /// Set if nothing was read, since the batch is too large and can come in parts: see [`Batch`](crate::Batch).
     pub unread: Option<Arc<AtomicBool>>,
+    /// What its rows fit.
+    read_into: Arc<Target>,
 }
 
 impl Ready {
@@ -103,6 +107,7 @@ impl Ready {
         ignored: usize,
         share: Share,
         reply: Reply,
+        read_into: Arc<Target>,
     ) -> Self {
         let rejections = letters.iter().take(REJECTIONS_LISTED).map(|Letter { rejected, .. }| Rejection {
             message: rejected.message,
@@ -117,7 +122,7 @@ impl Ready {
             duplicate: false,
             bytes: share.bytes(),
         };
-        Self { origin, rows, letters, outcome, share, reply, unread: None }
+        Self { origin, rows, letters, outcome, share, reply, unread: None, read_into }
     }
 
     /// Rows and rejected records.
@@ -130,6 +135,12 @@ impl Ready {
         let Origin { input, id, .. } = &*self.origin;
         tracing::info!(%input, id, "a batch is left to the process that has taken over its input");
         true
+    }
+
+    /// Has its sender send the batch again, to be read into the table's new schema.
+    fn give_back(self) {
+        drop(self.share);
+        self.reply.give_back();
     }
 
     /// Acknowledges the batch and gives its memory back.
@@ -200,11 +211,27 @@ impl Committer {
         add(&self.counters.ignored, batches.iter().map(|b| b.outcome.ignored).sum());
 
         let (with_rows, without): (Vec<_>, Vec<_>) = batches.into_iter().partition(|b| b.outcome.rows > 0);
+        self.prepare(&with_rows).await?;
         let mut committed = self.with_rows_before(without).await?;
         let appended = self.append_all(self.groups(&flush, with_rows), &mut committed).await;
         // What is in the table is looked at and acknowledged, also if nothing can follow it.
         self.watch(committed).await?;
         appended
+    }
+
+    /// Lets the rules store what was before the rows of `batches`, if nobody has yet.
+    async fn prepare(&self, batches: &[Ready]) -> Result<(), String> {
+        let Some(rules) = self.steps.current().rules.clone() else { return Ok(()) };
+        let parts: BTreeSet<Arc<str>> =
+            batches.iter().map(|batch| batch.origin.partition.as_deref().unwrap_or(WHOLE).into()).collect();
+        for part in parts.into_iter().filter(|part| rules.is_unprepared(part)) {
+            self.persist_for_rules("store what the rules know before the first rows", || {
+                let (rules, part) = (rules.clone(), part.clone());
+                async move { rules.prepare(&part).await }
+            })
+            .await?;
+        }
+        Ok(())
     }
 
     /// Acknowledges `batches`, of which no rows are left, unless they are too large to be read. Returns those that the
@@ -219,15 +246,8 @@ impl Committer {
         let ids: Vec<_> = ids.collect();
         let named = batches.iter().zip(&ids).filter_map(|(batch, id)| Some(self.batch_id(batch, id.as_ref()?)));
         let asked: Arc<[BatchId]> = named.collect();
-        let mut known = vec![];
-        if !asked.is_empty() {
-            let found = self.persist("look for batches that were committed before", || {
-                let (table, asked) = (self.destination.clone(), asked.clone());
-                async move { table.known(&asked).await }
-            });
-            known = found.await?.0;
-        }
-        let mut known = known.into_iter();
+        let took = &self.counters.judging;
+        let mut known = if asked.is_empty() { vec![] } else { self.known(asked, Some(took)).await? }.into_iter();
         let mut there = vec![];
         for (batch, id) in batches.into_iter().zip(ids) {
             let seen = look && self.key(&batch).is_some_and(|id| self.seen.has(&id));
@@ -245,6 +265,19 @@ impl Committer {
             }
         }
         Ok(there)
+    }
+
+    /// Which of the batches the table has. The time counts for `step`, if it is about one.
+    async fn known(&self, batches: Arc<[BatchId]>, step: Option<&Timer>) -> Result<Vec<bool>, String> {
+        let found = self.persist_timed("look for batches that were committed before", || {
+            let (table, batches) = (self.destination.clone(), batches.clone());
+            async move { table.known(&batches).await }
+        });
+        let (found, _, took) = found.await?;
+        if let Some(step) = step {
+            step.add(took);
+        }
+        Ok(found)
     }
 
     /// Appends `groups`. Adds the batches to `committed` that are in the table then and have to wait
@@ -284,13 +317,13 @@ impl Committer {
                 ids.dedup();
                 let ids = Arc::<[_]>::from(ids);
                 let rows: Arc<[RecordBatch]> = rows.into_iter().flatten().collect();
-                let watched = self.persist("store what the rules found", || {
+                let watched = self.persist_for_rules("store what the rules found", || {
                     let (rules, part, rows, ids) = (rules.clone(), part.clone(), rows.clone(), ids.clone());
                     async move { rules.watch(&part, &rows, &ids).await }
                 });
                 let (has_events, _) = watched.await?;
                 if has_events {
-                    self.persist("write events", || {
+                    self.persist_for_rules("write events", || {
                         let (rules, part) = (rules.clone(), part.clone());
                         async move { rules.publish(&part).await }
                     })
@@ -318,14 +351,14 @@ impl Committer {
 
     async fn rows_of(&self, rules: &Arc<Rules>, one: &InTable) -> Result<Vec<RecordBatch>, String> {
         // It may have been another process whose attempt landed.
-        if !one.has_id || one.how == In::Written || !rules.look_at_rows() {
+        if !one.has_id || one.how == In::Written {
             return Ok(one.batch.rows.clone());
         }
         if self.seen.has(&one.id) {
             return Ok(vec![]);
         }
         let (sent, received_at) = (Arc::<[_]>::from(one.batch.rows.clone()), one.batch.origin.received_at);
-        let read = self.persist("read a batch that was committed before", || {
+        let read = self.persist_for_rules("read a batch that was committed before", || {
             let (table, rules, id, sent) = (self.destination.clone(), rules.clone(), one.id.clone(), sent.clone());
             async move {
                 let stored = table.rows(&id).await?;
@@ -380,6 +413,9 @@ impl Committer {
         // Whether an attempt may have landed whose outcome isn't known. It had all of these groups, and those besides
         // that are left to another process since.
         let mut uncertain = false;
+        let mut refused = None;
+        // Before the claims are looked at: this can take as long as a merge.
+        self.destination.keeps_up().await;
         while !groups.is_empty() {
             let parts: Arc<[Part]> = groups.iter().map(|g| g.part.clone()).collect();
             let claims: Arc<[_]> = groups.iter().enumerate().filter_map(|(i, g)| Some((i, g.claim()?))).collect();
@@ -429,10 +465,76 @@ impl Committer {
                     }
                     groups = new;
                 }
+                Appended::Unfit => {
+                    // Before anyone sends them again.
+                    followed.clone()?;
+                    let batches = |groups: &[Group]| groups.iter().map(|group| group.batches.len()).sum::<usize>();
+                    let before = batches(&groups);
+                    groups = self.give_back(groups, uncertain, committed).await?;
+                    if batches(&groups) == before {
+                        let refused = refused.get_or_insert_with(|| self.counters.retry("append rows"));
+                        refused.after("the table's schema was another one for a moment").await;
+                    }
+                }
             }
             followed?;
         }
         Ok(())
+    }
+
+    /// Has those batches of `groups` sent again whose rows don't fit the table's new schema, and returns the others. Read
+    /// into that schema, a record is judged like every other. Nothing is kept here that it could be read from. A group
+    /// that is in the table isn't sent again: an attempt whose outcome isn't known may have landed before the change.
+    async fn give_back(
+        &self,
+        groups: Vec<Group>,
+        uncertain: bool,
+        committed: &mut Vec<InTable>,
+    ) -> Result<Vec<Group>, String> {
+        let known = self.known(groups.iter().map(|group| group.part.id.clone()).collect(), None).await?;
+        let target = self.steps.current().target.clone();
+        let batches = groups.iter().flat_map(|group| &group.batches);
+        // What was read into this schema fits it. So a batch comes again only after another change.
+        let before =
+            batches.map(|batch| if Arc::ptr_eq(&batch.read_into, &target) { vec![] } else { batch.rows.clone() });
+        let before: Arc<[Vec<RecordBatch>]> = before.collect();
+        let taken = self.persist("look which rows fit the table's new schema", || {
+            let (target, before) = (target.clone(), before.clone());
+            async move {
+                Ok(before.iter().map(|rows| rows.iter().try_for_each(|rows| target.takes(rows))).collect::<Vec<_>>())
+            }
+        });
+        let mut taken = taken.await?.0.into_iter();
+        let (mut fit, mut returned, mut reason) = (vec![], vec![], None);
+        for (mut group, is_known) in groups.into_iter().zip(known) {
+            let taken: Vec<_> = taken.by_ref().take(group.batches.len()).collect();
+            if is_known {
+                self.is_in(group, if uncertain { In::Landed } else { In::Before }, committed);
+                continue;
+            }
+            let mut batches = vec![];
+            for (batch, taken) in std::mem::take(&mut group.batches).into_iter().zip(taken) {
+                if let Err(why) = taken {
+                    reason.get_or_insert(why);
+                    returned.push(batch);
+                } else {
+                    batches.push(batch);
+                }
+            }
+            if !batches.is_empty() {
+                fit.push(Group { has_id: group.has_id, ..Group::new(group.part.id, batches) });
+            }
+        }
+        if let Some(why) = reason {
+            tracing::warn!(
+                pipeline = %self.pipeline, batches = returned.len(),
+                "the table's schema has changed, and batches that were read before don't fit it: {why}. They have to be \
+                 sent again"
+            );
+            add(&self.counters.returned, returned.len());
+            returned.into_iter().for_each(Ready::give_back);
+        }
+        Ok(fit)
     }
 
     /// Which of `claims` don't hold any more.
@@ -490,10 +592,31 @@ impl Committer {
         T: Send + 'static,
         F: Future<Output = Result<T, AppendError>> + Send + 'static,
     {
+        let (done, uncertain, _) = self.persist_timed(what, attempt).await?;
+        Ok((done, uncertain))
+    }
+
+    /// The same for work of the rules on a batch. Its time is [`Spent::judging`](crate::Spent::judging).
+    async fn persist_for_rules<T, F>(&self, what: &str, attempt: impl Fn() -> F) -> Result<(T, bool), String>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T, AppendError>> + Send + 'static,
+    {
+        let (done, uncertain, took) = self.persist_timed(what, attempt).await?;
+        self.counters.judging.add(took);
+        Ok((done, uncertain))
+    }
+
+    /// Like [`Self::persist`]. Also returns how long the attempt took that worked.
+    async fn persist_timed<T, F>(&self, what: &str, attempt: impl Fn() -> F) -> Result<(T, bool, Duration), String>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T, AppendError>> + Send + 'static,
+    {
         let (mut retry, mut uncertain) = (self.counters.retry(what), false);
         loop {
             match on_blocking_thread(attempt()).await {
-                Some(Ok(done)) => return Ok((done, uncertain)),
+                Some(Ok(done)) => return Ok((done, uncertain, retry.took())),
                 Some(Err(AppendError::Never(why))) => {
                     self.counters.failed();
                     return Err(self.stop(format!("can't {what}: {why}")));

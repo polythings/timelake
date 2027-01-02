@@ -1,0 +1,112 @@
+"""Seven rollups, an append each second, 2% late rows, then a load. Made-up fans. How old do the rollups get?"""
+import argparse, hashlib, json, re, resource, threading, time
+import numpy as np, pyarrow as pa, pyarrow.fs as pafs
+import timelake
+
+p = argparse.ArgumentParser()
+p.add_argument("root"); p.add_argument("--limit", default="15000000"); p.add_argument("--series", type=int, default=1000)
+p.add_argument("--history", type=int, default=30, help="days"); p.add_argument("--step", type=int, default=300)
+p.add_argument("--steady", type=int, default=240, help="appends before the load"); p.add_argument("--sensors", type=int, default=50, help="of the load")
+p.add_argument("--days", type=int, default=365); p.add_argument("--load-step", type=int, default=60); p.add_argument("--most", type=int, default=600, help="appends after it")
+p.add_argument("--late", type=float, default=0.02); p.add_argument("--interval", default="10s"); p.add_argument("--name", default="")
+a = p.parse_args()
+DAY = 86_400_000_000
+WIDTHS = {"1m": "1 minute", "5m": "5 minutes", "15m": "15 minutes", "1h": "1 hour", "6h": "6 hours", "1d": "1 day", "7d": "7 days"}
+schema = pa.schema([("time", pa.timestamp("us", "UTC")), ("fan", pa.string()), ("speed", pa.float64())])
+lake = timelake.Lake(a.root)
+rng = np.random.default_rng(1)
+NOW = time.time_ns() // 1000
+
+def rows(times, names):
+    return pa.table([pa.array(times, pa.timestamp("us", "UTC")), pa.array(names), pa.array(np.round(rng.normal(900, 50, len(times)), 1))], schema=schema)
+
+def grid(names, days, step, last):
+    per_day = 86_400 // step
+    for d in range(days, 0, -30):
+        n = min(d, 30)
+        times = last - d * DAY + np.arange(n * per_day) * step * 1_000_000
+        yield rows(np.repeat(times, len(names)), np.tile(names, len(times)))
+
+t = lake.create_table("iot.fans", schema, time_column="time", series_key=["fan"], chunk="day", properties={} if a.limit == "none" else {"inline-maintenance-values": a.limit})
+live = np.array([f"live-{i:05}" for i in range(a.series)])
+for part in grid(live, a.history, a.step, NOW):
+    t.append(part, maintain=False)
+t.maintain()
+for name, width in WIDTHS.items():
+    lake.sql(f"CREATE MATERIALIZED ROLLUP iot.fans_{name} AS SELECT fan, time_bucket(INTERVAL '{width}', time) AS bucket, count(*) AS n, sum(speed) AS total, max(speed) AS high FROM iot.fans GROUP BY fan, bucket WITH (refresh_interval = '{a.interval}')")
+timelake.flush()
+print("ready", flush=True)
+
+if a.root.startswith("s3://"):
+    fs, base = pafs.S3FileSystem(region="us-east-2"), a.root[5:]
+else:
+    fs, base = pafs.LocalFileSystem(), a.root
+
+def newest(table):
+    files = [f for f in fs.get_file_info(pafs.FileSelector(f"{base}/iot/{table}/metadata")) if f.path.endswith(".metadata.json")]
+    for f in sorted(files, key=lambda f: f.mtime, reverse=True):
+        try:
+            with fs.open_input_stream(f.path) as s: return json.loads(s.read())
+        except FileNotFoundError: continue
+
+def reflected(meta):
+    now = next(s for s in meta["snapshots"] if s["snapshot-id"] == meta["current-snapshot-id"])["summary"]
+    return int(now.get("timelake.rollup-source-sequence", -1))
+
+commits, samples, stop, load_seq = {}, [], threading.Event(), [None]
+def sample():
+    while not stop.wait(3):
+        at = time.time()
+        try:
+            seqs = {name: reflected(newest(f"fans_{name}")) for name in WIDTHS}
+            for s in newest("fans")["snapshots"]:
+                if s["summary"]["operation"] == "append": commits[s["sequence-number"]] = s["timestamp-ms"] / 1000
+        except Exception as e:
+            print("sample", repr(e), flush=True); continue
+        lacks = {name: min((ts for seq, ts in list(commits.items()) if seq > r), default=at) for name, r in seqs.items()}
+        samples.append((at, seqs, {name: round(max(at - ts, 0), 1) for name, ts in lacks.items()}))
+threading.Thread(target=sample, daemon=True).start()
+
+def run(what, most, until):
+    seconds, computed, lost, more, begun, began_at = [], 0, 0, 0, time.perf_counter(), time.time()
+    slow = []
+    for i in range(most):
+        time.sleep(max(0, begun + i - time.perf_counter()))
+        now = time.time_ns() // 1000
+        times = np.full(a.series, now)
+        late = rng.random(a.series) < a.late
+        times[late] = now - rng.integers(60_000_000, 7 * DAY, late.sum())
+        first = time.perf_counter()
+        r = t.append(rows(times, live))
+        seconds.append(time.perf_counter() - first)
+        m = r.get("maintenance") or {}
+        computed += m.get("rollup_rows", 0); lost += m.get("rows_lost", 0); more += bool(m.get("more_to_refresh"))
+        slow.append((round(seconds[-1], 2), i, {k: v for k, v in m.items() if v}))
+        if until and until(): break
+    ages = [s[2] for s in samples if s[0] >= began_at]
+    s = sorted(seconds)
+    print(json.dumps({"what": what, "name": a.name, "limit": a.limit, "appends": len(s), "s": round(time.perf_counter() - begun, 1), "slowest append s": round(s[-1], 2), "p95": round(s[int(len(s) * .95)], 2), "median": round(s[len(s) // 2], 2),
+        "over 1 s": sum(x > 1 for x in s), "oldest s": {n: max((g[n] for g in ages), default=None) for n in WIDTHS}, "median age s": {n: float(np.median([g[n] for g in ages])) if ages else None for n in WIDTHS},
+        "appends that left some": more, "rollup rows": computed, "lost": lost, "peak MB": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024, "slowest": sorted(slow, key=lambda x: -x[0])[:4]}), flush=True)
+
+run("steady", a.steady, None)
+first = time.perf_counter()
+new = np.array([f"new-{i:03}" for i in range(a.sensors)])
+for part in grid(new, a.days, a.load_step, NOW):
+    t.append(part, maintain=False)
+timelake.flush()
+loaded = max(s["sequence-number"] for s in newest("fans")["snapshots"])
+print(json.dumps({"loaded rows": a.days * (86_400 // a.load_step) * a.sensors, "s": round(time.perf_counter() - first, 1)}), flush=True)
+cleared = {}
+begun = time.perf_counter()
+def all_there():
+    if samples:
+        for n, seq in samples[-1][1].items():
+            if seq >= loaded: cleared.setdefault(n, round(time.perf_counter() - begun))
+    return len(cleared) == len(WIDTHS)
+run("after a load", a.most, all_there)
+print(json.dumps({"name": a.name, "s until a rollup has the load": cleared}), flush=True)
+stop.set()
+t.maintain(); timelake.flush()
+check = {n: lake.sql(f"SELECT sum(n) AS n, max(high) AS high FROM iot.fans_{n}").to_pylist()[0] for n in WIDTHS}
+print(json.dumps({"name": a.name, "equal": len({tuple(c.values()) for c in check.values()}) == 1, "rows": check["1m"], "program": hashlib.sha256(open(timelake._timelake.__file__, "rb").read()).hexdigest()[:12]}), flush=True)

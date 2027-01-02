@@ -1,14 +1,15 @@
 //! Test support: an in-memory object store that fails chosen operations or adds latency, and table
 //! fixtures.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::ready;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use arrow::array::{AsArray, Float64Array, Int32Array, RecordBatch, TimestampMicrosecondArray};
@@ -30,8 +31,9 @@ use object_store::{
     PutMultipartOptions, PutOptions, PutPayload, PutResult, UploadPart,
 };
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 
-use iceberg::spec::{DataFile, DataFileBuilder};
+use iceberg::spec::{DataFile, DataFileBuilder, Struct};
 use parquet::file::properties::WriterProperties;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -41,7 +43,7 @@ use timelake_format::layout::{metadata_uri, metadata_version};
 use timelake_format::rows::{align_batch, sort_and_split, with_ingest_time};
 
 use crate::commit::{Change, commit};
-use crate::storage::{Storage, Uploads};
+use crate::storage::{CommitQueue, Storage, Uploads};
 use crate::write::{write_partition, writer_properties};
 use crate::{AppendOptions, Contract, Lake, Result, Session, Table, TableOptions};
 
@@ -112,6 +114,8 @@ enum Fate {
 struct Requests {
     made: usize,
     cut: Option<Cut>,
+    /// Whether the last request that was cut writes or deletes.
+    cut_a_write: bool,
     gate: Option<(usize, Gate)>,
 }
 
@@ -120,7 +124,7 @@ impl Requests {
     async fn next(requests: &Mutex<Self>, op: Op, path: &str) -> Fate {
         let (fate, gate) = {
             let mut requests = requests.lock().unwrap_or_else(PoisonError::into_inner);
-            let fate = requests.count();
+            let fate = requests.count(op);
             let made = requests.made;
             (fate, requests.gate.take_if(|(n, _)| *n == made))
         };
@@ -130,9 +134,12 @@ impl Requests {
         fate
     }
 
-    fn count(&mut self) -> Fate {
+    fn count(&mut self, op: Op) -> Fate {
         self.made += 1;
         let requests = self;
+        if requests.cut.is_some_and(|cut| cut.request == requests.made) {
+            requests.cut_a_write = matches!(op, Op::Put | Op::Delete);
+        }
         match requests.cut {
             Some(cut) if requests.made == cut.request && cut.takes_effect => Fate::LosesAnswer,
             Some(cut) if requests.made == cut.request || (cut.stays_down && requests.made > cut.request) => Fate::Fails,
@@ -152,6 +159,7 @@ fn injected(what: &str) -> object_store::Error {
 pub(crate) struct Held {
     arrived: Option<oneshot::Receiver<(Op, String)>>,
     release: oneshot::Sender<()>,
+    in_background: Arc<AtomicBool>,
 }
 
 impl Held {
@@ -160,6 +168,11 @@ impl Held {
         let arrived = self.arrived.take().expect("asked for once");
         let arrived = tokio::time::timeout(Duration::from_secs(60), arrived).await;
         arrived.expect("the request comes").expect("the store keeps the gate until then")
+    }
+
+    /// Whether the request that has arrived is of a background write, which holds up nobody.
+    pub(crate) fn is_in_background(&self) -> bool {
+        self.in_background.load(Ordering::SeqCst)
     }
 
     /// Lets the request through.
@@ -175,11 +188,15 @@ struct Gate {
     pattern: String,
     arrived: oneshot::Sender<(Op, String)>,
     release: oneshot::Receiver<()>,
+    in_background: Arc<AtomicBool>,
 }
 
 impl Gate {
     async fn pass(self, op: Op, path: &str) {
-        let _open = waits::Open::held(op, path);
+        let in_background = crate::background::is_current();
+        self.in_background.store(in_background, Ordering::SeqCst);
+        // A flush waits for no other request.
+        let _open = in_background.then(|| waits::Open::held(op, path));
         let _ = self.arrived.send((op, path.to_string()));
         let _ = self.release.await;
     }
@@ -188,20 +205,56 @@ impl Gate {
 /// A gate for `op` on a path containing `pattern`, and the test's side of it.
 fn gate(op: Op, pattern: &str) -> (Held, Gate) {
     let ((arrived, on_arrival), (release, on_release)) = (oneshot::channel(), oneshot::channel());
-    let gate = Gate { op, pattern: pattern.to_string(), arrived, release: on_release };
-    (Held { arrived: Some(on_arrival), release }, gate)
+    let in_background = Arc::<AtomicBool>::default();
+    let gate = Gate {
+        op,
+        pattern: pattern.to_string(),
+        arrived,
+        release: on_release,
+        in_background: Arc::clone(&in_background),
+    };
+    (Held { arrived: Some(on_arrival), release, in_background }, gate)
 }
 
 /// Waits at the gate for `op` on `path`, if there is one. A gate stops one request.
 async fn pass(gates: &Mutex<Vec<Gate>>, op: Op, path: &str) {
     let gate = {
         let mut gates = gates.lock().unwrap_or_else(PoisonError::into_inner);
-        let found = gates.iter().position(|g| g.op == op && path.contains(&g.pattern));
+        let fits = |pattern: &str| match pattern.split_once('*') {
+            Some((first, then)) => path.split_once(first).is_some_and(|(_, rest)| rest.contains(then)),
+            None => path.contains(pattern),
+        };
+        let found = gates.iter().position(|g| g.op == op && fits(&g.pattern));
         found.map(|i| gates.remove(i))
     };
     if let Some(gate) = gate {
         gate.pass(op, path).await;
     }
+}
+
+/// What the engine gets by chance, in a test where the seed of a store's latency decides it.
+struct Chance {
+    random: StdRng,
+    /// When this began, by Tokio's clock and in milliseconds since 1970.
+    began: (Instant, i64),
+}
+
+thread_local! {
+    static CHANCE: RefCell<Option<Chance>> = const { RefCell::new(None) };
+}
+
+/// The next number that the engine draws in this test, if a seed decides it.
+pub(crate) fn random() -> Option<u64> {
+    CHANCE.with_borrow_mut(|chance| chance.as_mut().map(|chance| chance.random.random()))
+}
+
+/// The time in milliseconds since 1970 for this test, if a seed decides the order of its requests: by the clock that
+/// they go by. By the real one, it would be chance whether two of them are in the same millisecond.
+pub(crate) fn now_ms() -> Option<i64> {
+    CHANCE.with_borrow(|chance| {
+        let (began, began_ms) = chance.as_ref()?.began;
+        i64::try_from(began.elapsed().as_millis()).ok()?.checked_add(began_ms)
+    })
 }
 
 /// Which paths a listing leaves out.
@@ -220,9 +273,13 @@ pub(crate) struct FaultyStore {
     open_uploads: Arc<AtomicUsize>,
     deleted: Arc<Mutex<Vec<String>>>,
     read: Arc<Mutex<Vec<String>>>,
+    /// How many bytes of each object were read.
+    bytes_read: Arc<Mutex<HashMap<String, u64>>>,
+    written: Arc<Mutex<Vec<(Instant, String)>>>,
     /// What the next listings leave out, one for each.
     hidden: Arc<Mutex<VecDeque<Hidden>>>,
     no_e_tags: Arc<AtomicBool>,
+    states: Arc<States>,
 }
 
 impl fmt::Debug for FaultyStore {
@@ -250,14 +307,43 @@ impl FaultyStore {
             open_uploads: Arc::default(),
             deleted: Arc::default(),
             read: Arc::default(),
+            bytes_read: Arc::default(),
             hidden: Arc::default(),
             no_e_tags: Arc::default(),
+            written: Arc::default(),
+            states: Arc::default(),
         }
     }
 
     fn in_memory(objects: InMemory) -> Self {
         let objects = Arc::new(objects);
         Self { memory: Some(objects.clone()), ..Self::on(objects) }
+    }
+
+    /// Remembers from now on what is in the store, each time that a version of a table comes or goes. Only of one in
+    /// memory.
+    pub(crate) fn remember_states(&self) {
+        let memory = self.memory.clone().expect("the objects are in memory");
+        let now = (Instant::now(), 0, memory.fork());
+        *self.states.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((memory, vec![now]));
+    }
+
+    /// When a version of a table came or went since [`Self::remember_states`], and which.
+    pub(crate) fn changes(&self) -> Vec<(Instant, u64)> {
+        let states = self.states.0.lock().unwrap_or_else(PoisonError::into_inner);
+        states.iter().flat_map(|(_, states)| states).skip(1).map(|&(at, version, _)| (at, version)).collect()
+    }
+
+    /// What was in the store at some time in `during`, one store for each state, the oldest first.
+    pub(crate) fn states(&self, during: &RangeInclusive<Instant>) -> Vec<Arc<Self>> {
+        let states = self.states.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some((_, states)) = &*states else { return vec![] };
+        let ends = states.iter().skip(1).map(|(next, ..)| Some(*next)).chain([None]);
+        let was_there = |since: &Instant, end: Option<Instant>| {
+            since <= during.end() && end.is_none_or(|end| end >= *during.start())
+        };
+        let then = states.iter().zip(ends).filter(|((since, ..), end)| was_there(since, *end));
+        then.map(|((.., objects), _)| Arc::new(Self::in_memory(objects.fork()))).collect()
     }
 
     /// Every path a delete was asked for, in order (whether it existed or not).
@@ -275,8 +361,24 @@ impl FaultyStore {
         self.read.lock().unwrap_or_else(PoisonError::into_inner).len()
     }
 
+    /// When a write of a path that ends with `name` came to the store, for each so far.
+    pub(crate) fn written_at(&self, name: &str) -> Vec<Instant> {
+        let written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
+        written.iter().filter(|(_, path)| path.ends_with(name)).map(|(at, _)| *at).collect()
+    }
+
     fn count_read(&self, path: &Path) {
         self.read.lock().unwrap_or_else(PoisonError::into_inner).push(path.to_string());
+    }
+
+    fn count_bytes(&self, path: &Path, bytes: u64) {
+        *self.bytes_read.lock().unwrap_or_else(PoisonError::into_inner).entry(path.to_string()).or_default() += bytes;
+    }
+
+    /// How many bytes were read so far of the objects whose path starts with `prefix`.
+    pub(crate) fn bytes_read(&self, prefix: &str) -> u64 {
+        let read = self.bytes_read.lock().unwrap_or_else(PoisonError::into_inner);
+        read.iter().filter(|(path, _)| path.starts_with(prefix)).map(|(_, bytes)| bytes).sum()
     }
 
     /// Multipart uploads started and neither completed nor aborted.
@@ -290,6 +392,7 @@ impl FaultyStore {
     pub(crate) fn set_latency(&self, latency: Duration) {
         *self.latency.each.lock().unwrap_or_else(PoisonError::into_inner) = latency;
         *self.latency.random.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        CHANCE.set(None);
     }
 
     /// Like [`Self::set_latency`], with between half and one and a half times `latency` for each request, and
@@ -300,9 +403,12 @@ impl FaultyStore {
     }
 
     /// Delays every request by a time of its own below `most`, and one in ten by up to ten times as much: with Tokio's
-    /// clock paused, requests made at once get through in an order that `seed` decides.
+    /// clock paused, requests made at once get through in an order that `seed` decides. It also decides how long the
+    /// engine waits before it tries again.
     pub(crate) fn set_random_latency(&self, most: Duration, seed: u64) {
         self.set_latency(most);
+        let began = (Instant::now(), chrono::Utc::now().timestamp_millis());
+        CHANCE.set(Some(Chance { random: StdRng::seed_from_u64(seed), began }));
         let random = Some(StdRng::seed_from_u64(seed));
         *self.latency.random.lock().unwrap_or_else(PoisonError::into_inner) = random;
     }
@@ -320,13 +426,18 @@ impl FaultyStore {
         self.faults().push(Fault { op, pattern: pattern.to_string() });
     }
 
-    /// Holds the next `op` on a path containing `pattern` before it takes effect, so a test can
+    /// Holds the next `op` on a path containing `pattern`, which can have one `*`, before it takes effect, so a test can
     /// run other work in between without a clock. [`Op::Get`], [`Op::Put`], [`Op::Delete`] and
     /// [`Op::List`] only.
     pub(crate) fn hold(&self, op: Op, pattern: &str) -> Held {
         let (held, gate) = gate(op, pattern);
         self.gates.lock().unwrap_or_else(PoisonError::into_inner).push(gate);
         held
+    }
+
+    /// Forgets the gates of [`Self::hold`] that no request has come to.
+    pub(crate) fn open_gates(&self) {
+        self.gates.lock().unwrap_or_else(PoisonError::into_inner).clear();
     }
 
     /// Holds request `n`, whatever it is, counting from 1 from here.
@@ -359,7 +470,9 @@ impl FaultyStore {
 
     /// Counts requests from here, and fails those `cut` says.
     pub(crate) fn cut(&self, cut: Option<Cut>) {
-        *self.requests.lock().unwrap_or_else(PoisonError::into_inner) = Requests { cut, ..Requests::default() };
+        let mut requests = self.requests.lock().unwrap_or_else(PoisonError::into_inner);
+        let cut_a_write = cut.is_none() && requests.cut_a_write;
+        *requests = Requests { cut, cut_a_write, ..Requests::default() };
     }
 
     /// Requests since [`Self::cut`].
@@ -391,8 +504,11 @@ impl FaultyStore {
             open_uploads: self.open_uploads.clone(),
             deleted: self.deleted.clone(),
             read: self.read.clone(),
+            bytes_read: self.bytes_read.clone(),
             hidden: self.hidden.clone(),
             no_e_tags: self.no_e_tags.clone(),
+            written: self.written.clone(),
+            states: self.states.clone(),
         })
     }
 
@@ -422,6 +538,23 @@ impl FaultyStore {
     }
 }
 
+/// Since when something was in a store in memory, the version of a table that came or went then, and what it was.
+type State = (Instant, u64, InMemory);
+
+/// What was in a store after each change of a version, if a test wants to know ([`FaultyStore::remember_states`]).
+#[derive(Debug, Default)]
+struct States(Mutex<Option<(Arc<InMemory>, Vec<State>)>>);
+
+impl States {
+    /// The object at `path` has come or gone.
+    fn add(&self, path: &str) {
+        let mut states = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let (Some((now, states)), Some(version)) = (&mut *states, metadata_version(path)) {
+            states.push((Instant::now(), version, now.fork()));
+        }
+    }
+}
+
 /// How long requests take.
 #[derive(Debug, Default)]
 struct Latency {
@@ -445,7 +578,7 @@ impl Latency {
         let latency = *self.each.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(random) = &mut *self.random.lock().unwrap_or_else(PoisonError::into_inner) {
             let most = if random.random_bool(0.1) { latency * 10 } else { latency };
-            return random.random_range(Duration::ZERO..most);
+            return random.random_range(Duration::ZERO..=most);
         }
         if self.uneven.load(Ordering::SeqCst) { latency.mul_f64(0.5 + rand::random::<f64>()) } else { latency }
     }
@@ -459,10 +592,13 @@ impl Latency {
 
     /// The time of a delete in a batch. With a random latency, each takes its own, so that others can come between them.
     async fn delete(&self) {
-        let is_random = self.random.lock().unwrap_or_else(PoisonError::into_inner).is_some();
-        if is_random {
+        if self.is_random() {
             self.round_trip().await;
         }
+    }
+
+    fn is_random(&self) -> bool {
+        self.random.lock().unwrap_or_else(PoisonError::into_inner).is_some()
     }
 }
 
@@ -542,6 +678,7 @@ impl ObjectStore for FaultyStore {
         mut opts: PutOptions,
     ) -> object_store::Result<PutResult> {
         self.round_trip().await;
+        self.written.lock().unwrap_or_else(PoisonError::into_inner).push((Instant::now(), location.to_string()));
         pass(&self.gates, Op::Put, location.as_ref()).await;
         match Requests::next(&self.requests, Op::Put, location.as_ref()).await {
             Fate::Works => {}
@@ -574,6 +711,7 @@ impl ObjectStore for FaultyStore {
             }
         }
         let put = self.inner.put_opts(location, payload, opts).await?;
+        self.states.add(location.as_ref());
         Ok(PutResult { e_tag: self.e_tag(put.e_tag), ..put })
     }
 
@@ -606,6 +744,7 @@ impl ObjectStore for FaultyStore {
         }
         let mut found = self.inner.get_opts(location, options).await?;
         found.meta.e_tag = self.e_tag(found.meta.e_tag);
+        self.count_bytes(location, found.range.end - found.range.start);
         Ok(found)
     }
 
@@ -616,6 +755,7 @@ impl ObjectStore for FaultyStore {
         if Requests::next(&self.requests, Op::Get, location.as_ref()).await != Fate::Works {
             return Err(injected(location.as_ref()));
         }
+        self.count_bytes(location, ranges.iter().map(|range| range.end - range.start).sum());
         self.inner.get_ranges(location, ranges).await
     }
 
@@ -625,9 +765,10 @@ impl ObjectStore for FaultyStore {
     ) -> BoxStream<'static, object_store::Result<Path>> {
         let (deleted, faults) = (Arc::clone(&self.deleted), Arc::clone(&self.faults));
         let (requests, inner) = (Arc::clone(&self.requests), Arc::clone(&self.inner));
-        let (gates, latency) = (Arc::clone(&self.gates), Arc::clone(&self.latency));
+        let (gates, latency, states) = (Arc::clone(&self.gates), Arc::clone(&self.latency), Arc::clone(&self.states));
         let delete = move |path: object_store::Result<Path>| {
             let (deleted, faults, latency) = (Arc::clone(&deleted), Arc::clone(&faults), Arc::clone(&latency));
+            let states = Arc::clone(&states);
             let (requests, inner, gates) = (Arc::clone(&requests), Arc::clone(&inner), Arc::clone(&gates));
             async move {
                 let path = path?;
@@ -638,6 +779,7 @@ impl ObjectStore for FaultyStore {
                 check(&faults, Op::Delete, &path)?;
                 if fate != Fate::Fails {
                     inner.delete(&path).await?;
+                    states.add(path.as_ref());
                 }
                 if fate == Fate::Works { Ok(path) } else { Err(injected(path.as_ref())) }
             }
@@ -665,7 +807,11 @@ impl ObjectStore for FaultyStore {
                 Ok(()) => {
                     let hidden = hidden.lock().unwrap_or_else(PoisonError::into_inner).pop_front();
                     let shown = move |o: &ObjectMeta| hidden.as_ref().is_none_or(|h| !h(o.location.as_ref()));
-                    let listed: Vec<_> = inner.list(Some(&prefix)).try_filter(|o| ready(shown(o))).collect().await;
+                    let mut listed: Vec<_> = inner.list(Some(&prefix)).try_filter(|o| ready(shown(o))).collect().await;
+                    if latency.is_random() {
+                        // A drop deletes in this order, and the names have a UUID, which the seed doesn't decide.
+                        listed.sort_by_key(|o| o.as_ref().ok().map(|o| o.last_modified));
+                    }
                     let no_e_tags = no_e_tags.load(Ordering::SeqCst);
                     let e_tag = move |o: ObjectMeta| ObjectMeta { e_tag: o.e_tag.filter(|_| !no_e_tags), ..o };
                     futures::stream::iter(listed).map_ok(e_tag).boxed()
@@ -846,6 +992,22 @@ pub(crate) async fn append_without_nan_counts(table: &Table, partition: Option<i
     append_as(table, partition, batch, Another { change, ..Another::like(table) }).await
 }
 
+/// Like [`append_unsorted`], and the manifest doesn't say from when to when the rows are, or the bounds of any column.
+pub(crate) async fn append_without_bounds(table: &Table, partition: Option<i32>, batch: RecordBatch) -> Table {
+    let change = |file: &mut DataFileBuilder, _: &Table| {
+        file.lower_bounds(HashMap::new()).upper_bounds(HashMap::new());
+    };
+    append_as(table, partition, batch, Another { change, ..Another::like(table) }).await
+}
+
+/// Like [`append_unsorted`], a file of `partition` that the manifest names no partition for.
+pub(crate) async fn append_to_no_partition(table: &Table, partition: Option<i32>, batch: RecordBatch) -> Table {
+    let change = |file: &mut DataFileBuilder, _: &Table| {
+        file.partition(Struct::from_iter([None]));
+    };
+    append_as(table, partition, batch, Another { change, ..Another::like(table) }).await
+}
+
 /// How another program writes a file.
 struct Another {
     props: WriterProperties,
@@ -937,28 +1099,100 @@ pub(crate) async fn change_fields(table: &Table, change: impl FnOnce(&mut Vec<Va
     .await;
 }
 
+/// In microseconds.
+const DAY: i64 = 24 * 60 * 60 * 1_000_000;
+
+/// When today (UTC) began, in microseconds since the epoch: what tests count days back from. If the day ends soon, it
+/// waits for the next one first ([`away_from_midnight`]).
+pub(crate) fn today() -> i64 {
+    away_from_midnight();
+    (chrono::Utc::now().timestamp_micros().div_euclid(DAY) - DAYS_BACK.get()) * DAY
+}
+
+thread_local! {
+    /// How many days before the real one [`today`] is for this test.
+    static DAYS_BACK: Cell<i64> = const { Cell::new(0) };
+}
+
+/// While this is there, [`today`] is another day than the real one. Only for a test that asks for the day on one thread.
+pub(crate) struct AnotherToday;
+
+impl AnotherToday {
+    /// The same day of a bucket of seven days whenever the test runs: `day` days after its start, and at least a week
+    /// before the real one, so that no partition of the test is the one of the real day.
+    pub(crate) fn of_a_week(day: i64) -> Self {
+        DAYS_BACK.set(0);
+        DAYS_BACK.set(7 + (today() / DAY - day).rem_euclid(7));
+        Self
+    }
+
+    /// 2026-12-30, for what depends on where both weeks and months begin. Not for a retention, which goes by the real day.
+    pub(crate) fn fixed() -> Self {
+        const DAY_OF_TEST: i64 = 20_817;
+        DAYS_BACK.set(0);
+        DAYS_BACK.set(today() / DAY - DAY_OF_TEST);
+        Self
+    }
+}
+
+impl Drop for AnotherToday {
+    fn drop(&mut self) {
+        DAYS_BACK.set(0);
+    }
+}
+
 /// Waits for the next day (UTC) if the tests of this process began less than ten minutes before it. A test that counts
 /// days back from today could see two of them otherwise, and so could the engine. All tests together take less than
-/// that. To be called before a test asks for the time.
-pub(crate) async fn away_from_midnight() {
-    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+/// that.
+///
+/// [`today`] calls it, so only a test that asks for the time in another way does as well. It blocks the thread, since a
+/// test asks for the day in many places, also where nothing is awaited.
+pub(crate) fn away_from_midnight() {
     static UNTIL: OnceLock<Option<i64>> = OnceLock::new();
-    let now = || chrono::Utc::now().timestamp_millis();
+    let now = || chrono::Utc::now().timestamp_micros();
     let until = UNTIL.get_or_init(|| {
-        let midnight = (now() / DAY_MS + 1) * DAY_MS;
-        let until = (midnight - now() < 10 * 60 * 1000).then_some(midnight)?;
+        let midnight = (now() / DAY + 1) * DAY;
+        let until = (midnight - now() < 10 * 60 * 1_000_000).then_some(midnight)?;
         // The test runner holds back what `eprintln!` prints.
         let _ = writeln!(std::io::stderr(), "tests that count days wait until 00:00 UTC, since the day ends soon");
         Some(until)
     });
     if let Some(left) = until.and_then(|until| u64::try_from(until - now()).ok()) {
-        tokio::time::sleep(Duration::from_millis(left + 1)).await;
+        std::thread::sleep(Duration::from_micros(left + 1));
     }
 }
 
 /// How many runs a test has at a time if it has many: others work on this machine, too.
 pub(crate) fn half_of_the_cores() -> usize {
     std::thread::available_parallelism().map_or(1, |cores| (cores.get() / 2).max(1))
+}
+
+/// Calls `run` with a fork of `healthy` for each way that `request` of a run can fail and that leaves something else.
+///
+/// A read has no effect, so it only fails and the run goes on. One that stops there leaves what one leaves that stopped
+/// after the write before it. A write can also take effect without an answer, and the run goes on or stops.
+pub(crate) async fn each_way<F: Future<Output = ()>>(
+    healthy: &Arc<FaultyStore>,
+    request: usize,
+    run: impl Fn(Arc<FaultyStore>, Cut) -> F,
+) {
+    let store = healthy.fork();
+    run(Arc::clone(&store), Cut { request, takes_effect: false, stays_down: false }).await;
+    if store.requests.lock().unwrap_or_else(PoisonError::into_inner).cut_a_write {
+        for stays_down in [true, false] {
+            run(healthy.fork(), Cut { request, takes_effect: true, stays_down }).await;
+        }
+    }
+}
+
+/// A table that `make` makes once in this process, for each `key`: each test gets the store as it was then, and has it
+/// alone. So `key` names all that `make` depends on, but for the day of [`today`].
+pub(crate) async fn made_once(key: String, make: impl Future<Output = Arc<FaultyStore>>) -> Arc<FaultyStore> {
+    type Made = Arc<tokio::sync::OnceCell<Arc<FaultyStore>>>;
+    static MADE: LazyLock<Mutex<HashMap<String, Made>>> = LazyLock::new(Mutex::default);
+    let key = format!("{key}, {} days back", DAYS_BACK.get());
+    let made = Arc::clone(MADE.lock().unwrap_or_else(PoisonError::into_inner).entry(key).or_default());
+    made.get_or_init(|| make).await.fork()
 }
 
 /// A lake on a [`FaultyStore`].
@@ -1007,9 +1241,15 @@ pub(crate) fn reopen_remote(store: &Arc<FaultyStore>) -> Lake {
     Lake::with_storage(Storage::from_store(store.clone(), "memory://test").into_remote(), "memory://test/wh")
 }
 
-/// Like [`reopen`], with `timelake_commit_queue=off`.
-pub(crate) fn reopen_without_queue(store: &Arc<FaultyStore>) -> Lake {
-    let storage = Storage::from_store(store.clone(), "memory://test").without_commit_queue();
+/// Like [`reopen`], with `timelake_commit_queue=<queue>`.
+pub(crate) fn reopen_with_queue(store: &Arc<FaultyStore>, queue: CommitQueue) -> Lake {
+    let storage = Storage::from_store(store.clone(), "memory://test").queue_commits(queue);
+    Lake::with_storage(storage, "memory://test/wh")
+}
+
+/// Like [`reopen`], with `timelake_commit_requests=off`.
+pub(crate) fn reopen_without_commit_requests(store: &Arc<FaultyStore>) -> Lake {
+    let storage = Storage::from_store(store.clone(), "memory://test").without_commit_requests();
     Lake::with_storage(storage, "memory://test/wh")
 }
 
@@ -1050,6 +1290,23 @@ pub(crate) fn no_maintenance() -> AppendOptions {
 /// A time-series table keyed by device.
 pub(crate) fn opts() -> TableOptions {
     TableOptions { time_column: Some("time".into()), series_key: vec!["device".into()], ..Default::default() }
+}
+
+/// Whether this process may have only `most` open files. If not, this runs the test `name` in one that may, for no other
+/// test to run out of them, and the caller is done.
+#[cfg(unix)]
+pub(crate) fn has_few_open_files(most: usize, name: &str) -> bool {
+    const IN_ITS_OWN: &str = "TIMELAKE_TEST_FEW_OPEN_FILES";
+    if std::env::var_os(IN_ITS_OWN).is_some() {
+        return true;
+    }
+    let run = format!("ulimit -n {most} && exec \"$0\" --exact \"$1\" --nocapture");
+    let mut process = std::process::Command::new("sh");
+    process.args(["-c", &run]).arg(std::env::current_exe().unwrap()).arg(name).env(IN_ITS_OWN, "1");
+    let ended = process.output().unwrap();
+    let said = [ended.stdout, ended.stderr].map(|said| String::from_utf8_lossy(&said).into_owned()).concat();
+    assert!(ended.status.success() && said.contains("1 passed"), "{said}");
+    false
 }
 
 /// `(time µs, device, value)` rows.

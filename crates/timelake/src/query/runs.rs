@@ -29,6 +29,11 @@ use datafusion::prelude::Expr;
 use super::groups::{Fold, GroupState};
 use super::rollup::unalias;
 
+/// Why runs can't be joined.
+pub(super) const OVERLAP: &str = "a group's readings came in runs that overlap in time: group by the series key (each \
+                                  series is one signal). With timelake.series_order = 'segments', files that overlap do \
+                                  this too";
+
 /// A summary of readings in time order, from its first reading's time to its last's.
 pub(super) trait Run: Copy + Debug + Send + Sync + 'static {
     /// One reading.
@@ -86,10 +91,7 @@ impl<R: Run> Runs<R> {
             out = Some(match out {
                 None => run,
                 Some(prev) if run.first_time() < prev.last_time() => {
-                    return exec_err!(
-                        "a group's readings came in runs that overlap in time: group by the series key (each series \
-                         is one signal). With timelake.series_order = 'segments', files that overlap do this too"
-                    );
+                    return exec_err!("{OVERLAP}");
                 }
                 Some(prev) => prev.join(run, how),
             });
@@ -240,9 +242,10 @@ mod tests {
     use crate::testing::{T0, answer, batch, faulty_lake, memory_table};
 
     /// A call of each aggregate function that Timelake adds, by the function's name.
-    const CALLS: [(&str, &str); 20] = [
+    const CALLS: [(&str, &str); 22] = [
         ("counter_diff", "counter_diff(time, value)"),
         ("counter_rate", "counter_rate(time, value)"),
+        ("distribution", "distribution(value)"),
         ("first", "first(time, value)"),
         ("flatline_count", "flatline_count(time, value, INTERVAL '1 second')"),
         ("flatline_seconds", "flatline_seconds(time, value, INTERVAL '1 second')"),
@@ -258,6 +261,7 @@ mod tests {
         ("ohlc", "ohlc(time, value)"),
         ("quantile", "quantile(value, 0.3)"),
         ("skewness", "round(skewness(value), 9)"),
+        ("time_weighted_distribution", "time_weighted_distribution(time, value)"),
         ("time_weighted_mean", "time_weighted_mean(time, value)"),
         ("time_weighted_state", "time_weighted_state(time, value)"),
         ("value_at", "value_at(time, value, TIMESTAMP '2026-01-01T00:01:00Z')"),

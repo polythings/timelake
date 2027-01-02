@@ -1,0 +1,14 @@
+5 columns f    100000 rows   1 groups, file     2852400, end      3195, thrift     2078; per column and group     639, per column and 20,000 rows     128
+5 columns f   1000000 rows   1 groups, file    21824411, end     12586, thrift     2118; per column and group    2517, per column and 20,000 rows      50
+5 columns f   8000000 rows   8 groups, file   174545040, end     93469, thrift     7808; per column and group    2337, per column and 20,000 rows      47
+12 columns f    100000 rows   1 groups, file     9491114, end      6543, thrift     3998; per column and group     545, per column and 20,000 rows     109
+12 columns f   1000000 rows   1 groups, file    72689535, end     28016, thrift     4108; per column and group    2335, per column and 20,000 rows      47
+12 columns f   4194304 rows   4 groups, file   304167234, end    112623, thrift     9598; per column and group    2346, per column and 20,000 rows      45
+102 columns f     10000 rows   1 groups, file     9266831, end     34014, thrift    28687; per column and group     333, per column and 20,000 rows     333
+102 columns f    100000 rows   1 groups, file    94840702, end     49818, thrift    28913; per column and group     488, per column and 20,000 rows      98
+102 columns f   1000000 rows   1 groups, file   726656706, end    231129, thrift    30295; per column and group    2266, per column and 20,000 rows      45
+302 columns f     10000 rows   1 groups, file    27792989, end    100954, thrift    85227; per column and group     334, per column and 20,000 rows     334
+302 columns f    100000 rows   1 groups, file   284516584, end    149286, thrift    86781; per column and group     494, per column and 20,000 rows      99
+302 columns f   1000000 rows   1 groups, file  2179921548, end    684869, thrift    90035; per column and group    2268, per column and 20,000 rows      45
+12 columns s   1000000 rows   1 groups, file   353874408, end     88897, thrift     5085; per column and group    7408, per column and 20,000 rows     148
+102 columns s    100000 rows   1 groups, file   356219290, end    134472, thrift    39885; per column and group    1318, per column and 20,000 rows     264

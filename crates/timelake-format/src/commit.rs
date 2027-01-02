@@ -35,6 +35,7 @@ use crate::metadata::{NewSnapshot, TimelakeMetadata};
 use crate::rows::merge_latest;
 use crate::store::{Host, Store, uuid_v4};
 use crate::table::{TableState, live};
+use crate::times::after;
 use crate::{Contract, property, summary};
 
 mod dropped;
@@ -106,6 +107,15 @@ pub enum Change<D, E> {
         /// properties by the same commit ([`Change::property`]).
         dropped_before: Option<i64>,
     },
+    /// Replace files with files that hold other rows: buckets of a rollup that were computed again.
+    Overwrite {
+        /// Files added.
+        added: Vec<D>,
+        /// Files removed.
+        removed: Vec<E>,
+        /// The newest row per series of the whole table afterwards. With `None`, it has no last-value index.
+        latest: Option<RecordBatch>,
+    },
     /// Set the last-value index of a table that has none (`timelake upgrade`); data is unchanged.
     Index {
         /// The newest row per series of the whole table.
@@ -135,7 +145,7 @@ impl<D, E> Change<D, E> {
     pub fn added(&self) -> &[D] {
         match self {
             Self::Append { files, .. } => files,
-            Self::Replace { added, .. } => added,
+            Self::Replace { added, .. } | Self::Overwrite { added, .. } => added,
             Self::Delete { .. } | Self::Index { .. } => &[],
         }
     }
@@ -144,7 +154,7 @@ impl<D, E> Change<D, E> {
     pub fn removed(&self) -> &[E] {
         match self {
             Self::Append { .. } | Self::Index { .. } => &[],
-            Self::Replace { removed, .. } | Self::Delete { removed, .. } => removed,
+            Self::Replace { removed, .. } | Self::Overwrite { removed, .. } | Self::Delete { removed, .. } => removed,
         }
     }
 
@@ -162,6 +172,7 @@ impl<D, E> Change<D, E> {
             Self::Append { .. } => Operation::Append,
             Self::Replace { .. } | Self::Index { .. } => Operation::Replace,
             Self::Delete { .. } => Operation::Delete,
+            Self::Overwrite { .. } => Operation::Overwrite,
         }
     }
 
@@ -193,11 +204,11 @@ impl<D, E> Change<D, E> {
                 let empty = total(base_summary, summary::TOTAL_RECORDS) == Some(0);
                 if has_index || empty { IndexAction::Extend(latest) } else { IndexAction::Drop }
             }
-            Self::Append { latest: None, .. } => IndexAction::Drop,
+            Self::Append { latest: None, .. } | Self::Overwrite { latest: None, .. } => IndexAction::Drop,
             Self::Delete { lvi_cutoff: Some(cutoff), .. } if has_index && time_column => IndexAction::Trim(*cutoff),
             Self::Delete { removed, lvi_cutoff: None, .. } if !removed.is_empty() => IndexAction::Drop,
             Self::Replace { .. } | Self::Delete { .. } => IndexAction::Keep,
-            Self::Index { latest } => IndexAction::Set(latest),
+            Self::Overwrite { latest: Some(latest), .. } | Self::Index { latest } => IndexAction::Set(latest),
         }
     }
 
@@ -232,7 +243,13 @@ impl FileTotals {
 /// Whether a summary property is state of the table, not of the commit that set it: every later
 /// commit has it too, compaction included, until one sets a new value.
 pub fn is_carried(key: &str) -> bool {
-    [summary::ROLLUP_SOURCE_SNAPSHOT, summary::ROLLUP_SOURCE_SEQUENCE, summary::ROLLUP_FIELD_IDS].contains(&key)
+    [
+        summary::ROLLUP_SOURCE_SNAPSHOT,
+        summary::ROLLUP_SOURCE_SEQUENCE,
+        summary::ROLLUP_FIELD_IDS,
+        summary::ROLLUP_PROGRESS,
+    ]
+    .contains(&key)
         || key.starts_with(summary::INGEST_STATE)
 }
 
@@ -1010,9 +1027,7 @@ async fn prepare_snapshot<H: Host, S: BuildHasher>(
     let current = BaseSnapshot { summary: base_summary.as_ref(), by_field_id_after };
     let summary = snapshot_summary(props, &current, index.location.as_deref(), added, removed);
     let state = IngestState::in_summary(&summary).property(sequence_number)?;
-    // Snapshot and metadata logs must stay in time order, so a writer whose clock is behind the
-    // last one's dates its commit at the table's last update.
-    let now = host.now_ms().max(base.metadata.last_updated_ms());
+    let now = after(base.metadata.last_updated_ms(), host.now_ms());
     let snapshot = NewSnapshot {
         snapshot_id,
         sequence_number,

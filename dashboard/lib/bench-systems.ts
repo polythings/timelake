@@ -16,6 +16,15 @@ export const ENGINES: Record<string, string> = {
   "timelake+duckdb": "Timelake tables + DuckDB",
   "iceberg+duckdb": "Iceberg (PyIceberg) + DuckDB",
   "s3tables+duckdb": "S3 Tables + DuckDB",
+  "delta+duckdb": "Delta Lake",
+  "paimon+duckdb": "Paimon",
+  "hudi+duckdb": "Hudi",
+  "ducklake+duckdb": "DuckLake (DuckDB file)",
+  "ducklake-sqlite+duckdb": "DuckLake (SQLite)",
+  "ducklake-postgres+duckdb": "DuckLake (PostgreSQL)",
+  "ducklake-files+duckdb": "DuckLake files (DuckDB file)",
+  "ducklake-sqlite-files+duckdb": "DuckLake files (SQLite)",
+  "ducklake-postgres-files+duckdb": "DuckLake files (PostgreSQL)",
   "lance+duckdb": "Lance + DuckDB",
   "lance+datafusion": "Lance + DataFusion",
   "parquet+duckdb": "Parquet files + DuckDB",
@@ -25,12 +34,23 @@ export const ENGINES: Record<string, string> = {
   "questdb+questdb": "QuestDB",
   "influxdb3+influxdb3": "InfluxDB 3 Core",
   "influxdb3-defaults+influxdb3": "InfluxDB 3 Core, as shipped",
+  "iotdb+iotdb": "Apache IoTDB",
+  "cassandra+cassandra": "Apache Cassandra",
 }
 
 export const SYSTEMS: Record<string, string> = {
   timelake: "Timelake",
   iceberg: "Iceberg (PyIceberg)",
   s3tables: "S3 Tables (PyIceberg)",
+  delta: "Delta Lake",
+  paimon: "Paimon",
+  hudi: "Hudi",
+  ducklake: "DuckLake (DuckDB file)",
+  "ducklake-sqlite": "DuckLake (SQLite)",
+  "ducklake-postgres": "DuckLake (PostgreSQL)",
+  "ducklake-files": "DuckLake files (DuckDB file)",
+  "ducklake-sqlite-files": "DuckLake files (SQLite)",
+  "ducklake-postgres-files": "DuckLake files (PostgreSQL)",
   lance: "Lance",
   parquet: "Parquet files",
   timescaledb: "TimescaleDB",
@@ -38,6 +58,8 @@ export const SYSTEMS: Record<string, string> = {
   questdb: "QuestDB",
   influxdb3: "InfluxDB 3 Core",
   "influxdb3-defaults": "InfluxDB 3 Core, as shipped",
+  iotdb: "Apache IoTDB",
+  cassandra: "Apache Cassandra",
 }
 
 /** Each system's color in charts, fixed so it never changes with what else is shown. */
@@ -51,6 +73,18 @@ const SYSTEM_COLORS: Record<string, string> = {
   clickhouse: "var(--chart-7)",
   questdb: "var(--chart-8)",
   influxdb3: "var(--chart-9)",
+  delta: "var(--chart-11)",
+  paimon: "var(--chart-12)",
+  hudi: "var(--chart-13)",
+  iotdb: "var(--chart-15)",
+  cassandra: "var(--chart-16)",
+  // One color for all forms of DuckLake: their names tell them apart.
+  ducklake: "var(--chart-10)",
+  "ducklake-sqlite": "var(--chart-10)",
+  "ducklake-postgres": "var(--chart-10)",
+  "ducklake-files": "var(--chart-10)",
+  "ducklake-sqlite-files": "var(--chart-10)",
+  "ducklake-postgres-files": "var(--chart-10)",
   // Runs before the default/tuned split had InfluxDB as shipped as a system of its own.
   "influxdb3-defaults": "var(--chart-9)",
 }
@@ -128,6 +162,21 @@ export type SystemInfo = {
   readers: string[]
 }
 
+/** A form of DuckLake: where its catalog is, and whether small inserts stay there. */
+const duckLake = (catalog: string, inlining: boolean): SystemInfo => ({
+  summary: `DuckLake: Parquet files with their metadata in ${catalog}, written and read by DuckDB.`,
+  writes: `An INSERT per commit, or a MERGE where rows arrive twice. ${
+    inlining ? "Small ones stay in the catalog until maintenance." : "Each writes Parquet files."
+  }`,
+  maintenance: "CHECKPOINT: rows from the catalog go to files, and small files are merged.",
+  when: "A step after ingest, and in the tuned form also every 100 commits.",
+  maintains: "separate",
+  tuned: `Partitions by day, a sort order on the series key and time, zstd,${
+    inlining ? " inserts of up to 100,000 rows kept in the catalog," : ""
+  } a checkpoint every 100 commits, and maintenance that also deletes old snapshots and files.${inlining ? " Default: up to 10 rows." : ""}`,
+  readers: ["duckdb"],
+})
+
 export const SYSTEM_INFO: Record<string, SystemInfo> = {
   timelake: {
     summary: "Timelake's own writer: Iceberg tables of sorted Parquet, compacted as it appends.",
@@ -156,6 +205,42 @@ export const SYSTEM_INFO: Record<string, SystemInfo> = {
     tuned: "The tables' sort order on the series key and time, and its compaction set to sort by it.",
     readers: ["duckdb"],
   },
+  delta: {
+    summary: "Delta Lake tables, written by delta-rs without Spark and read by DuckDB.",
+    writes: "An append per commit, or a merge where rows arrive twice.",
+    maintenance: "Z-order, which also merges small files, a checkpoint of the log, and vacuum.",
+    when: "A separate step after ingest.",
+    maintains: "separate",
+    tuned:
+      "Partitions by day, zstd, Z-order by series key and time, and old files deleted. Default: no partitions and no maintenance.",
+    readers: ["duckdb"],
+  },
+  paimon: {
+    summary: "Paimon tables, written through its Java API without Flink and read by DuckDB's community extension.",
+    writes: "A commit per batch, with a primary key where rows arrive twice.",
+    maintenance: "Compaction, and in tuned runs the deletion of old snapshots.",
+    when: "While it ingests in tuned runs, and a separate step after ingest.",
+    maintains: "separate",
+    tuned:
+      "Partitions by day whose files stay clustered by series key and time, and deletion vectors where there is a primary key. Default: no partitions, and small files merged after ingest.",
+    readers: ["duckdb"],
+  },
+  hudi: {
+    summary: "Hudi tables, written with its Java client without Spark and read by DuckDB's community extension.",
+    writes: "An insert per commit, or an upsert where rows arrive twice.",
+    maintenance: "Clustering or compaction in tuned runs, and the deletion of old files. None by default.",
+    when: "While it ingests, every 100 commits in tuned runs, and a separate step after ingest.",
+    maintains: "separate",
+    tuned:
+      "Partitions by day; bulk inserts with clustering by series key and time, or merge-on-read tables with compaction where rows arrive twice. Default: copy-on-write tables without partitions.",
+    readers: ["duckdb"],
+  },
+  ducklake: duckLake("a DuckDB file", true),
+  "ducklake-sqlite": duckLake("a SQLite file", true),
+  "ducklake-postgres": duckLake("a PostgreSQL server on the same machine", true),
+  "ducklake-files": duckLake("a DuckDB file", false),
+  "ducklake-sqlite-files": duckLake("a SQLite file", false),
+  "ducklake-postgres-files": duckLake("a PostgreSQL server on the same machine", false),
   lance: {
     summary: "Lance datasets, appended commit by commit.",
     writes: "write_dataset in append mode per commit.",
@@ -222,6 +307,26 @@ export const SYSTEM_INFO: Record<string, SystemInfo> = {
     maintains: "none",
     readers: ["influxdb3"],
   },
+  iotdb: {
+    summary: "Apache IoTDB in its table model, one node, on its server's disk.",
+    writes: "Batches over its native protocol, 10,000 rows each; rows with the same tag and time replace each other.",
+    maintenance: "FLUSH: what is in memory is written to files.",
+    when: "It merges files in the background; the step after ingest only flushes.",
+    maintains: "separate",
+    tuned:
+      "What describes a device is also in the tables of its readings, as attributes, so queries need no join. Default: the workload's tables as they are.",
+    readers: ["iotdb"],
+  },
+  cassandra: {
+    summary: "Apache Cassandra, one node with one copy of the data, on its server's disk.",
+    writes: "Asynchronous requests from its Java driver; rows with the same key and time replace each other.",
+    maintenance: "A flush, and waiting until no compaction is left.",
+    when: "It merges files in the background; the step after ingest waits for that.",
+    maintains: "separate",
+    tuned:
+      "A row for each reading, in partitions by device and day, with time-window compaction and the newest features of version 5. Default: a row for each value, in partitions by device, measurement, and month, as IoT platforms keep them.",
+    readers: ["cassandra"],
+  },
 }
 
 /** Readers by name. */
@@ -233,17 +338,23 @@ export const READERS: Record<string, string> = {
   clickhouse: "ClickHouse",
   questdb: "QuestDB",
   influxdb3: "InfluxDB",
+  iotdb: "IoTDB",
+  cassandra: "Cassandra",
 }
 
 /** What reads a system's tables, by reader. */
 export const READER_INFO: Record<string, string> = {
   timelake: "Timelake's own reader (the CLI, on DataFusion), with dedup on read, its indexes and its cache.",
-  duckdb: "DuckDB reading the files directly with its Iceberg, Lance or Parquet support: no Timelake software.",
+  duckdb:
+    "DuckDB reading the files directly with its Iceberg, Delta, Paimon, Hudi, DuckLake, Lance, or Parquet support: no Timelake software.",
   datafusion: "Apache DataFusion reading the files directly, from Python.",
   postgres: "SQL over PostgreSQL's protocol.",
   clickhouse: "ClickHouse's own SQL over HTTP.",
   questdb: "QuestDB's SQL over the PostgreSQL protocol.",
   influxdb3: "InfluxDB's SQL over Arrow Flight, as its Python client asks (before 2026-12-26 over HTTP, in Parquet).",
+  iotdb: "IoTDB's SQL for tables, over the protocol of its own clients.",
+  cassandra:
+    "Requests to each partition through Cassandra's Python driver. Joins, and all else that CQL can't do, run in the client, in DuckDB, and count.",
 }
 
 /** Pairs whose meaning isn't just the system's and the reader's. */

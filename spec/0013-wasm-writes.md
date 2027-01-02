@@ -3,7 +3,7 @@ number: 13
 title: Writes from WebAssembly
 area: Writing
 status: done
-updated: 2026-12-25
+updated: 2026-12-26
 versions: [0.6.0, unreleased]
 related: [2, 7, 19]
 issues: [37]
@@ -11,7 +11,7 @@ issues: [37]
 
 # 13. Writes from WebAssembly
 
-**Done** · updated 2026-12-25 · versions 0.6.0, unreleased · milestone: [Writes from JavaScript](milestones/javascript-writes.md)
+**Done** · updated 2026-12-26 · versions 0.6.0, unreleased · milestone: [Writes from JavaScript](milestones/javascript-writes.md)
 · related: [spec 2](0002-commits.md), [spec 7](0007-table-head.md), [spec 19](0019-compaction.md)
 
 ## Summary
@@ -74,3 +74,6 @@ Append to and maintain tables from Cloudflare Workers and other JavaScript runti
 - 2026-12-25: on lakekit 0.1.2. PyIceberg and DuckDB couldn't read the manifests of 0.1.1, which no release of Timelake
   had ([#540](https://github.com/polythings/timelake/issues/540)). A test reads the table with both after every commit of
   this writer, alone and in turns with the engine.
+- 2026-12-26: `NaN`, the infinities, and invalid `Date`s in JavaScript objects no longer become null on the way to the
+  shared write path. The numbers are passed as their names, which its JSON reader accepts for floats only. Rejected:
+  an error for them in every column, since the engine and Arrow input store them in columns of floats.

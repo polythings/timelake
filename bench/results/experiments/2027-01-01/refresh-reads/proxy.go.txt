@@ -1,0 +1,155 @@
+// A proxy in front of an S3-compatible store that says, for each table, how often the same bytes were read.
+//
+//	go run proxy.go -listen 127.0.0.1:9100 -upstream http://127.0.0.1:9000 -delay 15ms
+//	curl -X POST localhost:9100/-/reset; curl localhost:9100/-/stats
+package main
+
+import (
+	"encoding/json"
+	"flag"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+type span struct{ from, to int64 }
+
+type counts struct {
+	Gets, Puts, Others, Read, Written, Distinct, Objects int64
+}
+
+var (
+	requests = flag.Bool("log", false, "print each read")
+	mu     sync.Mutex
+	tables = map[string]*counts{}
+	spans  = map[string][]span{} // by path
+)
+
+// of is the table that a path belongs to, with "/data" for its data files: bucket/prefix/namespace/table/data/…
+func of(path string) string {
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	for i, p := range parts {
+		if (p == "data" || p == "metadata") && i > 0 {
+			if p == "data" {
+				return parts[i-1] + "/data"
+			}
+			return parts[i-1]
+		}
+	}
+	return "other"
+}
+
+func entry(path string) *counts {
+	t := of(path)
+	if tables[t] == nil {
+		tables[t] = &counts{}
+	}
+	return tables[t]
+}
+
+type counted struct {
+	io.ReadCloser
+	path     string
+	from, at int64
+}
+
+func (c *counted) Read(b []byte) (int, error) {
+	n, err := c.ReadCloser.Read(b)
+	c.at += int64(n)
+	return n, err
+}
+
+func (c *counted) Close() error {
+	mu.Lock()
+	entry(c.path).Read += c.at - c.from
+	spans[c.path] = append(spans[c.path], span{c.from, c.at})
+	if *requests {
+		log.Printf("read %s %d %d", c.path, c.from, c.at)
+	}
+	mu.Unlock()
+	return c.ReadCloser.Close()
+}
+
+func stats() map[string]*counts {
+	mu.Lock()
+	defer mu.Unlock()
+	for _, t := range tables {
+		t.Distinct, t.Objects = 0, 0
+	}
+	for path, all := range spans {
+		sort.Slice(all, func(i, j int) bool { return all[i].from < all[j].from })
+		end, t := int64(0), entry(path)
+		for _, s := range all {
+			if s.to > end {
+				t.Distinct += s.to - max(s.from, end)
+				end = s.to
+			}
+		}
+		t.Objects++
+	}
+	out := map[string]*counts{}
+	for name, t := range tables {
+		c := *t
+		out[name] = &c
+	}
+	return out
+}
+
+func main() {
+	listen := flag.String("listen", "127.0.0.1:9100", "")
+	upstream := flag.String("upstream", "http://127.0.0.1:9000", "")
+	delay := flag.Duration("delay", 15*time.Millisecond, "added to each request")
+	flag.Parse()
+	to, err := url.Parse(*upstream)
+	if err != nil {
+		log.Fatal(err)
+	}
+	proxy := httputil.NewSingleHostReverseProxy(to)
+	proxy.Transport = &http.Transport{MaxIdleConnsPerHost: 1024, DisableCompression: true}
+	proxy.ModifyResponse = func(r *http.Response) error {
+		if r.Request.Method != http.MethodGet || r.Request.URL.Query().Has("list-type") || r.StatusCode >= 300 {
+			return nil
+		}
+		from := int64(0)
+		if c := r.Header.Get("Content-Range"); c != "" {
+			for _, d := range strings.Split(strings.TrimPrefix(c, "bytes "), "-")[0] {
+				from = from*10 + int64(d-'0')
+			}
+		}
+		r.Body = &counted{r.Body, r.Request.URL.Path, from, from}
+		return nil
+	}
+	proxy.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, _ error) { w.WriteHeader(http.StatusBadGateway) }
+	log.Fatal(http.ListenAndServe(*listen, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/-/reset":
+			mu.Lock()
+			tables, spans = map[string]*counts{}, map[string][]span{}
+			mu.Unlock()
+			return
+		case "/-/stats":
+			_ = json.NewEncoder(w).Encode(stats())
+			return
+		}
+		mu.Lock()
+		c := entry(r.URL.Path)
+		switch {
+		case r.Method == http.MethodGet && !r.URL.Query().Has("list-type"):
+			c.Gets++
+		case r.Method == http.MethodPut || r.Method == http.MethodPost:
+			c.Puts++
+			c.Written += max(r.ContentLength, 0)
+		default:
+			c.Others++
+		}
+		mu.Unlock()
+		time.Sleep(*delay)
+		proxy.ServeHTTP(w, r)
+	})))
+}

@@ -782,7 +782,8 @@ async fn files_of_another_program_are_not_dropped() {
 #[tokio::test]
 async fn the_files_of_a_pipeline_are_dropped_with_the_table() {
     let folder = "ingest/gateways/rules/0b8f1c9e-6d1c-4c52-8f43-0d5c1f4a7e21/_all";
-    let kept = [format!("{folder}/v7.parquet"), format!("{folder}/v8.parquet")];
+    let rows = "rows/5b3f0a52-6a53-4d0b-b0f4-1f3b1a0c2d9e.arrows";
+    let kept = [format!("{folder}/{rows}"), format!("{folder}/v7.parquet"), format!("{folder}/v8.parquet")];
     let kept = kept.each_ref().map(String::as_str);
     let (lake, store) = faulty_lake();
     table_with(&lake, opts(), 0..2).await;
@@ -798,6 +799,77 @@ async fn the_files_of_a_pipeline_are_dropped_with_the_table() {
     put_files(&store, &kept).await;
     lake.drop_table("iot.r").await.unwrap();
     assert_eq!(files(&store).await, [""; 0]);
+
+    // What isn't a pipeline's stays, and what is stays with it.
+    for foreign in ["rows/readings.arrows", "5b3f0a52-6a53-4d0b-b0f4-1f3b1a0c2d9e.arrows"] {
+        let (lake, store) = faulty_lake();
+        let foreign = format!("{folder}/{foreign}");
+        let before = put_files(&store, &[kept[0], &foreign]).await;
+        let why = lake.drop_table("iot.r").await.unwrap_err().to_string();
+        assert!(why.contains("files of another program") && why.ends_with(&foreign), "{why}");
+        assert_eq!(files(&store).await, before);
+    }
+}
+
+/// What a writer leaves that asked for a version and was killed.
+const REQUEST: &str = "metadata/version-wanted-0b8f1c9e-6d1c-4c52-8f43-0d5c1f4a7e21";
+
+/// Without a marker, the next drop deletes such a request with the other files that Timelake 0.7.0 left.
+#[tokio::test]
+async fn a_request_for_a_version_goes_with_what_is_left_of_a_table() {
+    for left in [&[REQUEST][..], &[REQUEST, LEFT]] {
+        let (lake, store) = faulty_lake();
+        put_files(&store, left).await;
+        lake.drop_table("iot.r").await.unwrap();
+        assert_eq!(files(&store).await, [""; 0], "{left:?}");
+    }
+}
+
+/// The same, while another process creates the next table at any moment of the drop. The request isn't taken for a file
+/// of the old table that is still there. That files may be there is said if those of the next table were listed, too.
+#[tokio::test]
+async fn a_request_for_a_version_beside_a_table_that_is_created_meanwhile() {
+    for left in [&[REQUEST][..], &[REQUEST, LEFT]] {
+        let (_, store) = faulty_lake();
+        put_files(&store, left).await;
+        let copy = store.fork();
+        copy.cut(None);
+        reopen(&copy).drop_table("iot.r").await.unwrap();
+        // How often the drop came to an end beside the next table and its request, and how often it said that files of
+        // the old table are there.
+        let (mut beside, mut there_still) = (0, 0);
+        for request in 1..=copy.requests() {
+            let case = format!("{left:?}, held at {request}");
+            let store = store.fork();
+            let dropping = reopen(&store);
+            let mut held = store.hold_request(request);
+            let (dropped, new) = tokio::join!(dropping.drop_table("iot.r"), async {
+                held.arrived().await;
+                let new = next_table(&store).await;
+                held.release();
+                new
+            });
+            let after = files(&store).await;
+            let has = |name: &str| after.iter().any(|file| file == name);
+            let is_done = dropped.is_ok();
+            if let Err(error) = dropped {
+                let error = error.to_string();
+                assert!(
+                    error.contains("its files are still there") || error.contains("its files may still be"),
+                    "{error}"
+                );
+                there_still += usize::from(error.contains("its files are still there"));
+            }
+            let Some(new) = new else { continue };
+            if marker(&store, new.version() + 1).await.is_none() {
+                there(&store, &new, &case).await;
+                beside += usize::from(is_done && has(REQUEST));
+                assert!(!is_done || !has(LEFT), "{case}");
+            }
+        }
+        let has_left = left.contains(&LEFT);
+        assert_eq!((beside > 0, there_still > 0), (!has_left, has_left), "{left:?}: {beside}, {there_still}");
+    }
 }
 
 /// Another engine is about to create the table, and writes its files first. There is no table yet, and the files aren't

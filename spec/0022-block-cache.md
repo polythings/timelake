@@ -3,16 +3,17 @@ number: 22
 title: Block cache
 area: Reading
 status: done
-updated: 2026-12-23
+updated: 2026-12-26
 versions: [0.5.0, 0.7.0, unreleased]
-related: [7, 21, 23]
-issues: [42, 71, 85, 88, 278]
+related: [3, 7, 21, 23]
+issues: [42, 71, 85, 88, 278, 469, 636, 671, 708, 713]
 ---
 
 # 22. Block cache
 
-**Done** · updated 2026-12-23 · versions 0.5.0, 0.7.0, unreleased · milestone: [Fast first queries on object storage](milestones/fast-first-queries.md)
-· related: [spec 7](0007-table-head.md), [spec 21](0021-reader.md), [spec 23](0023-filter-pushdown.md)
+**Done** · updated 2026-12-26 · versions 0.5.0, 0.7.0, unreleased · milestone: [Fast first queries on object storage](milestones/fast-first-queries.md)
+· related: [spec 3](0003-object-store-catalog.md), [spec 7](0007-table-head.md), [spec 21](0021-reader.md), [spec 23](0023-filter-pushdown.md)
+· decision records: [The block cache is in memory, with blocks and requests of 1 MiB](decisions/0024-block-cache-one-mebibyte.md), [Queries don't read ahead](decisions/0027-no-read-ahead.md), [No cache service for several machines yet, the disk cache first](decisions/0042-no-shared-cache-service.md), [A lake has at most 64 reads of data open at the same time](decisions/0047-open-reads.md), [The first read of a footer is as long as the footer is likely to be](decisions/0068-first-read-of-a-footer.md), [The limit of 64 open reads stays, though most of the 5 s it saved came after the answer](decisions/0077-open-reads-again.md)
 
 ## Summary
 
@@ -61,10 +62,22 @@ for a newer table version, which P6 addresses.
   sessions share it; DataFusion's own cache of footers (one per session) isn't used for a lake's files. A scan holds the
   footers of its files while it runs, so it reads each at most once with any budget.
 - Not in the budget: loaded table versions with their file lists (#278), and the footers a running query holds.
+- The first read of a footer (#636, [why](decisions/0068-first-read-of-a-footer.md)): no metadata of a table says how long the end of a file is (page indexes and footer), but
+  in Timelake's files it follows from the columns, the row groups, and the pages. So it is worked out for each file, a
+  little too long rather than too short, since a second read costs a round trip: for each column 450 bytes, 150 more for
+  each row group, and for each page 60, or 180 if the column isn't of numbers. At least 64 KiB. Measured: 3 KB with 5
+  columns and 100,000 rows, 231 KB with 102 columns and a million rows, and 685 KB with 302.
+- Reads open at once (`timelake_open_reads`, default 64, [why](decisions/0077-open-reads-again.md)): the limit is where requests are
+  sent, below the block cache, and counts a read of a data file until its last byte has arrived. A task of its own reads
+  the body, so a stream that nobody polls for a while doesn't keep its place. Reads of metadata and writes don't wait.
+  It keeps the number of new connections low, and so the name look-ups, of which AWS drops those above 1,024 packets a
+  second for each network interface.
 - Request rate (`timelake_request_rate = adaptive | <requests a second> | off`): when the store answers 429 or 503, the
   rate of all requests to it halves, then grows by 5% of the throttled rate a second, and the limit is lifted at twice
   that rate. `object_store` retries each throttled request by itself, which leaves the rate of the others as it was. A
-  throttled answer to a request sent before the rate was last lowered doesn't lower it again. The limit sits where
+  throttled answer to a request sent before the rate was last lowered doesn't lower it again. Nor does a 429 to a write
+  of a version hint, a head, or a new version's metadata file: some stores take one write a second to the same object
+  ([spec 3](0003-object-store-catalog.md)). The limit sits where
   `object_store` sends HTTP, so it covers listings, writes and retries. Requests that wait are let go one after another,
   each when it's due, those for a table's metadata first. Otherwise a commit, which is a few such requests in a row,
   would wait behind every read of a large scan each time, and lose to other writers. After 4 of them in a row, one for
@@ -91,3 +104,7 @@ for a newer table version, which P6 addresses.
 - 2026-12-23: read-ahead (#84) measured and dropped.
 - 2026-12-23: metadata caches bounded by bytes, one copy of each footer (#43).
 - 2026-12-23: request rate lowered when the store throttles (#42).
+- 2026-12-25: a 429 to a write of a version hint, a head, or a new version doesn't lower the request rate (#469).
+- 2026-12-26: the first read of a footer is as long as the footer is likely to be (#636).
+- 2026-12-26: a limit on the reads of data that are open at once (#671, #713).
+- 2026-12-30: what the limit on open reads saves, measured again: most of the 5 s came after the answer (#708).
