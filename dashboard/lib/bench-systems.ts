@@ -34,6 +34,7 @@ export const ENGINES: Record<string, string> = {
   "questdb+questdb": "QuestDB",
   "influxdb3+influxdb3": "InfluxDB 3 Core",
   "influxdb3-defaults+influxdb3": "InfluxDB 3 Core, as shipped",
+  "iotdb+iotdb": "Apache IoTDB",
 }
 
 export const SYSTEMS: Record<string, string> = {
@@ -56,6 +57,7 @@ export const SYSTEMS: Record<string, string> = {
   questdb: "QuestDB",
   influxdb3: "InfluxDB 3 Core",
   "influxdb3-defaults": "InfluxDB 3 Core, as shipped",
+  iotdb: "Apache IoTDB",
 }
 
 /** Each system's color in charts, fixed so it never changes with what else is shown. */
@@ -72,6 +74,7 @@ const SYSTEM_COLORS: Record<string, string> = {
   delta: "var(--chart-11)",
   paimon: "var(--chart-12)",
   hudi: "var(--chart-13)",
+  iotdb: "var(--chart-15)",
   // One color for all forms of DuckLake: their names tell them apart.
   ducklake: "var(--chart-10)",
   "ducklake-sqlite": "var(--chart-10)",
@@ -301,6 +304,16 @@ export const SYSTEM_INFO: Record<string, SystemInfo> = {
     maintains: "none",
     readers: ["influxdb3"],
   },
+  iotdb: {
+    summary: "Apache IoTDB in its table model, one node, on its server's disk.",
+    writes: "Batches over its native protocol, 10,000 rows each; rows with the same tag and time replace each other.",
+    maintenance: "FLUSH: what is in memory is written to files.",
+    when: "It merges files in the background; the step after ingest only flushes.",
+    maintains: "separate",
+    tuned:
+      "What describes a device is also in the tables of its readings, as attributes, so queries need no join. Default: the workload's tables as they are.",
+    readers: ["iotdb"],
+  },
 }
 
 /** Readers by name. */
@@ -312,6 +325,7 @@ export const READERS: Record<string, string> = {
   clickhouse: "ClickHouse",
   questdb: "QuestDB",
   influxdb3: "InfluxDB",
+  iotdb: "IoTDB",
 }
 
 /** What reads a system's tables, by reader. */
@@ -324,6 +338,7 @@ export const READER_INFO: Record<string, string> = {
   clickhouse: "ClickHouse's own SQL over HTTP.",
   questdb: "QuestDB's SQL over the PostgreSQL protocol.",
   influxdb3: "InfluxDB's SQL over Arrow Flight, as its Python client asks (before 2026-12-26 over HTTP, in Parquet).",
+  iotdb: "IoTDB's SQL for tables, over the protocol of its own clients.",
 }
 
 /** Pairs whose meaning isn't just the system's and the reader's. */

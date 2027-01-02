@@ -10,6 +10,7 @@ import itertools
 import shutil
 import subprocess
 import sys
+from dataclasses import replace
 from typing import TYPE_CHECKING, ClassVar, override
 
 import numpy as np
@@ -20,6 +21,8 @@ import pyarrow.parquet as pq
 from timebench import BENCH
 from timebench.config import ConfigError
 from timebench.workloads import Batch, TableSpec, Workload
+from timebench.workloads.plant import ON_TIME, Late
+from timebench.workloads.plant import WINDOW as LATE_STEP
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -28,7 +31,7 @@ SEED = 123
 START, END = "2026-01-01T00:00:00Z", "2026-01-04T00:00:00Z"
 """Every scale covers the same 3 days, so the queries' fixed time windows (near the end) hold everywhere."""
 GENERATOR = BENCH / ".bin" / "tsbs_generate_data"
-
+LATE_STEP_MINUTES = LATE_STEP // 60
 
 Window = tuple[int, pa.Table]
 """A time window's number (since the epoch, in windows) and its rows."""
@@ -79,6 +82,20 @@ def stream_windows(path: str, minutes: int) -> Iterator[Window]:
         yield current, pa.concat_tables(pending)
 
 
+def late_windows(table: pa.Table, minutes: int, late: Late, twice: int, seed: int) -> list[Window]:
+    """A table's rows by the window in which they arrive, when some come late, and ``twice`` percent come again."""
+    rng = np.random.default_rng(seed)
+    window = pc.cast(table["time"], pa.int64()).to_numpy() // (minutes * 60_000_000)
+    rows = np.arange(len(window))
+    arrives = window + late.windows(rng, len(window)) * LATE_STEP_MINUTES // minutes
+    again = rows[rng.random(len(window)) < twice / 100]
+    rows = np.concatenate([rows, again])
+    arrives = np.concatenate([arrives, arrives[again] + rng.integers(0, 60 // minutes + 1, len(again))])
+    order = np.lexsort((rows, arrives))
+    cuts = [0, *(np.flatnonzero(np.diff(arrives[order])) + 1).tolist(), len(order)]
+    return [(int(arrives[order[a]]), table.take(rows[order[a:b]])) for a, b in itertools.pairwise(cuts)]
+
+
 def by_window(tables: dict[str, Iterator[Window]]) -> Iterator[list[Batch]]:
     """One arrival per time window: the rows of every table that has some in it, in window order."""
 
@@ -104,16 +121,27 @@ class TsbsWorkload(Workload):
     """A tag copied into the measurement tables (TSBS's in-table partition tag)."""
     span_days = 3
 
-    def __init__(self, scale: str | None = None, *, window_minutes: int = 5, max_windows: int = 0) -> None:
+    def __init__(
+        self, scale: str | None = None, *, window_minutes: int = 5, max_windows: int = 0, late: str = "", twice: int = 0
+    ) -> None:
+        """``late`` is as for the industrial workload; ``twice`` percent of the rows arrive again within the hour."""
         super().__init__(scale)
         self.window_minutes = window_minutes
         self.max_windows = max_windows
+        self.late = Late.parse(late) if late else ON_TIME
+        self.twice = twice
+        if twice:
+            self.tables = tuple(replace(t, dedup=t.time_column is not None) for t in self.tables)
 
     @override
     def params(self) -> dict[str, object]:
         params: dict[str, object] = {"window_minutes": self.window_minutes, "seed": SEED}
         if self.max_windows:
             params["max_windows"] = self.max_windows
+        if self.late.percent:
+            params["late"] = f"{self.late.percent}:{self.late.hours}:{self.late.delay}"
+        if self.twice:
+            params["twice"] = self.twice
         return params
 
     def path(self, table: str) -> str:
@@ -160,8 +188,15 @@ class TsbsWorkload(Workload):
     @override
     def stream(self) -> Iterator[list[Batch]]:
         names = [t.name for t in self.tables if t.time_column]
-        arrivals = by_window({n: stream_windows(self.path(n), self.window_minutes) for n in names})
+        arrivals = by_window({n: self.arrivals(n) for n in names})
         yield from itertools.islice(arrivals, self.max_windows or None)
+
+    def arrivals(self, table: str) -> Iterator[Window]:
+        """A table's rows by the window in which they arrive."""
+        if not (self.late.percent or self.twice):
+            return stream_windows(self.path(table), self.window_minutes)
+        rows = pq.read_table(self.path(table))
+        return iter(late_windows(rows, self.window_minutes, self.late, self.twice, SEED))
 
 
 class TsbsIot(TsbsWorkload):
