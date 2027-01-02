@@ -1292,6 +1292,23 @@ pub(crate) fn opts() -> TableOptions {
     TableOptions { time_column: Some("time".into()), series_key: vec!["device".into()], ..Default::default() }
 }
 
+/// Whether this process may have only `most` open files. If not, this runs the test `name` in one that may, for no other
+/// test to run out of them, and the caller is done.
+#[cfg(unix)]
+pub(crate) fn has_few_open_files(most: usize, name: &str) -> bool {
+    const IN_ITS_OWN: &str = "TIMELAKE_TEST_FEW_OPEN_FILES";
+    if std::env::var_os(IN_ITS_OWN).is_some() {
+        return true;
+    }
+    let run = format!("ulimit -n {most} && exec \"$0\" --exact \"$1\" --nocapture");
+    let mut process = std::process::Command::new("sh");
+    process.args(["-c", &run]).arg(std::env::current_exe().unwrap()).arg(name).env(IN_ITS_OWN, "1");
+    let ended = process.output().unwrap();
+    let said = [ended.stdout, ended.stderr].map(|said| String::from_utf8_lossy(&said).into_owned()).concat();
+    assert!(ended.status.success() && said.contains("1 passed"), "{said}");
+    false
+}
+
 /// `(time µs, device, value)` rows.
 pub(crate) fn batch(rows: &[(i64, i32, f64)]) -> RecordBatch {
     RecordBatch::try_new(

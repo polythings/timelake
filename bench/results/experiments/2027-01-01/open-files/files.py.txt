@@ -1,0 +1,157 @@
+"""How many files a query or a refresh under a memory limit has open. Linux only.
+
+python files.py.txt FOLDER NAME=BUILD [NAME=BUILD ...]
+
+Each BUILD is a `timelake` program, and the last one has the setting max-open-spill-files. The data are made up, on the
+local disk. Every command is a process of its own, which may have 1,024 open files. In the environment: RUNS, how often
+(1), SERIES and EVERY, how many series there are and the hours between the readings of one, and MEMORY and REFRESH,
+the limits for queries and refreshes in MB ("" for none of them).
+"""
+
+import hashlib
+import json
+import os
+import resource
+import subprocess
+import sys
+import threading
+import time
+from collections import Counter
+from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+SERIES, EVERY, MAY_OPEN = int(os.environ.get("SERIES", "8000000")), int(os.environ.get("EVERY", "1")), 1024
+MB = 1_000_000
+# Where queries have their temporary files, which are called .tmp and some letters.
+TEMPORARY = os.environ.get("TMPDIR", "/tmp").rstrip("/") + "/"
+folder, builds = Path(sys.argv[1]), dict(b.split("=") for b in sys.argv[2:])
+MEMORY = [int(mb) for mb in os.environ.get("MEMORY", "20 100 1000").split()]
+REFRESH = [int(mb) for mb in os.environ.get("REFRESH", "64 256 1000").split()]
+QUERIES = {
+    "groups": "SELECT count(*) AS n, sum(n) AS of FROM (SELECT value % 150000000 AS g, count(*) AS n "
+    "FROM generate_series(1, 200000000) GROUP BY g)",
+    "sort": "SELECT count(*) AS n, max(r) AS of FROM (SELECT v, row_number() OVER (ORDER BY v) AS r "
+    "FROM (SELECT (value * 7919) % 200000033 AS v FROM generate_series(1, 200000000))) WHERE v >= 0",
+}
+
+
+def watch(pid: int, most: Counter) -> None:
+    """The most files that the process had open at once, all and temporary ones, looked up about every 2 ms."""
+    while True:
+        seen = Counter()
+        try:
+            for fd in os.scandir(f"/proc/{pid}/fd"):
+                try:
+                    to = os.readlink(fd.path)
+                except OSError:
+                    continue
+                seen["open"] += 1
+                seen["temporary"] += to.startswith(TEMPORARY) and "/.tmp" in to
+        except OSError:
+            return
+        for kind, n in seen.items():
+            most[kind] = max(most[kind], n)
+        time.sleep(0.002)
+
+
+def few() -> None:
+    resource.setrlimit(resource.RLIMIT_NOFILE, (MAY_OPEN, MAY_OPEN))
+
+
+def run(build: str, *args: str, until: str | None = None) -> tuple[dict, str]:
+    """Runs a command to its end, or until it has printed `until`, and then it is stopped."""
+    begun, most, stopped = time.monotonic(), Counter(), False
+    with open(folder / "out", "w+b") as out:
+        command = [builds[build], "--warehouse", str(folder / "lake"), *args]
+        process = subprocess.Popen(command, stdout=out, stderr=out, preexec_fn=few)
+        threading.Thread(target=watch, args=(process.pid, most), daemon=True).start()
+        while until and process.returncode is None and not stopped:
+            ended, status, used = os.wait4(process.pid, os.WNOHANG)
+            if ended:
+                break
+            stopped = until in (folder / "out").read_text()
+            time.sleep(0.02)
+        else:
+            if stopped:
+                process.kill()
+            _, status, used = os.wait4(process.pid, 0)
+        seconds = time.monotonic() - begun
+        out.seek(0)
+        text = out.read().decode()
+    line = {
+        "s": round(seconds, 2),
+        "peak MB": used.ru_maxrss // 1024,
+        **most,
+        "failed": text[-500:] if status and not stopped else None,
+    }
+    return line, text
+
+
+def must(*args: str) -> str:
+    line, text = run(next(iter(builds)), *args)
+    if line["failed"]:
+        raise SystemExit(text)
+    return text
+
+
+def say(**line: object) -> None:
+    print(json.dumps(line), flush=True)
+
+
+def queries(build: str, memory: int, merged: int | None = None, partitions: int | None = None) -> None:
+    more = [] if merged is None else ["--set", f"max-open-spill-files={merged}"]
+    more += [] if partitions is None else ["--set", f"datafusion.execution.target_partitions={partitions}"]
+    for name, query in QUERIES.items():
+        line, text = run(build, "sql", "--format", "json", "--set", f"memory-limit={memory * MB}", *more, query)
+        say(what=name, build=build, memory=memory, merged=merged, partitions=partitions, **line, answer=text[:80])
+
+
+def readings() -> str:
+    """One each EVERY hours from each series, for a day."""
+    times = np.datetime64("2026-09-07T00:00:00", "us") + np.arange(0, 24, EVERY) * np.timedelta64(1, "h")
+    rng, path = np.random.default_rng(1), folder / "readings.parquet"
+    columns = {
+        "time": np.repeat(times, SERIES),
+        "site": np.tile(np.arange(SERIES, dtype=np.int32) % 997, len(times)),
+        "fan": np.tile(np.arange(SERIES, dtype=np.int32), len(times)),
+        "speed": rng.integers(0, 2**32, SERIES * len(times)) / 8,
+    }
+    pq.write_table(pa.table(columns), path, compression="lz4")
+    return str(path)
+
+
+def refresh(build: str, memory: int) -> None:
+    """A bucket for each fan. The files are sorted by site first, so no bucket is done before all rows are read."""
+    must("sql", "DROP MATERIALIZED ROLLUP IF EXISTS iot.r_1d")
+    must(
+        "sql",
+        "CREATE MATERIALIZED ROLLUP iot.r_1d AS SELECT fan, time_bucket(INTERVAL '1 day', time) AS bucket, "
+        "count(*) AS n, sum(speed) AS total, min(speed) AS low, max(speed) AS high, last_value(speed ORDER BY time) AS "
+        "newest FROM iot.r GROUP BY fan, bucket WITH (refresh_interval = 'off') WITH NO DATA",
+    )
+    only = ["maintain", "iot.r", "--no-compact", "--no-retention", "--no-expire", "--no-index"]
+    # What follows its result is for the last-value index, which takes minutes for 32 million series.
+    limit = f"timelake_refresh_memory_bytes={memory * MB}"
+    line, _ = run(build, *only, "-o", limit, until="refreshed 1 rollups")
+    rows = must("sql", "--format", "json", "SELECT count(*) AS buckets, sum(n) AS n FROM iot.r_1d")
+    say(what="refresh", build=build, memory=memory, **line, answer=rows[:80])
+
+
+folder.mkdir(parents=True, exist_ok=True)
+for name, path in builds.items():
+    say(build=name, sha256=hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16])
+must("import", "iot.r", readings(), "--time-column", "time", "--series-key", "site,fan", "--chunk", "day")
+must("alter", "iot.r", "--set", "auto-maintain=false")
+for _ in range(int(os.environ.get("RUNS", "1"))):
+    for build in builds:
+        for memory in MEMORY:
+            queries(build, memory)
+        for memory in REFRESH:
+            refresh(build, memory)
+    for merged in (16, 64, 1024, 0) if MEMORY else ():
+        queries(list(builds)[-1], 100, merged)
+    for partitions in (1, 2, 4) if MEMORY else ():
+        queries(next(iter(builds)), 100, partitions=partitions)

@@ -713,5 +713,18 @@
     "summary": "A query of a refresh is sized by the buckets that it gives: about a million, or as many as fit a quarter of the memory limit. Steps and queries end where no file with many rows has some on both sides. If a partition has more buckets than a query may give, each query takes a range of its series instead of a part of its time, since files are sorted by series. So a refresh without a limit of time or values reads each part of a file about once, whatever its memory limit is.",
     "specs": [27],
     "issues": [679, 782, 785]
+  },
+  {
+    "number": 80,
+    "slug": "0080-temporary-files-are-closed",
+    "title": "Temporary files of queries are closed between writing and reading",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2027-01-01",
+    "confidence": "high",
+    "rawData": "all",
+    "summary": "Temporary files are our own and are open only while they are written or read, and a query merges 256 of them at once at most. Neither is enough alone: with DataFusion's files all stay open, and without the limit a merge opens as many as it likes, or runs out of memory. Nothing measured got slower beyond noise. One partition took two to four times as long, and two still opened up to 934 files.",
+    "specs": [21, 27],
+    "issues": [785]
   }
 ]

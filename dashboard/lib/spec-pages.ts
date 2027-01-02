@@ -140,4 +140,5 @@ export const DECISION_PAGES: Record<string, () => Promise<{ default: MDXContent 
   "0077-open-reads-again": () => import("@spec/decisions/0077-open-reads-again.md"),
   "0078-creations-that-stop": () => import("@spec/decisions/0078-creations-that-stop.md"),
   "0079-refreshes-read-files-once": () => import("@spec/decisions/0079-refreshes-read-files-once.md"),
+  "0080-temporary-files-are-closed": () => import("@spec/decisions/0080-temporary-files-are-closed.md"),
 }

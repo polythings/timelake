@@ -51,6 +51,7 @@ mod session;
 mod settings;
 mod shared_state;
 mod signal;
+mod spill;
 mod statement;
 mod stats;
 pub(crate) mod time;
