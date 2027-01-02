@@ -407,7 +407,7 @@ SELECT * FROM (
 ) WHERE rn = 1
 ```
 
-A filter on any other column (for example `temp > 80`) or an upper bound for the time keeps the normal scan, because the latest matching row may not be the latest row. So do `GROUP BY` with `last_value`, `last`, or `max(time)`, and `DISTINCT ON`.
+A filter on any other column (for example `temp > 80`) or an upper bound for the time keeps the normal scan, because the latest matching row may not be the latest row. So do `GROUP BY` with `last_value` or `last`, and `DISTINCT ON`.
 
 ### Latest row of some series together
 
@@ -417,7 +417,38 @@ SELECT * FROM iot.readings WHERE device_id = 'pump-7' ORDER BY time DESC LIMIT 1
 
 Rewritten to the index when the table has a series key, the time is the only `ORDER BY` column, and the limit is 1. The table can have the same filters and joins as above. Without a filter it returns the newest row of the whole table.
 
-Both rewrites need a last-value index, which every append maintains. After another engine commits to a table or deletes the index, it has none, and Timelake’s own appends don’t start one. These queries, and `latest`, stay right then, but read the data files, which takes longer, until `timelake maintain` or `timelake upgrade` builds an index again. `timelake info` says if a table has none. Check with `EXPLAIN`: a rewritten query reads an in-memory source instead of Parquet files:
+### Whether anything has arrived
+
+These read the last-value index too, since older rows of a series change nothing about the answer:
+
+```sql
+-- Is there a row since then? Of these devices?
+SELECT 1 FROM iot.readings WHERE time > now() - INTERVAL '10 minutes' LIMIT 1;
+SELECT EXISTS (SELECT 1 FROM iot.readings WHERE time > now() - INTERVAL '10 minutes' AND device_id IN ('pump-1', 'pump-7'));
+-- When did the newest row come, of all devices, or of each?
+SELECT max(time) FROM iot.readings;
+SELECT device_id, max(time) FROM iot.readings GROUP BY device_id;
+-- Which devices are there, and how many have sent something since then?
+SELECT DISTINCT device_id FROM iot.readings;
+SELECT count(DISTINCT device_id) FROM iot.readings WHERE time > now() - INTERVAL '10 minutes';
+-- Which devices of a list haven't?
+SELECT * FROM iot.devices d WHERE NOT EXISTS (
+  SELECT 1 FROM iot.readings r WHERE r.device_id = d.device_id AND r.time > now() - INTERVAL '10 minutes'
+);
+```
+
+The filters and joins can be those of [the latest row per series](#latest-row-per-series). An upper bound for the time, such as
+`time <= now()`, can be there as well. If a series that the query asks for has a newer row than that, for example from a
+device whose clock is ahead, the query reads the data files instead. The same goes for a condition on another column, for
+`count(*)`, and for aggregates of other columns.
+
+Timelake 0.7.0 and older could leave series out of the index. In a table in which such a version has compacted files or
+dropped old rows, these queries read the data files.
+
+The setting `last-value-index-queries`, for a table or a session, turns all of these rewrites off. `latest` always reads
+the index.
+
+All rewrites need a last-value index, which every append maintains. After another engine commits to a table or deletes the index, it has none, and Timelake’s own appends don’t start one. These queries, and `latest`, stay right then, but read the data files, which takes longer, until `timelake maintain` or `timelake upgrade` builds an index again. `timelake info` says if a table has none. Check with `EXPLAIN`: a rewritten query reads an in-memory source instead of Parquet files:
 
 ```console
 $ timelake sql "EXPLAIN SELECT * FROM iot.readings WHERE device_id = 'pump-1' ORDER BY time DESC LIMIT 1"

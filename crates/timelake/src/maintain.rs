@@ -16,7 +16,7 @@ use parquet::arrow::ParquetRecordBatchStreamBuilder;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use timelake_format::batch_ids::NextRecord;
 use timelake_format::columns::TableColumns;
-use timelake_format::commit::MAX_ATTEMPTS;
+use timelake_format::commit::{MAX_ATTEMPTS, OUTDATED_RETENTION};
 use timelake_format::layout::{expired_files_prefix, metadata_uri};
 pub use timelake_format::maintain::{Appended, MaintainOptions, MaintainReport, MaintainSteps, UnfinishedRollup};
 use timelake_format::maintain::{
@@ -29,7 +29,9 @@ use timelake_format::rows::{align_batch, stable_sort};
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::TableName;
-use crate::commit::{BaseFile, Change, Next, batch_ids, commit, find, look, publish_retrying, rebase, rows_writable};
+use crate::commit::{
+    BaseFile, Change, Next, back_off, batch_ids, commit, find, look, publish_retrying, rebase, rows_writable,
+};
 use crate::error::{Error, Result};
 use crate::rollup::{
     FirstRecord, RollupRefresh, begin_record, lacking, record_of_changes, refresh_all, rolled_back, rolled_back_with,
@@ -209,7 +211,8 @@ async fn retention(
     report: &mut MaintainReport,
 ) -> Result<(Table, Option<HeldBack>)> {
     // The refresh can have taken a while: the retention can have changed, and rows can have arrived.
-    let (mut newest, mut plans) = (rebase(table, None).await?, 1);
+    let (mut newest, mut plans, mut attempts) = (rebase(table, None).await?, 1, 1);
+    let started = Instant::now();
     loop {
         let (_, expired) = past_retention(&newest, None).await?;
         let lacking = if expired.is_empty() { None } else { lacking(&newest, mode, &expired).await };
@@ -228,9 +231,20 @@ async fn retention(
                 report.rollup_rows_skipped += rows_rollups_lack(&table, &removed).await;
                 return Ok((table, held));
             }
-            Err(e) => newest = after_lost_race(&newest, Some(&removed), plans, e).await?,
+            // Others committed first, with rows that are as old. That is an attempt like any other, which the time
+            // limits and not the number of plans, or writers that send old rows all the time could end every run.
+            Err(Error::Conflict(why))
+                if why == OUTDATED_RETENTION && started.elapsed() < newest.contract().commit_timeout =>
+            {
+                attempts += 1;
+                back_off(attempts).await;
+                newest = rebase(&newest, None).await?;
+            }
+            Err(e) => {
+                newest = after_lost_race(&newest, Some(&removed), plans, e).await?;
+                plans += 1;
+            }
         }
-        plans += 1;
     }
 }
 
@@ -610,7 +624,7 @@ pub(crate) async fn open(
 
 /// A live file as planning sees it, before anything looked at its columns and its order; `time_id` is the time column's
 /// field id.
-fn plan_file(e: &LiveEntry, time_id: Option<i32>) -> PlanFile<'_> {
+pub(crate) fn plan_file(e: &LiveEntry, time_id: Option<i32>) -> PlanFile<'_> {
     let f = &e.data_file;
     let (oldest_time, newest_time) = time_id.map_or((None, None), |id| e.time_bounds(id));
     PlanFile {
@@ -1428,6 +1442,93 @@ mod tests {
         held.release();
         let (after, report) = run.await.unwrap().unwrap();
         assert_eq!((report.is_noop(), after.version()), (true, version), "{report:?}");
+    }
+
+    const DAY: i64 = 24 * 3_600_000_000;
+
+    /// A table that keeps 7 days and has one row each of device 1, 20 days old, and of device 2, and the start of today.
+    async fn keeps_a_week(lake: &Lake) -> (Table, i64) {
+        let today = chrono::Utc::now().timestamp_micros().div_euclid(DAY) * DAY;
+        let mut o = opts();
+        o.properties.insert(crate::property::RETENTION.into(), "7d".into());
+        let t = lake.create_table("iot.r", &schema(), o).await.unwrap();
+        let rows = batch(&[(today - 20 * DAY, 1, 1.0), (today, 2, 1.0)]);
+        (t.append(&[rows], no_maintenance()).await.unwrap().0, today)
+    }
+
+    /// The devices that have rows, by the last-value index and by the files.
+    async fn devices_by_index_and_files(t: &Table) -> [usize; 2] {
+        let s = Session::new(t.lake().clone());
+        let mut counts = [0; 2];
+        for (count, on) in counts.iter_mut().zip([true, false]) {
+            s.sql(&format!("SET timelake.last_value_index_queries = {on}")).await.unwrap().collect().await.unwrap();
+            let found = s.sql_with_stats("SELECT DISTINCT device FROM iot.r").await.unwrap();
+            assert_eq!(found.stats.scan.files == 0, on);
+            *count = found.batches.iter().map(RecordBatch::num_rows).sum();
+        }
+        counts
+    }
+
+    /// If others append a row meanwhile that is as old as those that a retention drops, it goes, too. Otherwise the
+    /// last-value index would lack its series, which has no other row.
+    #[tokio::test]
+    async fn retention_drops_old_rows_that_come_meanwhile() {
+        let (lake, store) = faulty_lake();
+        let (t, today) = keeps_a_week(&lake).await;
+        let mut held = store.hold(Op::Put, &metadata_uri("", t.version() + 1));
+        let options = MaintainOptions { compact: false, ..MaintainOptions::default() };
+        let run = tokio::spawn(async move { t.maintain_this(options).await });
+        held.arrived().await;
+        let other = reopen(&store).table("iot.r").await.unwrap();
+        other.append(&[batch(&[(today - 19 * DAY, 3, 1.0)])], no_maintenance()).await.unwrap();
+        held.release();
+        let (t, report) = run.await.unwrap().unwrap();
+        assert_eq!((report.rows_dropped, report.index_built), (2, false));
+        assert!(t.index_has_every_series());
+        assert_eq!(devices_by_index_and_files(&t).await, [1, 1]);
+    }
+
+    /// A writer that commits such a row before each attempt doesn't end the run, which goes on with what comes after the
+    /// retention.
+    #[tokio::test]
+    async fn retention_goes_on_while_old_rows_keep_coming() {
+        let lost = MAX_PLANS as u64 + 4;
+        let (lake, store) = faulty_lake();
+        let (t, today) = keeps_a_week(&lake).await;
+        let (first, rows) = (t.version() + 1, t.files().await.unwrap().len());
+        let hold = |attempt: u64| store.hold(Op::Put, &metadata_uri("", first + attempt));
+        let mut held = hold(0);
+        let run = tokio::spawn(async move { t.maintain_this(MaintainOptions::default()).await });
+        for attempt in 0..lost {
+            held.arrived().await;
+            let other = reopen(&store).table("iot.r").await.unwrap();
+            let device = 10 + i32::try_from(attempt).unwrap();
+            other.append(&[batch(&[(today - 19 * DAY, device, 1.0)])], no_maintenance()).await.unwrap();
+            std::mem::replace(&mut held, hold(attempt + 1)).release();
+        }
+        held.arrived().await;
+        held.release();
+        let (t, report) = run.await.unwrap().unwrap();
+        assert_eq!((report.rows_dropped, report.index_built, rows), (1 + lost, false, 2));
+        assert_eq!(devices_by_index_and_files(&t).await, [1, 1]);
+    }
+
+    /// Retention keeps the index, whatever it leaves: the partition that the limit is in, rows of it that come late with
+    /// every run, and rows that came too late after the last one.
+    #[tokio::test]
+    async fn retention_never_has_the_index_built_again() {
+        let (lake, _store) = faulty_lake();
+        let (mut t, today) = keeps_a_week(&lake).await;
+        for device in 10..14 {
+            let late = [(today - 7 * DAY, device, 1.0), (today - 9 * DAY, device + 10, 1.0)];
+            t = t.append(&[batch(&late)], no_maintenance()).await.unwrap().0;
+            let options = MaintainOptions { compact: false, ..MaintainOptions::default() };
+            let report;
+            (t, report) = t.maintain(options).await.unwrap();
+            assert_eq!((report.partitions_dropped > 0, report.index_built, report.index_bytes_read), (true, false, 0));
+            let series = usize::try_from(device - 8).unwrap();
+            assert_eq!(devices_by_index_and_files(&t).await, [series; 2]);
+        }
     }
 
     /// Retention that finds nothing to drop on the newest version returns the version it was given: an append reports

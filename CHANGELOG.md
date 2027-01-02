@@ -134,6 +134,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   ([docs](https://timelake.dev/docs/ingestion/mqtt)): parts of a topic can be columns
   (`plants/{site}/{device}/telemetry`), and a message is acknowledged once its rows are committed. A broker that has
   forgotten the input's session, and so the messages it kept for it, is reported.
+- `timelake-ingest` reads Kafka topics ([docs](https://timelake.dev/docs/ingestion/kafka)), with the feature `kafka`
+  (`kafka-tls` for TLS and SASL). The consumer group's offsets are stored once the rows are committed, and a message that
+  is read twice never replaces a later one. Messages that the cluster had deleted before they were read, and a topic
+  that was deleted and created again, are reported.
 - `timelake-ingest` acknowledges a batch once it is committed, and merges small files after that. The next batches are
   committed meanwhile, until a table is `limits.max_commits_behind` (16) commits behind
   ([docs](https://timelake.dev/docs/ingestion#compaction-after-a-commit)).
@@ -273,6 +277,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- A series could be missing from the last-value index until its next row: if its only row came while a retention was under way,
+  and was as old as the rows that were dropped, or if a retention or a rollback took its newest row away while a load with
+  older ones was published. The retention now drops such a row with the others.
 - A query or a refresh under a memory limit no longer runs out of open files where a process may have few, such as 1,024
   in a serverless function. Each temporary file was open until the query ended, and where many data files overlap, twice. Now
   one is open only while a part of it is written or read, and a process reads 64 of them at once at most. If there is still
@@ -1024,17 +1031,35 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
+- **Breaking:** `AT TIME ZONE` changes the kind of time, as in PostgreSQL and DuckDB
+  ([#193](https://github.com/polythings/timelake/issues/193)). Before, it only said in which zone a time is shown. The same query
+  can give other rows without an error, so look at each that uses it. For a `time` with a zone, as in most tables:
+
+  | | Before | Now |
+  |---|---|---|
+  | `time AT TIME ZONE 'Europe/Berlin'` at 12:00 UTC in July | `2026-07-01T14:00:00+02:00` | `2026-07-01T14:00:00`, without a zone |
+  | `date_trunc('day', time AT TIME ZONE 'Europe/Berlin')` | the instant at which the local day begins | its date at `00:00:00`, without a zone |
+  | `time AT TIME ZONE 'Europe/Berlin' < '2026-07-01T00:00:00Z'` | compares instants | compares the local time with `00:00:00` |
+
+  For a time without a zone, such as `CAST('2026-07-01 12:00' AS TIMESTAMP)`, `AT TIME ZONE 'Europe/Berlin'` gives the
+  instant 10:00 UTC, as before. To show a time in a zone as before, write
+  `arrow_cast(time, 'Timestamp(Microsecond, Some("Europe/Berlin"))')`. For the instant at which a local day begins, write
+  `date_trunc('day', time AT TIME ZONE 'Europe/Berlin') AT TIME ZONE 'Europe/Berlin'`.
 - The engine uses DataFusion 56 and Arrow 60 ([#193](https://github.com/polythings/timelake/issues/193)). Programs that use the
   Rust crate have to use these versions, too. What changes in queries:
-  - **`AT TIME ZONE` changes the kind of time**, as in PostgreSQL and DuckDB: a time with a zone becomes the local time there,
-    without a zone, and a time without one is read as local time there, and gets the zone. Before, it only said in which zone a
-    time is shown, or took a time without a zone for that zone's. Look at queries that use it.
   - `value IN (0, 2, 3, 4)` finds `-0.0`, as `value = 0` does.
   - `a IS DISTINCT FROM b OR c` is `(a IS DISTINCT FROM b) OR c`. It was `a IS DISTINCT FROM (b OR c)`, so a query could give
     wrong rows without an error ([#810](https://github.com/polythings/timelake/issues/810)).
   - `CREATE EXTERNAL TABLE … STORED AS PARQUET` no longer believes a file that says it is sorted. If it wasn't,
     its rows could come in the wrong order without an error. DataFusion's own `register_parquet` still believes it.
 - Files on Google Cloud Storage are deleted in requests of up to 100.
+- Queries about what has arrived read the last-value index instead of data files: whether there is a row since some time
+  (`LIMIT 1`, `EXISTS`), `max(time)`, of all or for each series, which series have rows, and how many (`count(DISTINCT tag)`)
+  (#57). On S3, in a table of 10,000 series with a new file each minute, and 2 cores, they take
+  1 to 6 ms instead of 2 to 27 when repeated, and instead of 1,640 for the newest time of each series. The first one takes 37
+  to 48 ms instead of 63 to 130, or of 2,070. `SELECT EXISTS (…)` works,
+  too: before, only `WHERE EXISTS` did. The new setting `last-value-index-queries` turns off all that SQL reads from the
+  index, also for the newest row of each series.
 - Queries of many series, such as `tag IN (<100 tags>)` over a day, find the rows of these series first and decode only those
   of the other columns. A chart of 1,000 out of 20,000 series from a 1-minute rollup on S3 takes 362 ms instead of 578 with
   2 cores, and 169 instead of 346 when repeated. Queries of a few series stay as they were. The new setting

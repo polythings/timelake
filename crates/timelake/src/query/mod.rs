@@ -10,6 +10,7 @@ mod decimal_literals;
 mod dedup;
 mod depth;
 mod distribution;
+mod exists;
 mod external_files;
 mod flatline;
 mod functions;

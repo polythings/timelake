@@ -793,6 +793,19 @@
     "issues": [771]
   },
   {
+    "number": 87,
+    "slug": "0087-what-needs-no-older-rows",
+    "title": "Whether anything has arrived is answered from the last-value index",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2027-01-02",
+    "confidence": "high",
+    "rawData": "all",
+    "summary": "SQL queries whose result stays the same without the older rows of a series read the last-value index (setting `last-value-index-queries`, on by default), if the snapshot's summary says that it has every series. Here they take 1 to 6 ms when repeated, however many rows the table has, and 37 to 48 ms the first time, most of it for opening the table. Conditions may be on the series key and a lower bound for the time. With an upper bound, the index is used if it leaves out no series' newest row. All other queries read the data files as before.",
+    "specs": [6, 21],
+    "issues": [57]
+  },
+  {
     "number": 90,
     "slug": "0090-joins-without-a-wait",
     "title": "Joins whose partitions can be skipped give no filter to scans",

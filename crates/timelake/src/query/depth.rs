@@ -35,6 +35,7 @@ use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::tokenizer::{Token, TokenWithSpan};
 
 use super::decimal_literals::DecimalLiterals;
+use super::exists::SelectedExists;
 use super::settings::session;
 use super::statement::is_word;
 use crate::error::{Error, Result};
@@ -282,7 +283,8 @@ fn in_pairs<T>(mut terms: Vec<T>, join: impl Fn(T, T) -> T) -> Option<T> {
 /// The rules that make a plan ready for the optimizer: first [`CheckDepth`], then DataFusion's, which can make it deeper.
 /// [`DecimalLiterals`] comes before the one of them that matches types.
 pub(super) fn analyzer_rules() -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> {
-    let first: [Arc<dyn AnalyzerRule + Send + Sync>; 2] = [Arc::new(CheckDepth), Arc::new(DecimalLiterals)];
+    let first: [Arc<dyn AnalyzerRule + Send + Sync>; 3] =
+        [Arc::new(CheckDepth), Arc::new(SelectedExists), Arc::new(DecimalLiterals)];
     let rules = Analyzer::new().rules.into_iter().map(|rule| Arc::new(WithStack(rule)) as _);
     first.into_iter().chain(rules).collect()
 }

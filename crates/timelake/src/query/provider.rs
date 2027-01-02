@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
+use arrow::array::RecordBatch;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::catalog::{Session as DfSession, TableProvider};
@@ -27,6 +28,7 @@ use datafusion::physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
 use datafusion::physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
+use datafusion::physical_plan::filter::batch_filter;
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
@@ -45,6 +47,7 @@ use super::in_list::{InList, SplitInLists, access_plan, in_lists};
 use super::nested::with_nested_casts;
 use super::newest::{Newest, NewestFirstExec};
 use super::query_stats::PlanCounters;
+use super::rewrite::is_upper_bound;
 use super::scan_files::ScanFiles;
 use super::series_order::Order;
 use super::series_rows::SeriesRows;
@@ -80,6 +83,9 @@ pub(super) enum Kind {
     Data,
     /// The last-value index: the newest row of every series.
     Latest,
+    /// At least the newest row of every series that the filters keep a row of, for queries whose result is the same
+    /// whether the older ones are there or not: from the last-value index, or the data files if that can't tell.
+    NewestOfEach,
     /// The data files for `ORDER BY time DESC LIMIT k`: time partitions newest first, stopping once
     /// older ones can't hold any of the `k` newest rows ([`super::newest`]).
     Newest(Newest),
@@ -103,6 +109,10 @@ impl TimelakeProvider {
 
     pub(super) fn latest(table: Table) -> Self {
         Self { table, kind: Kind::Latest, routed: false, series_order: None }
+    }
+
+    pub(super) fn newest_of_each(table: Table) -> Self {
+        Self { table, kind: Kind::NewestOfEach, routed: false, series_order: None }
     }
 
     pub(super) fn newest(table: Table, newest: Newest) -> Self {
@@ -172,6 +182,10 @@ impl TimelakeProvider {
         let plan = match self.kind {
             Kind::Latest => scan_latest(table, projection).await?,
             Kind::Data => scan.data(&table.files().await?, limit, self.series_order).await?,
+            Kind::NewestOfEach => match scan.newest_of_each().await? {
+                Some(from_index) => from_index,
+                None => scan.data(&table.files().await?, None, None).await?,
+            },
             Kind::Newest(newest) => scan.newest(newest).await?,
         };
         Ok((plan, scan.counters))
@@ -276,6 +290,34 @@ impl<'a> Scan<'a> {
         let used = used_columns(table, state, projection, filters);
         let opened = Arc::new(ScanFiles::new(state.runtime_env().object_store(&url)?, used));
         Ok(Self { table, state, projection, filters, url, opened, counters: PlanCounters::default() })
+    }
+
+    /// The rows of the last-value index that the filters keep. `None` if the index may lack a series or its newest time, or
+    /// if an upper bound for the time leaves out the newest row of one, which can have older rows that it keeps.
+    async fn newest_of_each(&self) -> DfResult<Option<Arc<dyn ExecutionPlan>>> {
+        let Scan { table, projection, filters, .. } = *self;
+        let Some(time) = table.contract().time_column.as_ref().filter(|_| table.index_has_every_series()) else {
+            return Ok(None);
+        };
+        let Some(index) = crate::lvi::for_query(table).await? else { return Ok(None) };
+        // A row without a time, as other programs write them, counts as the newest, and the series can have others.
+        if index.column_by_name(time).is_none_or(|times| times.null_count() > 0) {
+            return Ok(None);
+        }
+        let (until, others): (Vec<_>, Vec<_>) = filters.iter().cloned().partition(|e| is_upper_bound(e, time));
+        let found = self.filtered(index, others)?;
+        let in_time = self.filtered(found.clone(), until)?;
+        if in_time.num_rows() < found.num_rows() {
+            return Ok(None);
+        }
+        Ok(Some(MemorySourceConfig::try_new_exec(&[vec![found]], table.schema(), projection.cloned())?))
+    }
+
+    /// The `rows` of the table that meet all `conditions`.
+    fn filtered(&self, rows: RecordBatch, conditions: Vec<Expr>) -> DfResult<RecordBatch> {
+        let Some(predicate) = conjunction(conditions) else { return Ok(rows) };
+        let schema = DFSchema::try_from(self.table.schema().as_ref().clone())?;
+        batch_filter(&rows, &self.state.create_physical_expr(predicate, &schema)?)
     }
 
     /// A scan of `files`, data files of `table`; with `series_order`, for a signal aggregate.
@@ -967,7 +1009,7 @@ impl TableProvider for TimelakeProvider {
 
     fn supports_filters_pushdown(&self, filters: &[&Expr]) -> DfResult<Vec<TableProviderFilterPushDown>> {
         let support = match self.kind {
-            Kind::Data | Kind::Newest(_) => TableProviderFilterPushDown::Inexact,
+            Kind::Data | Kind::NewestOfEach | Kind::Newest(_) => TableProviderFilterPushDown::Inexact,
             Kind::Latest => TableProviderFilterPushDown::Unsupported,
         };
         Ok(vec![support; filters.len()])

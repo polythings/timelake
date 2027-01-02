@@ -279,7 +279,7 @@ impl Finder<'_> {
         if files.is_empty() {
             return Ok(());
         }
-        let of = self.raw.clone().without_check().with_files(Arc::new(files));
+        let of = self.raw.clone().without_check().with_only(Arc::new(files));
         let keys: Vec<&str> = changes.keys().collect();
         let mut rows = crate::query::keys_times_and(&of, &keys, &[]).await?;
         while let Some(rows) = rows.next().await {
@@ -323,7 +323,7 @@ impl Finder<'_> {
         if readings.passes > MAX_PASSES {
             return self.add_rows(files, copies).await;
         }
-        let of = self.raw.clone().without_check().with_files(Arc::new(files));
+        let of = self.raw.clone().without_check().with_only(Arc::new(files));
         let keys: Vec<&str> = copies.keys().collect();
         // What two copies have in common begins with the time.
         let hashed = |rows: &RecordBatch| reading_hashes(rows.columns()[keys.len()..].iter());
@@ -360,7 +360,7 @@ impl Finder<'_> {
         }
         let keys: Vec<&str> = changes.keys().collect();
         let time = keys.len();
-        let of = self.raw.clone().without_check().with_files(Arc::new(files));
+        let of = self.raw.clone().without_check().with_only(Arc::new(files));
         let inserted = self.raw.contract().ingest_time_column.iter();
         let mut columns: Vec<&str> = self.search.values.iter().chain(inserted).map(String::as_str).collect();
         let summed = time + 1 + columns.len();

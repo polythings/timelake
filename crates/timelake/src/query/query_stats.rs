@@ -327,7 +327,12 @@ mod tests {
                 3,
             ),
             (format!("SELECT count(*) FROM iot.r WHERE value > (SELECT avg(value) FROM iot.r WHERE {day_two})"), 2),
-            (format!("SELECT count(*) FROM iot.r WHERE device IN (SELECT device FROM iot.r WHERE {day_two})"), 2),
+            (
+                format!(
+                    "SELECT count(*) FROM iot.r WHERE device IN (SELECT device FROM iot.r WHERE value > 0 AND {day_two})"
+                ),
+                2,
+            ),
         ] {
             let stats = scan(&session, &sql).await;
             assert_eq!((stats.files, stats.files_pruned, stats.row_groups_read), (6, pruned, 6 - pruned), "{sql}");
