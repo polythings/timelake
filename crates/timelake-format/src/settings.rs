@@ -523,6 +523,16 @@ pub static SETTINGS: &[Setting] = &[
                       storage by default), the key lists of a join's runtime filter.",
     },
     Setting {
+        name: "series-row-lookup",
+        kind: Kind::Boolean,
+        default: DefaultValue::Value("true"),
+        levels: &[Level::Table, Level::Session],
+        since: "0.8.0",
+        description: "For a query of some series, `tag = 'a'` or `tag IN (…)`, the Timelake reader reads the columns of \
+                      the series key first and finds the rows of these series. Of the other columns, it then reads \
+                      only those rows.",
+    },
+    Setting {
         name: "memory-limit",
         kind: Kind::Bytes,
         default: DefaultValue::Value("0"),
@@ -993,6 +1003,7 @@ mod tests {
             property::READ_DEDUP_STRATEGY,
             property::FILTER_PUSHDOWN,
             property::IN_LIST_PRUNING,
+            property::SERIES_ROW_LOOKUP,
             property::NEWEST_FIRST,
             property::SERIES_ORDER,
             property::SHARED_SIGNAL_STATE,
@@ -1035,7 +1046,7 @@ mod tests {
         ] {
             assert_eq!(find(key).map(Setting::property).as_deref(), Some(key));
         }
-        assert_eq!(SETTINGS.len(), 60, "a new setting needs a property constant and an entry above");
+        assert_eq!(SETTINGS.len(), 61, "a new setting needs a property constant and an entry above");
     }
 
     /// A stated default is what the contract uses when the property is unset.

@@ -1,0 +1,196 @@
+"""Charts of many series over a day from a 1-minute rollup. Made-up tags of made-up plants.
+
+python charts.py.txt load LAKE BUILD                              makes the tables iot.r (merged) and iot.s (small files)
+python charts.py.txt run LAKE NAME=BUILD [NAME=BUILD ...] [--tables r,s] [--series 100,1000] [--cores 2,4,32] …
+
+Each BUILD is a `timelake` program. Each run is a process of its own: its first query is cold, and the others are warm.
+"""
+
+import argparse
+import hashlib
+import json
+import statistics
+import subprocess
+import tempfile
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+SERIES, EVERY = 20_000, 30  # seconds between two readings of a tag
+START = datetime(2026, 9, 7)
+DAY = START + timedelta(days=1)  # the day of the charts
+p = argparse.ArgumentParser()
+p.add_argument("what", choices=["load", "run", "explain", "sql"])
+p.add_argument("lake")
+p.add_argument("builds", nargs="+")
+p.add_argument("--tables", default="r,s")
+p.add_argument("--series", default="100,1000")
+p.add_argument("--cores", default="2,4,32")
+p.add_argument("--queries", default="minutes,five")
+p.add_argument("--rounds", type=int, default=3)
+p.add_argument("--warm", type=int, default=5)
+p.add_argument("--set", action="append", default=[], help="a session setting of all builds")
+p.add_argument("--option", action="append", default=[], help="a storage option of all builds")
+p.add_argument("--minutes", type=int, default=5, help="load: the time between two appends to iot.s")
+p.add_argument("--near", action="store_true", help="tags beside each other instead of tags from everywhere")
+a = p.parse_args()
+OPTIONS = [x for o in a.option for x in ("-o", o)]
+
+
+def run(build: str, *args: str, cores: int | None = None) -> tuple[str, str]:
+    pinned = ["taskset", "-c", f"0-{cores - 1}"] if cores else []
+    done = subprocess.run([*pinned, build, "--warehouse", a.lake, *OPTIONS, *args], capture_output=True, text=True)
+    if done.returncode:
+        raise SystemExit(f"{args}: {done.stdout[-2000:]}{done.stderr[-2000:]}")
+    return done.stdout, done.stderr
+
+
+def name(i: int) -> str:
+    return f"plant-{i // 200:03}/line-{i // 20 % 10}/tag-{i % 20:02}"
+
+
+NAMES = pa.array([name(i) for i in range(SERIES)])
+
+
+def readings(since: datetime, until: datetime) -> pa.Table:
+    """Each tag goes around its own level in steps of 0.05, as sensors do: a few hundred different values in a day."""
+    first = int((since - START).total_seconds()) // EVERY
+    n = int((until - since).total_seconds()) // EVERY
+    ticks = np.arange(first, first + n)
+    rng = np.random.default_rng(first)
+    level = np.random.default_rng(1).uniform(10, 500, SERIES)
+    waves = np.sin(ticks[:, None] / 400 + level[None, :]) * level[None, :] / 20
+    values = np.round((level[None, :] + waves + rng.normal(0, 0.2, (n, SERIES))) * 20) / 20
+    times = np.repeat(np.datetime64(START, "us") + ticks * np.timedelta64(EVERY, "s"), SERIES)
+    tags = pa.DictionaryArray.from_arrays(pa.array(np.tile(np.arange(SERIES, dtype=np.int32), n)), NAMES)
+    return pa.table({"time": times, "tag": tags.cast(pa.string()), "value": values.ravel()})
+
+
+def rollup(build: str, table: str) -> None:
+    run(
+        build,
+        "sql",
+        f"CREATE MATERIALIZED ROLLUP iot.{table}_1m AS SELECT tag, time_bucket(INTERVAL '1 minute', time) AS bucket, "
+        "count(*) AS n, sum(value) AS total, min(value) AS low, max(value) AS high, "
+        f"last_value(value ORDER BY time) AS newest FROM iot.{table} GROUP BY tag, bucket "
+        "WITH (refresh_interval = 'off') WITH NO DATA",
+    )
+
+
+def load(build: str) -> None:
+    refresh = ["--no-compact", "--no-retention", "--no-expire", "--no-index"]
+    with tempfile.TemporaryDirectory() as folder:
+        file = f"{folder}/r.parquet"
+        for table in a.tables.split(","):
+            step = timedelta(hours=3) if table == "r" else timedelta(minutes=a.minutes)
+            # Half a minute off: each append ends within a bucket, which the next refresh computes again.
+            at, end = (START, START + timedelta(days=3)) if table == "r" else (DAY, DAY + timedelta(days=1))
+            edge = timedelta(0) if table == "r" else timedelta(seconds=EVERY)
+            number = 0
+            while at < end:
+                until = min(at + step + (edge if number == 0 else timedelta(0)), end)
+                pq.write_table(readings(at, until), file, compression="lz4")
+                if number == 0:
+                    keys = ["--time-column", "time", "--series-key", "tag", "--chunk", "day"]
+                    run(build, "import", f"iot.{table}", file, *keys)
+                    run(build, "alter", f"iot.{table}", "--set", "auto-maintain=false")
+                    rollup(build, table)
+                    run(build, "alter", f"iot.{table}_1m", "--set", "auto-maintain=false")
+                else:
+                    run(build, "append", f"iot.{table}", file, "--no-maintain")
+                if table == "s":
+                    run(build, "maintain", f"iot.{table}", *refresh)
+                at, number = until, number + 1
+                if number % 24 == 0:
+                    print(table, at, flush=True)
+            if table == "r":
+                run(build, "maintain", "iot.r")
+                run(build, "maintain", "iot.r_1m")
+            info = json.loads(run(build, "info", f"iot.{table}_1m", "--json")[0])
+            print(table, {k: v for k, v in info.items() if k in ("files", "bytes", "rows")}, flush=True)
+
+
+def tags(n: int) -> list[str]:
+    """Some tags from everywhere, or those of some plants."""
+    chosen = range(4000, 4000 + n) if a.near else sorted(np.random.default_rng(n).choice(SERIES, n, replace=False))
+    return [name(int(i)) for i in chosen]
+
+
+def query(which: str, table: str, n: int) -> str:
+    chosen = ", ".join(f"'{t}'" for t in tags(n))
+    bucket = f"tag IN ({chosen}) AND bucket >= '{DAY}' AND bucket < '{DAY + timedelta(days=1)}'"
+    return {
+        # One value per tag and minute, as the rollup has it.
+        "minutes": f"SELECT tag, bucket, total / n AS value FROM iot.{table}_1m WHERE {bucket} ORDER BY tag, bucket",
+        "last": f"SELECT tag, bucket, newest FROM iot.{table}_1m WHERE {bucket} ORDER BY tag, bucket",
+        "five": f"SELECT tag, time_bucket(INTERVAL '5 minutes', bucket) AS b, sum(total) / sum(n) AS value "
+        f"FROM iot.{table}_1m WHERE {bucket} GROUP BY tag, b ORDER BY tag, b",
+    }[which]
+
+
+def measure(builds: dict[str, str]) -> None:
+    settings = [x for s in a.set for x in ("--set", s)]
+    for table in a.tables.split(","):
+        for which in a.queries.split(","):
+            for n in map(int, a.series.split(",")):
+                sql, answers = query(which, table, n), {}
+                for cores in map(int, a.cores.split(",")):
+                    runs: dict[str, list] = {b: [] for b in builds}
+                    for number in range(a.rounds):
+                        order = list(builds)[number % len(builds) :] + list(builds)[: number % len(builds)]
+                        for b in order:
+                            out, _ = run(builds[b], "sql", *settings, "--bench-runs", str(a.warm), sql, cores=cores)
+                            runs[b].append(json.loads(out))
+                    for b, results in runs.items():
+                        answers[b] = (results[0]["rows"], results[0]["sums"])
+                        cold = [r["times"][0] * 1000 for r in results]
+                        warm = [t * 1000 for r in results for t in r["times"][1:]]
+                        line = {"table": table, "query": which, "series": n, "cores": cores, "build": b}
+                        line |= {"set": [*a.set, *a.option]} if a.set or a.option else {}
+                        line |= {"cold": round(statistics.median(cold), 1), "warm": round(statistics.median(warm), 1)}
+                        line |= {"rows": results[0]["rows"], "colds": [round(c) for c in cold]}
+                        line["misses"] = results[0].get("cache_misses", [None])[0]
+                        print(json.dumps(line), flush=True)
+                first = next(iter(answers.values()))
+                for b, (rows, sums) in answers.items():
+                    near = all(x == y or abs(x - y) <= 1e-9 * abs(x) for x, y in zip(first[1], sums, strict=True) if x)
+                    if rows != first[0] or not near:
+                        print("WRONG", table, which, n, b, rows, sums, first, flush=True)
+
+
+def explain(builds: dict[str, str]) -> None:
+    settings = [x for s in a.set for x in ("--set", s)]
+    for b, build in builds.items():
+        for table in a.tables.split(","):
+            for which in a.queries.split(","):
+                for n in map(int, a.series.split(",")):
+                    sql = query(which, table, n)
+                    for cores in map(int, a.cores.split(",")):
+                        out, err = run(
+                            build, "sql", *settings, "--stats", "--format", "csv", f"EXPLAIN ANALYZE {sql}; {sql}", cores=cores
+                        )
+                        plan = out.split("\ntag,")[0]
+                        for t in tags(n):
+                            plan = plan.replace(f"{t}", "")
+                        print("=====", b, table, which, n, cores, "\n", plan, "\n", err, flush=True)
+
+
+def main() -> None:
+    if a.what == "sql":  # the text of a query, for other programs
+        print(query(a.queries, a.tables, int(a.series)))
+        return
+    builds = dict(b.split("=") for b in a.builds) if "=" in a.builds[0] else {"build": a.builds[0]}
+    for b, path in builds.items():
+        print(b, hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16], flush=True)
+    if a.what == "load":
+        load(next(iter(builds.values())))
+    elif a.what == "run":
+        measure(builds)
+    else:
+        explain(builds)
+
+
+main()

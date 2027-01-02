@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef};
 use arrow::datatypes::{Schema, SchemaRef};
-use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::{Column, ScalarValue};
 use datafusion::datasource::physical_plan::parquet::ParquetAccessPlan;
 use datafusion::error::Result as DfResult;
 use datafusion::logical_expr::Expr;
@@ -40,14 +40,26 @@ pub(super) struct InList {
     values: Vec<ScalarValue>,
 }
 
+impl InList {
+    /// Whether DataFusion doesn't prune with such a list.
+    pub(super) fn is_long(&self) -> bool {
+        self.values.len() > DATAFUSION_MAX_LIST
+    }
+}
+
 /// The `IN` lists among `filters` (each one of the scan's conjuncts) that DataFusion won't prune
-/// with: on a column, with literal values only, and longer than it handles.
-pub(super) fn long_in_lists(filters: &[Expr]) -> Vec<InList> {
+/// with: on a column, with literal values only, and longer than it handles, or of any length on one of the columns
+/// `any_length`.
+pub(super) fn in_lists(filters: &[Expr], any_length: &[String]) -> Vec<InList> {
     let mut out = vec![];
     for expr in filters.iter().flat_map(split_conjunction) {
+        if let Some((column, value)) = equal_to(expr).filter(|(column, _)| any_length.contains(&column.name)) {
+            out.push(InList { column: column.name.clone(), values: vec![value.clone()] });
+            continue;
+        }
         let Expr::InList(list) = expr else { continue };
         let Expr::Column(column) = list.expr.as_ref() else { continue };
-        if list.negated || list.list.len() <= DATAFUSION_MAX_LIST {
+        if list.negated || list.list.len() <= DATAFUSION_MAX_LIST && !any_length.contains(&column.name) {
             continue;
         }
         let values: Option<Vec<ScalarValue>> = list
@@ -65,6 +77,20 @@ pub(super) fn long_in_lists(filters: &[Expr]) -> Vec<InList> {
         out.push(InList { column: column.name.clone(), values });
     }
     out
+}
+
+/// The column and the value of `column = value`.
+fn equal_to(expr: &Expr) -> Option<(&Column, &ScalarValue)> {
+    let Expr::BinaryExpr(equal) = expr else { return None };
+    match (equal.op, equal.left.as_ref(), equal.right.as_ref()) {
+        (Operator::Eq, Expr::Column(column), Expr::Literal(value, _))
+        | (Operator::Eq, Expr::Literal(value, _), Expr::Column(column))
+            if !value.is_null() =>
+        {
+            Some((column, value))
+        }
+        _ => None,
+    }
 }
 
 /// The row groups and pages of a file that can hold a row matching every list, or `None` when
@@ -302,12 +328,15 @@ mod tests {
 
     #[test]
     fn only_long_literal_lists_are_taken() {
-        let lists = long_in_lists(&[
-            device_in(0..21).and(col("value").gt(lit(1))),
-            device_in(0..20),
-            col("device").in_list((0..30).map(lit).collect(), true),
-            col("device").in_list((0..30).map(|i| col("value") + lit(i)).collect(), false),
-        ]);
+        let lists = in_lists(
+            &[
+                device_in(0..21).and(col("value").gt(lit(1))),
+                device_in(0..20),
+                col("device").in_list((0..30).map(lit).collect(), true),
+                col("device").in_list((0..30).map(|i| col("value") + lit(i)).collect(), false),
+            ],
+            &[],
+        );
         assert_eq!(lists.len(), 1);
         assert_eq!((lists[0].column.as_str(), lists[0].values.len()), ("device", 21));
     }
@@ -316,7 +345,7 @@ mod tests {
     fn row_groups_and_pages_without_a_value_are_skipped() {
         let (schema, metadata) = file();
         // Devices 3 and 7 in the first row group, 60..83 in the second: 25 pages of 100 rows.
-        let lists = long_in_lists(&[device_in([3, 7].into_iter().chain(60..83))]);
+        let lists = in_lists(&[device_in([3, 7].into_iter().chain(60..83))], &[]);
         let plan = access_plan(&metadata, &schema, &lists).unwrap();
         let rows: Vec<usize> = (0..2)
             .map(|rg| match &plan.inner()[rg] {
@@ -327,10 +356,10 @@ mod tests {
         assert_eq!(rows, [200, 2300]);
 
         // Only devices of the second row group: the first is skipped.
-        let plan = access_plan(&metadata, &schema, &long_in_lists(&[device_in(60..90)])).unwrap();
+        let plan = access_plan(&metadata, &schema, &in_lists(&[device_in(60..90)], &[])).unwrap();
         assert!(!plan.should_scan(0) && plan.should_scan(1));
         // Values in every page prune nothing.
-        assert!(access_plan(&metadata, &schema, &long_in_lists(&[device_in(0..100)])).is_none());
+        assert!(access_plan(&metadata, &schema, &in_lists(&[device_in(0..100)], &[])).is_none());
     }
 
     /// Parquet statistics leave NaN out, so a list with NaN must keep a row group that holds one.
@@ -348,7 +377,7 @@ mod tests {
             .parse_and_finish(&Bytes::from(out))
             .unwrap();
         let values = [f64::NAN].into_iter().chain((10..40).map(f64::from)).map(lit).collect();
-        let lists = long_in_lists(&[col("x").in_list(values, false)]);
+        let lists = in_lists(&[col("x").in_list(values, false)], &[]);
         assert!(access_plan(&metadata, &schema, &lists).is_none_or(|plan| plan.should_scan(0)));
     }
 

@@ -46,6 +46,7 @@ mod same_names;
 mod scan_files;
 mod selection;
 mod series_order;
+mod series_rows;
 mod session;
 mod settings;
 mod shared_state;
