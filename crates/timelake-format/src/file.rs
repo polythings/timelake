@@ -671,7 +671,8 @@ mod tests {
         assert_eq!(stats.iceberg.upper_bounds[&1], [0x01, 0, 0, 0, 0, 0]);
     }
 
-    /// Every level the format accepts, and only those, is one Parquet writes.
+    /// Every level the format accepts, and only those, is one Parquet writes. Zstandard's 0 is left out: it stands for its
+    /// default, which isn't ours.
     #[test]
     fn compression_levels_are_parquets() {
         use crate::value::Choice;
@@ -680,7 +681,7 @@ mod tests {
             for level in (levels.start() - 1)..=(levels.end() + 1) {
                 let ours = crate::Compression::new(codec, Some(level));
                 let parquet = match codec {
-                    CompressionCodec::Zstd => ZstdLevel::try_new(level).is_ok(),
+                    CompressionCodec::Zstd => level != 0 && ZstdLevel::try_new(level).is_ok(),
                     CompressionCodec::Gzip => u32::try_from(level).is_ok_and(|l| GzipLevel::try_new(l).is_ok()),
                     _ => u32::try_from(level).is_ok_and(|l| BrotliLevel::try_new(l).is_ok()),
                 };

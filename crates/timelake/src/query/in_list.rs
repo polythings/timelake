@@ -209,7 +209,8 @@ fn values_as(values: &[ScalarValue], data_type: &arrow::datatypes::DataType) -> 
 }
 
 /// `values` sorted, or `None` (prune nothing) if two of them don't compare or one is NaN, which
-/// Parquet statistics leave out of a page's bounds.
+/// Parquet statistics leave out of a page's bounds. `-0.0` and `0.0` are the same number in a query and two in this
+/// order, as in the bounds, so a list that has one of them gets the other.
 fn sorted(mut values: Vec<ScalarValue>) -> Option<Vec<ScalarValue>> {
     let nan = |v: &ScalarValue| match v {
         ScalarValue::Float16(Some(f)) => f.is_nan(),
@@ -220,6 +221,9 @@ fn sorted(mut values: Vec<ScalarValue>) -> Option<Vec<ScalarValue>> {
     if values.iter().any(nan) {
         return None;
     }
+    if let Some(zero) = values.iter().find_map(other_zero) {
+        values.push(zero);
+    }
     let mut comparable = true;
     values.sort_by(|a, b| {
         a.partial_cmp(b).unwrap_or_else(|| {
@@ -228,6 +232,16 @@ fn sorted(mut values: Vec<ScalarValue>) -> Option<Vec<ScalarValue>> {
         })
     });
     comparable.then_some(values)
+}
+
+/// The zero with the other sign, if `value` is one.
+fn other_zero(value: &ScalarValue) -> Option<ScalarValue> {
+    match value {
+        ScalarValue::Float16(Some(f)) if *f == -*f => Some(ScalarValue::Float16(Some(-*f))),
+        ScalarValue::Float32(Some(f)) if *f == 0.0 => Some(ScalarValue::Float32(Some(-f))),
+        ScalarValue::Float64(Some(f)) if *f == 0.0 => Some(ScalarValue::Float64(Some(-f))),
+        _ => None,
+    }
 }
 
 /// Adapts each file's scan predicate as DataFusion's default adapter does, and adds to each long

@@ -35,7 +35,12 @@ datafusion-datasource = { version = "56.0", default-features = false }
 stacker = "0.1.25"
 arrow = { version = "60.2", features = ["prettyprint", "ipc_compression"] }
 parquet = { version = "60.2", features = ["async", "object_store"] }
-object_store = { version = "0.14.2", features = ["aws", "gcp", "azure", "http"] }
+# Its features "aws", "gcp", "azure", and "http" would bring a second cryptography library, aws-lc-rs, beside ring. These
+# are the same without it. reqwest, which it sends requests with, then uses ring as well (`connector.rs`).
+object_store = { version = "0.14.2", features = ["aws-base", "gcp-base", "azure-base", "http-base", "reqwest", "ring"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = "0.7"
 tokio = { version = "1", features = ["full"] }
 futures = "0.3"
 bytes = "1"

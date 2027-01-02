@@ -10,10 +10,11 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
 use object_store::ClientOptions;
 use object_store::aws::{AmazonS3Builder, AwsAuthorizer, AwsCredentialProvider};
-use object_store::client::{HttpClient, HttpConnector, HttpRequest, HttpRequestBody, ReqwestConnector};
+use object_store::client::{HttpClient, HttpConnector, HttpRequest, HttpRequestBody};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use timelake::connector::Connector;
 
 use super::positions::From;
 use super::stream::{Description, Problem, Read, Record, Shard, Stream};
@@ -67,9 +68,11 @@ impl Api {
             .with_timeout(TIMEOUT)
             .with_connect_timeout(CONNECT_TIMEOUT)
             .with_allow_http(endpoint.starts_with("http://"));
-        let http = ReqwestConnector::default().connect(&options).map_err(wrong)?;
+        let http = Connector.connect(&options).map_err(wrong)?;
         // Credentials are looked for where the lake looks for them. The bucket is never asked for anything.
-        let lake = AmazonS3Builder::from_env().with_bucket_name("none").with_region(&region).build().map_err(wrong)?;
+        let lake =
+            AmazonS3Builder::from_env().with_http_connector(Connector).with_bucket_name("none").with_region(&region);
+        let lake = lake.build().map_err(wrong)?;
         let credentials = lake.credentials().clone();
         let stream = (if of_arn.is_some() { "StreamARN" } else { "StreamName" }, stream.into());
         Ok(Self { http, endpoint, region, credentials, stream })

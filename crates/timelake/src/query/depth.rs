@@ -18,10 +18,13 @@ use std::convert::Infallible;
 use std::ops::{Add, ControlFlow};
 use std::sync::Arc;
 
+use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion, TreeNodeVisitor};
 use datafusion::config::ConfigOptions;
 use datafusion::error::Result as DfResult;
-use datafusion::logical_expr::{Distinct, Expr, LogicalPlan};
+use datafusion::logical_expr::{Distinct, Expr, LogicalPlan, Operator};
+use datafusion::optimizer::optimizer::ApplyOrder;
+use datafusion::optimizer::push_down_filter::PushDownFilter;
 use datafusion::optimizer::{Analyzer, AnalyzerRule, Optimizer, OptimizerConfig, OptimizerRule};
 use datafusion::sql::parser::{CopyToSource, Statement as DfStatement};
 use datafusion::sql::sqlparser::ast::{
@@ -55,6 +58,8 @@ const LONG_CHAIN: usize = 32;
 
 /// What a level of the setting `max-query-depth` consists of. One operator in an expression is a level.
 const PARTS: usize = 4;
+/// The names that a column can have: `catalog.schema.table.column`.
+const MOST_NAMES: usize = 4;
 /// The parts of a join, a `GROUP BY`, or a filter: running one in another takes about the stack of four operators.
 const PLAN_NODE: usize = 4 * PARTS;
 /// The parts of what the optimizer makes one step of, however many there are, such as `UNION`s of `UNION`s.
@@ -92,7 +97,7 @@ impl Items {
 /// How many operators and keywords can be in each other in what the parser makes of `tokens`, at most. The items of a list
 /// are side by side: there can be millions of them, each with a minus sign.
 fn operators(tokens: &[TokenWithSpan]) -> usize {
-    use Token::{Comma, LBrace, LBracket, LParen, Lt, Number, Period, RBrace, RBracket, RParen, SingleQuotedString};
+    use Token::{Comma, LBrace, LBracket, LParen, Lt, Number, RBrace, RBracket, RParen, SingleQuotedString};
     let (mut around, mut items) = (vec![], Items::default());
     let mut before = None;
     for token in tokens.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))) {
@@ -107,7 +112,7 @@ fn operators(tokens: &[TokenWithSpan]) -> usize {
                     items.operators += 1;
                 }
             }
-            Number(..) | SingleQuotedString(_) | Period => {}
+            Number(..) | SingleQuotedString(_) => {}
             Token::Word(word) => match word.keyword {
                 Keyword::NoKeyword => {}
                 Keyword::UNION | Keyword::EXCEPT | Keyword::INTERSECT | Keyword::MINUS => {
@@ -165,16 +170,22 @@ pub fn with_stack_for<T>(plan: &LogicalPlan, work: impl FnOnce() -> T) -> Result
 pub(super) fn optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     let with_stack = |rule: Arc<dyn OptimizerRule + Send + Sync>| -> Arc<dyn OptimizerRule + Send + Sync> {
         // DataFusion goes down the plan for the others, and sees to the stack.
-        if rule.apply_order().is_none() { Arc::new(WithStack(rule)) } else { rule }
+        if rule.apply_order().is_none() {
+            Arc::new(WithStack(rule))
+        } else if rule.name() == PushDownFilter::new().name() {
+            Arc::new(Balanced(rule))
+        } else {
+            rule
+        }
     };
     Optimizer::new().rules.into_iter().map(with_stack).collect()
 }
 
 /// A rule that goes down a plan by itself, one call for each node.
 #[derive(Debug)]
-struct WithStack(Arc<dyn OptimizerRule + Send + Sync>);
+struct WithStack<R: ?Sized>(Arc<R>);
 
-impl OptimizerRule for WithStack {
+impl OptimizerRule for WithStack<dyn OptimizerRule + Send + Sync> {
     fn name(&self) -> &str {
         self.0.name()
     }
@@ -185,11 +196,106 @@ impl OptimizerRule for WithStack {
     }
 }
 
+/// A rule that makes one chain of the `OR`s in a filter, however they were put together. They are [balanced](balance) again.
+#[derive(Debug)]
+struct Balanced(Arc<dyn OptimizerRule + Send + Sync>);
+
+impl OptimizerRule for Balanced {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        self.0.apply_order()
+    }
+
+    fn rewrite(&self, plan: LogicalPlan, config: &dyn OptimizerConfig) -> DfResult<Transformed<LogicalPlan>> {
+        let ors = match &plan {
+            LogicalPlan::Filter(filter) => ors(&filter.predicate)?,
+            _ => 0,
+        };
+        if ors <= LONG_CHAIN {
+            return self.0.rewrite(plan, config);
+        }
+        parsing(ors, || {
+            self.0.rewrite(plan, config)?.transform_data(|plan| {
+                plan.transform_down(|node| node.map_expressions(|e| e.transform_down(|e| Ok(balanced(e)))))
+            })
+        })
+    }
+}
+
+/// How many `OR`s there are in `e`.
+fn ors(e: &Expr) -> DfResult<usize> {
+    let mut ors = 0;
+    e.apply(|e| {
+        ors += usize::from(matches!(e, Expr::BinaryExpr(e) if e.op == Operator::Or));
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(ors)
+}
+
+/// `e`, a few levels deep if it is a long chain of `OR`s.
+fn balanced(e: Expr) -> Transformed<Expr> {
+    let (mut inner, mut ors) = (&e, 0);
+    while let Expr::BinaryExpr(or) = inner
+        && or.op == Operator::Or
+    {
+        (inner, ors) = (&or.left, ors + 1);
+    }
+    if ors <= LONG_CHAIN {
+        return Transformed::no(e);
+    }
+    let (mut terms, mut chain) = (Vec::with_capacity(ors + 1), e);
+    loop {
+        match chain {
+            Expr::BinaryExpr(or) if or.op == Operator::Or => {
+                terms.push(*or.right);
+                chain = *or.left;
+            }
+            first => {
+                terms.push(first);
+                break;
+            }
+        }
+    }
+    terms.reverse();
+    Transformed::yes(in_pairs(terms, Expr::or).unwrap_or_else(|| Expr::Literal(ScalarValue::Null, None)))
+}
+
+/// Two of `terms` joined at a time, until there is one.
+fn in_pairs<T>(mut terms: Vec<T>, join: impl Fn(T, T) -> T) -> Option<T> {
+    while terms.len() > 1 {
+        let mut pairs = Vec::with_capacity(terms.len().div_ceil(2));
+        let mut left_to_do = terms.into_iter();
+        while let Some(left) = left_to_do.next() {
+            pairs.push(match left_to_do.next() {
+                Some(right) => join(left, right),
+                None => left,
+            });
+        }
+        terms = pairs;
+    }
+    terms.pop()
+}
+
 /// The rules that make a plan ready for the optimizer: first [`CheckDepth`], then DataFusion's, which can make it deeper.
 /// [`DecimalLiterals`] comes before the one of them that matches types.
 pub(super) fn analyzer_rules() -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> {
     let first: [Arc<dyn AnalyzerRule + Send + Sync>; 2] = [Arc::new(CheckDepth), Arc::new(DecimalLiterals)];
-    first.into_iter().chain(Analyzer::new().rules).collect()
+    let rules = Analyzer::new().rules.into_iter().map(|rule| Arc::new(WithStack(rule)) as _);
+    first.into_iter().chain(rules).collect()
+}
+
+impl AnalyzerRule for WithStack<dyn AnalyzerRule + Send + Sync> {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn analyze(&self, plan: LogicalPlan, options: &ConfigOptions) -> DfResult<LogicalPlan> {
+        let steps = plan_depth(&plan)?.steps;
+        with_steps(steps, || self.0.analyze(plan, options))
+    }
 }
 
 /// Refuses plans that weren't made from SQL, too, before anything is done with them.
@@ -445,8 +551,14 @@ impl Visitor for StatementPath {
         ControlFlow::Continue(())
     }
 
-    fn pre_visit_expr(&mut self, _: &ast::Expr) -> ControlFlow<Infallible> {
-        self.path.down(Depth { steps: 1, parts: 1 });
+    fn pre_visit_expr(&mut self, e: &ast::Expr) -> ControlFlow<Infallible> {
+        // Each field of a field is in each other in the plan. A column can have the names of its table before it.
+        let fields = match e {
+            ast::Expr::CompoundIdentifier(names) => names.len().saturating_sub(MOST_NAMES),
+            ast::Expr::CompoundFieldAccess { access_chain, .. } => access_chain.len().saturating_sub(1),
+            _ => 0,
+        };
+        self.path.down(Depth { steps: 1 + fields, parts: 1 + fields });
         ControlFlow::Continue(())
     }
 
@@ -617,20 +729,8 @@ fn balance_chain(e: &mut ast::Expr) {
         }
     }
     terms.reverse();
-    while terms.len() > 1 {
-        let mut pairs = Vec::with_capacity(terms.len().div_ceil(2));
-        let mut left_to_do = terms.into_iter();
-        while let Some(left) = left_to_do.next() {
-            pairs.push(match left_to_do.next() {
-                Some(right) => {
-                    ast::Expr::BinaryOp { left: Box::new(left), op: BinaryOperator::Or, right: Box::new(right) }
-                }
-                None => left,
-            });
-        }
-        terms = pairs;
-    }
-    *e = terms.pop().unwrap_or_else(nothing);
+    let or = |left, right| ast::Expr::BinaryOp { left: Box::new(left), op: BinaryOperator::Or, right: Box::new(right) };
+    *e = in_pairs(terms, or).unwrap_or_else(nothing);
 }
 
 #[cfg(test)]

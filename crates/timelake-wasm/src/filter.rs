@@ -3,9 +3,10 @@
 use std::sync::Arc;
 
 use arrow_arith::boolean::{and_kleene, or_kleene};
+use arrow_arith::numeric::neg_wrapping;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
-use arrow_array::{Array, ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, Scalar, StringArray};
+use arrow_array::{Array, ArrayRef, BooleanArray, Datum, Float64Array, Int64Array, RecordBatch, Scalar, StringArray};
 use arrow_cast::cast;
 use arrow_ord::cmp::{eq, gt_eq, lt};
 use arrow_schema::{DataType, TimeUnit};
@@ -58,6 +59,10 @@ fn eq_any(col: &ArrayRef, values: &[Json]) -> Result<BooleanArray> {
     for v in values {
         if let Some(scalar) = exact_scalar(v, col.data_type())? {
             mask = or_kleene(&mask, &eq(col, &scalar)?)?;
+            if col.data_type().is_floating() && v.as_f64() == Some(0.0) {
+                // The same number, which Arrow tells apart by its sign.
+                mask = or_kleene(&mask, &eq(col, &Scalar::new(neg_wrapping(scalar.get().0)?))?)?;
+            }
         }
     }
     Ok(mask)
@@ -141,6 +146,19 @@ mod tests {
         let spec: QuerySpec = serde_json::from_value(spec).unwrap();
         let out = filter(&batch(), &spec).unwrap();
         micros(out.column_by_name("time").unwrap()).unwrap().values().to_vec()
+    }
+
+    #[test]
+    fn both_zeros_are_found() {
+        for column in [
+            Arc::new(Float64Array::from(vec![0.0, -0.0, 1.0])) as ArrayRef,
+            Arc::new(arrow_array::Float32Array::from(vec![0.0, -0.0, 1.0])),
+        ] {
+            for zero in ["0", "0.0", "-0.0"] {
+                let found = eq_any(&column, &[serde_json::from_str(zero).unwrap()]).unwrap();
+                assert_eq!(found, BooleanArray::from(vec![true, true, false]), "{zero} in {}", column.data_type());
+            }
+        }
     }
 
     #[test]

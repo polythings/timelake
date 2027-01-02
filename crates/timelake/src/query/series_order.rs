@@ -790,8 +790,9 @@ mod tests {
                      ORDER BY time) FROM iot.r WHERE value > 3) GROUP BY device",
                 ),
                 (false, "SELECT device, integral(time + INTERVAL '1 day', value) FROM iot.r GROUP BY device"),
+                // The clocks of New York go back once a year.
                 (
-                    false,
+                    true,
                     "SELECT device, integral(time AT TIME ZONE 'America/New_York' - INTERVAL '1 hour', value) FROM iot.r
                      GROUP BY device",
                 ),

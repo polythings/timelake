@@ -1151,7 +1151,8 @@ mod tests {
             let mut parser = DFParserBuilder::new(with_match_conditions(tokens).unwrap()).build().unwrap();
             let statement = parser.parse_statement().unwrap();
             let error = SessionContext::new().state().statement_to_plan(statement).await.unwrap_err();
-            assert!(error.to_string().contains("Unsupported JOIN operator AsOf"), "{error}");
+            // DataFusion has an ASOF JOIN, too, which takes the name that stands for INNER or LEFT for a column.
+            assert!(error.to_string().contains("asof inner"), "{error}");
         }
     }
 

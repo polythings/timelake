@@ -107,6 +107,8 @@ impl ScanStats {
             ..Self::default()
         };
         stats.add_plan(plan);
+        // Bloom filters are looked at after the statistics.
+        stats.row_groups_read = stats.row_groups_read.saturating_sub(stats.row_groups_pruned_bloom_filter);
         stats
     }
 
@@ -120,11 +122,10 @@ impl ScanStats {
                 MetricValue::PruningMetrics { name, pruning_metrics } => match name.as_ref() {
                     "row_groups_pruned_statistics" => {
                         self.row_groups_pruned_statistics += pruning_metrics.pruned() as u64;
+                        self.row_groups_read += pruning_metrics.matched() as u64;
                     }
-                    // Applied after the statistics, so what passes it is read.
                     "row_groups_pruned_bloom_filter" => {
                         self.row_groups_pruned_bloom_filter += pruning_metrics.pruned() as u64;
-                        self.row_groups_read += pruning_metrics.matched() as u64;
                     }
                     _ => {}
                 },

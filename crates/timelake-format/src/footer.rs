@@ -22,8 +22,8 @@ pub fn encode(metadata: &ParquetMetaData) -> Result<Vec<u8>, ParquetError> {
 }
 
 /// `metadata` without the places of page indexes it doesn't hold, if it names any: they are places in the data file, which
-/// a reader of the encoded footer would look for in the footer. The reader drops all offset indexes of a file that has them
-/// for only some columns, and a scan may have taken a column's index out, but the column chunks still say where they were.
+/// a reader of the encoded footer would look for in the footer. A scan may have taken a column's index out, but the column
+/// chunk still says where it was.
 fn without_lost_indexes(metadata: &ParquetMetaData) -> Result<Option<ParquetMetaData>, ParquetError> {
     let lost_offsets = |group: usize, column: usize, chunk: &ColumnChunkMetaData| {
         let index = metadata.page_index().and_then(|index| index.offset_index(group, column));
@@ -100,10 +100,9 @@ mod tests {
         assert!(index.has_offset_indexes() && !index.has_column_indexes());
     }
 
-    /// Another writer's file with an offset index for only one of its two columns: the reader drops that index, and
-    /// the encoded footer doesn't point at it.
+    /// Another writer's file with an offset index for only one of its two columns: the encoded footer has it, too.
     #[test]
-    fn a_partial_offset_index_is_left_out() {
+    fn a_partial_offset_index_is_kept() {
         let column = || Arc::new(Int64Array::from(vec![1, 2, 3])) as _;
         let batch = RecordBatch::try_from_iter([("x", column()), ("y", column())]).unwrap();
         let mut file = vec![];
@@ -125,15 +124,13 @@ mod tests {
         ParquetMetaDataWriter::new(&mut file, &footer).finish().unwrap();
 
         let loaded = load(file);
-        assert!(loaded.page_index_for_row_group(0).offset_index(0).is_none());
-        assert!(loaded.row_group(0).column(0).offset_index_offset().is_some(), "but the reader says where it was");
-        let mut as_loaded = vec![];
-        ParquetMetaDataWriter::new(&mut as_loaded, &loaded).finish().unwrap();
-        assert!(decode(&as_loaded.into(), PageIndexPolicy::Optional).is_err(), "which is outside this footer");
         let decoded = decode(&encode(&loaded).unwrap().into(), PageIndexPolicy::Optional).unwrap();
-        assert_eq!(decoded.file_metadata().num_rows(), 3);
-        assert!(decoded.page_index_for_row_group(0).offset_index(0).is_none());
-        assert!(decoded.row_group(0).column(0).offset_index_offset().is_none());
+        for footer in [&loaded, &decoded] {
+            assert_eq!(footer.file_metadata().num_rows(), 3);
+            assert!(footer.page_index_for_row_group(0).offset_index(0).is_some());
+            assert!(footer.page_index_for_row_group(0).offset_index(1).is_none());
+            assert!(footer.row_group(0).column(1).offset_index_offset().is_none());
+        }
     }
 
     /// Footers with the column index of some columns only, or of none.

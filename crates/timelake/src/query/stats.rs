@@ -331,7 +331,7 @@ mod tests {
             ("value < 0", "-NaN"),
             ("value > '-0'::double", "1 NaN"),
             ("value IN (0, 2, 3)", "-0 0"),
-            ("value IN (0, 2, 3, 4)", "0"),
+            ("value IN (0, 2, 3, 4)", "-0 0"),
             ("value > 7", "NaN"),
             ("value = 'NaN'", "NaN"),
             ("isnan(value)", "-NaN NaN"),
@@ -349,6 +349,64 @@ mod tests {
             let count = rows(session.context(), query).await;
             assert_eq!(count.column(0).as_primitive::<Int64Type>().value(0), expected, "{query}");
         }
+    }
+
+    /// The two zeros are the same number, but not in the bounds of files, row groups, and pages, which are in the order
+    /// of the bits: a file with one of them is read for the other, however a query asks.
+    #[tokio::test]
+    async fn no_file_with_the_other_zero_is_skipped() {
+        let (lake, _store) = faulty_lake();
+        let mut table = lake.create_table("iot.r", readings(&[]).schema().as_ref(), opts()).await.unwrap();
+        for (day, values) in (0..).zip([[-0.0, -0.0], [0.0, 0.0], [-2.0, -0.0], [0.0, 2.0], [5.0, 6.0]]) {
+            let rows: Vec<_> = (0..).zip(values).map(|(i, v)| (T0 + day * DAY + i, Some(v))).collect();
+            table = table.append(&[readings(&rows)], no_maintenance()).await.unwrap().0;
+        }
+        assert_eq!(table.files().await.unwrap().len(), 5);
+        let list = |zero: &str, values: usize| {
+            let others = (1..values).map(|i| format!(", {}", i + 100));
+            format!("$c IN ({zero}{})", others.collect::<String>())
+        };
+        let mut filters: Vec<String> =
+            ["$c = 0", "$c = '-0'::double", "$c >= 0", "$c <= 0", "$c <= '-0'::double", "$c BETWEEN 0 AND 1", "$c < 0"]
+                .map(String::from)
+                .into();
+        for values in [1, 3, 4, 20, 21, 100] {
+            filters.extend([list("0", values), list("'-0'::double", values)]);
+        }
+        let joined = "SELECT r.time, z.$c FROM $t r JOIN (SELECT $c FROM $t WHERE time = $time) z ON r.$c = z.$c";
+        let of_days = (0..2).map(|day| {
+            let time = format!("to_timestamp_micros({})", T0 + day * DAY);
+            format!("{} ORDER BY 1, 2", joined.replace("$time", &time))
+        });
+        let mut queries: Vec<String> =
+            filters.iter().map(|f| format!("SELECT time, $c FROM $t WHERE {f} ORDER BY time")).collect();
+        queries.extend(of_days);
+        queries.extend(filters.iter().map(|f| format!("SELECT count(*), min($c), max($c) FROM $t WHERE {f}")));
+        queries.extend(filters.iter().map(|f| {
+            format!("SELECT device, last_value($c ORDER BY time) FROM $t WHERE {f} GROUP BY device ORDER BY device")
+        }));
+        for (pushdown, runtime) in [(false, true), (true, true), (false, false)] {
+            let session = Session::new(lake.clone());
+            for (setting, on) in [
+                ("execution.parquet.pushdown_filters", pushdown),
+                ("optimizer.enable_dynamic_filter_pushdown", runtime),
+            ] {
+                session.sql(&format!("SET datafusion.{setting} = {on}")).await.unwrap();
+            }
+            let all = rows(session.context(), "SELECT * FROM iot.r").await;
+            assert_eq!(all.num_rows(), 10);
+            let memory = SessionContext::new();
+            memory.register_batch("r", all).unwrap();
+            for (query, column) in queries.iter().flat_map(|q| ["value", "small"].map(|c| (q, c))) {
+                let of = |table| query.replace("$t", table).replace("$c", column);
+                let (answer, expected) = (rows(session.context(), &of("iot.r")).await, rows(&memory, &of("r")).await);
+                assert_eq!(answer.columns(), expected.columns(), "pushdown: {pushdown}, {runtime}: {}", of("iot.r"));
+            }
+        }
+        // A file without zeros is still skipped.
+        let sql = format!("SELECT time FROM iot.r WHERE {}", list("0", 4).replace("$c", "value"));
+        let scan = Session::new(lake).sql_with_stats(&sql).await.unwrap().stats.scan;
+        assert_eq!((scan.files, scan.files_pruned), (5, 1));
     }
 
     /// A value with its sign, that of NaN included.

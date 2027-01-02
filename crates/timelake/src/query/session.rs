@@ -17,6 +17,7 @@ use super::CATALOG;
 use super::catalog::{INFORMATION_SCHEMA, LakeCatalog};
 use super::decimal_literals::decimal_literals;
 use super::depth::{self, MaxDepth};
+use super::external_files::ParquetFiles;
 use super::join_keys::keeping_join_keys;
 use super::join_waits::NoWaitForSkipped;
 use super::limits::{QueryLimits, SessionMemory, check_time_buckets, query_timeout, within};
@@ -107,6 +108,7 @@ impl Session {
             .with_analyzer_rule(Arc::new(super::asof::AsofRule))
             .with_analyzer_rule(Arc::new(TrueKeys))
             .with_query_planner(Arc::new(Planner))
+            .with_table_factory("PARQUET", Arc::new(ParquetFiles))
             .build();
         let ctx = SessionContext::new_with_state(state);
         ctx.register_object_store(lake.storage().url(), lake.storage().object_store());
