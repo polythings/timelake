@@ -5,7 +5,6 @@ tunings = ["tuned", "default"]
 label = "iot-databases"
 runs = 2
 timeout = 300
-live_interval = 15          # fresh readers during ingest: how soon a row can be read
 concurrency = [1, 4, 16]
 concurrency_seconds = 20
 
@@ -26,6 +25,8 @@ target = "local"
 variant = "iot-databases"
 systems = ["reference", "timelake", "iotdb", "cassandra"]
 params = { machines = 50 }
+pace = 1                    # the live day: one 5-minute window per second; the history before it loads unpaced
+live_interval = 15          # fresh readers during the live day: how soon a row can be read
 
 # Late rows, and rows that arrive twice.
 [[run]]
