@@ -748,7 +748,7 @@
     "supersededBy": null,
     "decided": "2027-01-02",
     "confidence": "high",
-    "rawData": "all",
+    "rawData": "some",
     "summary": "The table model. All queries of both workloads can be written in it, and the server answers all of each. The tree model loads a quarter faster here, answers small reads 5 to 16 ms sooner, and takes the same space, but it can't express most of the queries. We say so beside the results. The loader sends the rows of a device beside each other, 10,000 in a request.",
     "specs": [44],
     "issues": [770]

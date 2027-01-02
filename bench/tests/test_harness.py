@@ -588,6 +588,9 @@ def test_tsbs_rows_can_be_late_and_arrive_twice(tmp_path: Path, monkeypatch: pyt
     rows = pa.concat_tables(batches)["tags_id"].to_pylist()
     assert set(rows) == set(range(n)), "every row arrives"
     assert 0.01 < len(rows) / n - 1 < 0.03
+
+    on_time = [data for arrival in TsbsIot("small", twice=2).stream() for name, data in arrival if name == "readings"]
+    assert 0.01 < sum(data.num_rows for data in on_time) / n - 1 < 0.03
     assert 0.12 < late / n < 0.21
 
 
@@ -1138,3 +1141,11 @@ def test_the_config_reaches_worker_processes_unchanged(tmp_path: Path) -> None:
     back = BenchConfig.from_env(config.to_env())
     assert dataclasses.replace(back, proxy=PROBE_PROXY) == config
     assert back.proxy.address == PROBE_PROXY.address
+
+
+def test_the_old_runner_asks_no_query_that_is_for_one_reader() -> None:
+    import run
+
+    names = [name for name, _ in run.load_queries("iot_point", "duckdb")]
+    assert "one-truck-latest" in names
+    assert not [name for name in names if "[" in name]

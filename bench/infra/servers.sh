@@ -78,7 +78,11 @@ listens() { (exec 3<> "/dev/tcp/127.0.0.1/$1") 2> /dev/null; }
 # that does more than this: by default it takes half of the machine's, and the ConfigNode up to 30%.
 iotdb() {
   local home=$bench/.bin/iotdb-$IOTDB to=$DIR/iotdb
-  if [ "$(pids iotdb | wc -l)" -eq 2 ]; then echo "iotdb: running ($IOTDB)"; return; fi
+  if [ "$(pids iotdb | wc -l)" -eq 2 ]; then
+    wait_for iotdb listens 26667
+    echo "iotdb: running ($IOTDB)"
+    return
+  fi
   stop iotdb
   jdk
   fetch "https://archive.apache.org/dist/iotdb/$IOTDB/apache-iotdb-$IOTDB-all-bin.zip" sha512sum $IOTDB_SHA512 "$home"

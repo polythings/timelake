@@ -27,7 +27,7 @@ from timebench.systems import UNKNOWN, Runner, System, database_name, server_sto
 from timebench.targets import Tuning
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Sequence
 
     from iotdb.thrift.rpc.IClientRPCService import Client
 
@@ -81,11 +81,11 @@ class Column:
         return f'"{self.name}" {self.type} {("TAG", "FIELD", "ATTRIBUTE")[self.category]}'
 
 
-def columns_of(schema: pa.Schema, tag: str, *, describes: bool) -> list[Column]:
-    """The columns of a table but its time: strings that describe a device (``describes``) are attributes."""
-    columns = [Column(tag, "STRING", TAG)]
+def columns_of(schema: pa.Schema, tags: Sequence[str], *, describes: bool) -> list[Column]:
+    """The columns of a table but its time, tags first. Those strings that describe a device are attributes."""
+    columns = [Column(tag, "STRING", TAG) for tag in tags]
     for field in schema:
-        if field.name == tag or pa.types.is_timestamp(field.type):
+        if field.name in tags or pa.types.is_timestamp(field.type):
             continue
         if field.type not in SQL_TYPES:
             msg = f"no IoTDB type for {field.type}"
@@ -273,14 +273,14 @@ def check(status: Any) -> None:  # noqa: ANN401 (a generated class without types
     verify_success(status)
 
 
-def by_device(data: pa.Table, tag: str, time_column: str | None) -> tuple[pa.Table, np.ndarray]:
+def by_device(data: pa.Table, tags: Sequence[str], time_column: str | None) -> tuple[pa.Table, np.ndarray]:
     """The rows with those of a device beside each other, by time, and their times in epoch milliseconds.
 
     The server stores them that way: it takes them faster than in the order of their times alone (decision 85).
     """
     if time_column is None:
         return data, np.zeros(data.num_rows, np.int64)
-    data = data.sort_by([(tag, "ascending"), (time_column, "ascending")])
+    data = data.sort_by([(column, "ascending") for column in (*tags, time_column)])
     return data, pc.cast(data[time_column].cast(pa.timestamp("ms", tz="UTC")), pa.int64()).to_numpy()
 
 
@@ -335,9 +335,9 @@ class IoTDB(System):
     @override
     def create(self, spec: TableSpec, schema: pa.Schema) -> None:
         super().create(spec, schema)
-        tag = spec.series_key[0] if spec.series_key else schema.names[0]
-        columns = columns_of(schema, tag, describes=spec.time_column is None)
-        if self.tuned and spec.time_column:
+        tags = spec.series_key or schema.names[:1]
+        columns = columns_of(schema, tags, describes=spec.time_column is None)
+        if self.tuned and spec.time_column and len(tags) == 1:
             columns += [Column(name, "STRING", ATTRIBUTE) for name in self.attributes(columns)]
         self.columns[spec.name] = columns
         at = spec.time_column or "time"
@@ -360,7 +360,7 @@ class IoTDB(System):
             self.devices = pa.Table.from_arrays(texts, names=[c.name for c in columns])
         elif self.devices is not None:
             data, columns = self.describe(table, data, columns)
-        data, times = by_device(data, columns[0].name, spec.time_column)
+        data, times = by_device(data, [c.name for c in columns if c.category == TAG], spec.time_column)
         for rows, part in pieces(data, times):
             self.conn.insert(table, columns, rows, part)
 

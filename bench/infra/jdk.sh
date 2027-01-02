@@ -12,7 +12,7 @@ fetch() { # URL SUM_COMMAND SUM FOLDER: unpacks it there, without its first fold
   echo "$3  $file" | "$2" -c --quiet
   rm -rf "$4.new" && mkdir "$4.new"
   case $1 in
-    *.zip) unzip -q "$file" -d "$4.new" && mv "$4.new"/*/* "$4.new" ;;
+    *.zip) unzip -q "$file" -d "$4.new"; mv "$4.new"/*/* "$4.new" ;;
     *) tar xzf "$file" -C "$4.new" --strip-components=1 ;;
   esac
   mv "$4.new" "$4"

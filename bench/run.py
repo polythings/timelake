@@ -131,7 +131,7 @@ def load_queries(suite: str, engine: str) -> list[tuple[str, str]]:
     if suite == "clickbench":
         datafusion_like = engine in ("datafusion", "polars", *RUST_ENGINES)
         return clickbench_queries("datafusion-partitioned" if datafusion_like else "duckdb-parquet-partitioned")
-    queries = raw_queries(suite)
+    queries = [(name, sql) for name, sql in raw_queries(suite) if " [" not in name]  # timebench has SQL for one reader
     if suite in TSBS_SUITES:
         return [(name, apply_dialect(sql, DIALECTS[engine])) for name, sql in queries]
     return list(queries)

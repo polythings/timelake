@@ -4,14 +4,14 @@ title: The benchmarks use IoTDB's table model
 status: accepted
 decided: 2027-01-02
 confidence: high
-raw-data: all
+raw-data: some
 specs: [44]
 issues: [770]
 ---
 
 # 85. The benchmarks use IoTDB's table model
 
-**Accepted** · decided 2027-01-02 · confidence: high · raw data: in the repository · specs: [44](../0044-timebench.md)
+**Accepted** · decided 2027-01-02 · confidence: high · raw data: partly · specs: [44](../0044-timebench.md)
 
 ## Question
 

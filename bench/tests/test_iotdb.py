@@ -33,7 +33,7 @@ def test_a_request_has_the_bytes_that_iotdbs_client_makes() -> None:
             "quality": pa.array([1, 2, 3, 4], pa.int16()),
         }
     )
-    columns = iotdb.columns_of(rows.schema, "tag", describes=False)
+    columns = iotdb.columns_of(rows.schema, ["tag"], describes=False)
     nulls: list[BitMap | None] = [BitMap(4), BitMap(4), BitMap(4), None]
     for bitmap, row in zip(nulls, (2, 1, 1), strict=False):
         assert bitmap
@@ -134,3 +134,18 @@ def test_a_tuned_table_has_the_attributes_of_its_devices(tuning: Tuning, tmp_pat
         assert first[2].column("limit").to_pylist() == ["1.5", "2", "2"]
     else:
         assert first[1] == again[1]
+
+
+@pytest.mark.parametrize("tuning", [Tuning.DEFAULT, Tuning.TUNED])
+def test_every_column_of_a_series_key_is_a_tag(tuning: Tuning, tmp_path: Path) -> None:
+    place = Place(Target("local"), "tenants", "iotdb", tuning, config=BenchConfig(lakes=tmp_path))
+    system, session = iotdb.IoTDB(place, "tenants"), Session()
+    vars(system)["_conn"] = session
+    at = pa.array([dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)] * 3, pa.timestamp("us", tz="UTC"))
+    rows = pa.table({"time": at, "device": ["y", "x", "x"], "customer": ["a", "b", "a"], "value": [1.0, 2.0, 3.0]})
+    system.create(TableSpec("readings", "time", ("customer", "device")), rows.schema)
+    system.append("readings", rows)
+    assert session.statements[0].endswith(
+        '("time" TIMESTAMP TIME, "customer" STRING TAG, "device" STRING TAG, "value" DOUBLE FIELD)'
+    )
+    assert session.inserts[0][2].column("value").to_pylist() == [3.0, 1.0, 2.0]
