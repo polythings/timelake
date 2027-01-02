@@ -287,3 +287,5 @@ We run the public benchmarks that fit a time-series lake, so results compare wit
   that arrive twice (`twice=2`), as the industrial workload has, and `timebench reads` can read a day and 30 days of one series.
 - 2027-01-02: Apache Cassandra, in the layout of IoT platforms and in one for readings (#771). The client does what CQL
   can't, in the query's time.
+- 2027-01-02: [results of both beside Timelake](../bench/results/experiments/2027-01-02/iot-databases/README.md), on one node. Both load
+  late rows faster than Timelake (#66). A number that isn't finite is `null` in a run's file.
