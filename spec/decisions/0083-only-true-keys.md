@@ -4,14 +4,14 @@ title: Only keys that are true reach the rules that rely on them
 status: accepted
 decided: 2027-01-02
 confidence: high
-raw-data: none
+raw-data: some
 specs: [23]
 issues: [747, 793, 764, 794, 796]
 ---
 
 # 83. Only keys that are true reach the rules that rely on them
 
-**Accepted** · decided 2027-01-02 · confidence: high · raw data: none · specs: [23](../0023-filter-pushdown.md)
+**Accepted** · decided 2027-01-02 · confidence: high · raw data: partly · specs: [23](../0023-filter-pushdown.md)
 
 ## Question
 
@@ -42,9 +42,22 @@ and other columns or take a list apart with `unnest`, and put `DISTINCT`, groupi
 | Queries of record 70 (second set), with the corrected keys | 19,995 | 0 |
 
 Both that are left sort by a column that `WHERE` leaves one value of, on the side that an outer join fills with NULL (#764). Of each 20,000, 11 or 12
-never ended, with and without the change (#796). Times are still to be measured.
+never ended, with and without the change (#796).
 
-**Raw results:** None in the repository.
+Times on a c8gd.2xlarge (8 Arm cores), 5 million readings of 1,000 machines on local disk, medians of four rounds, in ms:
+
+| | Planning, main | Planning, corrected | Query, main | Query, corrected |
+|---|---:|---:|---:|---:|
+| One machine's rows | 0.97 | 1.03 | 4.2 | 4.6 |
+| A join of 12 tables | 5.87 | 6.18 | 8.3 | 8.9 |
+| Three tables joined and grouped | 2.45 | 2.73 | 38.5 | 37.7 |
+| A grouping joined and grouped by its key and another column | 2.23 | 2.45 | 49.0 | 49.4 |
+| `DISTINCT` of it (10,000 rows with main, 1,000 are right) | 1.95 | 2.40 | 38.0 | 38.3 |
+
+Of 17 queries, only the last one has another plan. Planning takes 0.06 to 0.44 ms longer.
+
+**Raw results, except for the random queries:**
+[bench/results/experiments/2027-01-02/true-keys](../../bench/results/experiments/2027-01-02/true-keys/README.md).
 
 **To repeat it:** `test_joins.py` with a higher `GROUPED`. It waits for ever at a query of #796, so set `timelake.query_timeout` for it.
 
