@@ -739,5 +739,18 @@
     "summary": "A scan for some values of the series key finds their rows first, and decodes only these rows of the other columns (setting `series-row-lookup`, on by default). It does so if 1,000,000 rows of a file are left after its pages are pruned by series and time, or 50,000 in a file of up to 2 MiB behind the block cache. With 2 to 4 cores, a chart of 100 to 1,000 series from merged files takes about half the time when repeated, and 30 to 37% less the first time. Queries of a few series stay as they were. A rollup in hundreds of small files gains less, and is best merged by maintenance.",
     "specs": [24, 27],
     "issues": []
+  },
+  {
+    "number": 85,
+    "slug": "0085-iotdb-table-model",
+    "title": "The benchmarks use IoTDB's table model",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2027-01-02",
+    "confidence": "high",
+    "rawData": "some",
+    "summary": "The table model. All queries of both workloads can be written in it, and the server answers all of each. The tree model loads a quarter faster here, answers small reads 5 to 16 ms sooner, and takes the same space, but it can't express most of the queries. We say so beside the results. The loader sends the rows of a device beside each other, 10,000 in a request.",
+    "specs": [44],
+    "issues": [770]
   }
 ]

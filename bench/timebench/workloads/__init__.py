@@ -55,6 +55,19 @@ class Query:
         return apply_dialect(tuned or self.variants.get(reader, self.sql), DIALECTS[reader], now)
 
 
+def suite_queries(suite: str) -> list[Query]:
+    """The queries of a suite, each with the versions that readers have of it."""
+    plain: dict[str, str] = {}
+    variants: dict[str, dict[str, str]] = {}
+    for name, sql in raw_queries(suite):
+        query, _, reader = name.partition(" ")
+        if reader:  # `-- name: foo [clickhouse]`, or `[timelake tuned]` for tuned runs only
+            variants.setdefault(query, {})[reader.strip("[]")] = sql
+        else:
+            plain[query] = sql
+    return [Query(suite, name, sql, variants.get(name, {})) for name, sql in plain.items()]
+
+
 Batch = tuple[str, "pa.Table"]
 """Rows of one table, committed together."""
 
@@ -152,18 +165,7 @@ class Workload(ABC):
 
     def queries(self) -> list[Query]:
         """All queries of the workload's suites."""
-        out: list[Query] = []
-        for suite in self.suites:
-            plain: dict[str, str] = {}
-            variants: dict[str, dict[str, str]] = {}
-            for name, sql in raw_queries(suite):
-                query, _, reader = name.partition(" ")
-                if reader:  # `-- name: foo [clickhouse]`, or `[timelake tuned]` for tuned runs only
-                    variants.setdefault(query, {})[reader.strip("[]")] = sql
-                else:
-                    plain[query] = sql
-            out += [Query(suite, n, sql, variants.get(n, {})) for n, sql in plain.items()]
-        return out
+        return [query for suite in self.suites for query in suite_queries(suite)]
 
     def tuning_statements(self, system: str) -> list[str]:
         """What a tuned run of ``system`` runs after creating the tables: its precomputation (D23).
