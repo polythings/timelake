@@ -16,6 +16,7 @@ use datafusion::common::{JoinType, NullEquality};
 use datafusion::datasource::DefaultTableSource;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::memory::MemorySourceConfig;
+use datafusion::datasource::physical_plan::parquet::ParquetAccessPlan;
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, FileSource, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::table_schema::TableSchema;
@@ -34,6 +35,7 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::union::UnionExec;
 use futures::{StreamExt, TryStreamExt};
+use object_store::path::Path;
 use parquet::arrow::RowNumber;
 use parquet::file::metadata::ParquetMetaData;
 use timelake_format::rows::ASCENDING;
@@ -44,6 +46,7 @@ use super::dedup::{
     series_values, time_span,
 };
 use super::in_list::{InList, SplitInLists, access_plan, in_lists};
+use super::limits::has_memory_limit;
 use super::nested::with_nested_casts;
 use super::newest::{Newest, NewestFirstExec};
 use super::query_stats::PlanCounters;
@@ -51,7 +54,9 @@ use super::rewrite::is_upper_bound;
 use super::scan_files::ScanFiles;
 use super::series_order::Order;
 use super::series_rows::SeriesRows;
-use super::settings::{FILTER_PUSHDOWN, IN_LIST_PRUNING, READ_DEDUP, READ_DEDUP_STRATEGY, SERIES_ROW_LOOKUP};
+use super::settings::{
+    FILTER_PUSHDOWN, IN_LIST_PRUNING, READ_DEDUP, READ_DEDUP_IN_PARTS, READ_DEDUP_STRATEGY, SERIES_ROW_LOOKUP,
+};
 use super::stats::{can_match, file_statistics};
 use crate::error::Error;
 use crate::storage::Storage;
@@ -595,6 +600,14 @@ impl<'a> Scan<'a> {
         IN_LIST_PRUNING.of(self.state.config().options(), self.table.contract())
     }
 
+    /// Whether several partitions read the row groups of a large file that is merged with others (setting
+    /// `read-dedup-in-parts`). `auto`: not under a memory limit, where a query that fits could fail with the parts, which
+    /// hold more at a time.
+    fn reads_in_parts(&self) -> bool {
+        let options = self.state.config().options();
+        READ_DEDUP_IN_PARTS.of(options, self.table.contract()).is_on(|| !has_memory_limit(options))
+    }
+
     /// The columns of the series key, if the scan looks up the rows of the series (setting `series-row-lookup`).
     fn looked_up(&self) -> &[String] {
         let contract = self.table.contract();
@@ -854,6 +867,38 @@ fn rank_ordering(schema: &SchemaRef, order: &[String]) -> DfResult<LexOrdering> 
     key_ordering(schema, &ranked)?.ok_or_else(|| DataFusionError::Internal("dedup scan without a key".into()))
 }
 
+/// `files`, those with several row groups to read in parts of some of them, so that these are read at the same time, and not
+/// one after the other. All files together have at most about `partitions` more parts than files. `footer` has those read.
+fn in_parts(
+    files: Vec<PartitionedFile>,
+    partitions: usize,
+    footer: impl Fn(&Path) -> Option<Arc<ParquetMetaData>>,
+) -> Vec<PartitionedFile> {
+    // Where the first page of each row group begins that is read, by which a scan of a range picks its own.
+    let begins = |file: &PartitionedFile| -> Vec<i64> {
+        let Some(footer) = footer(&file.object_meta.location) else { return vec![] };
+        let plan = file.extensions.get::<ParquetAccessPlan>();
+        let read = |i: &usize| plan.is_none_or(|plan| plan.inner()[*i].should_scan());
+        let groups = (0..footer.num_row_groups()).filter(read);
+        groups.map(|i| footer.row_group(i).column(0).byte_range().0).filter_map(|at| i64::try_from(at).ok()).collect()
+    };
+    let begins: Vec<Vec<i64>> = files.iter().map(begins).collect();
+    let several = begins.iter().map(Vec::len).filter(|&n| n > 1).sum::<usize>();
+    let each = several.div_ceil(partitions.max(1)).max(1);
+    let parts = files.into_iter().zip(begins).flat_map(|(file, begins)| {
+        let size = i64::try_from(file.object_meta.size).unwrap_or(i64::MAX);
+        let mut cuts: Vec<i64> = begins.iter().copied().step_by(each).skip(1).collect();
+        // A file whose row groups aren't in order, as no writer known has them, stays whole.
+        if cuts.is_empty() || !begins.is_sorted() {
+            return vec![file];
+        }
+        cuts.insert(0, 0);
+        cuts.push(size);
+        cuts.windows(2).map(|cut| file.clone().with_range(cut[0], cut[1])).collect()
+    });
+    parts.collect()
+}
+
 /// The column with a row's number in its file, which the Parquet reader counts.
 const ROW: &str = "__timelake_row";
 
@@ -864,6 +909,8 @@ struct Ranked {
     rows: u64,
     /// Whether every file is in the order of the key.
     sorted: bool,
+    /// Whether each file has at most one row of each key.
+    once: bool,
 }
 
 impl Ranked {
@@ -874,6 +921,7 @@ impl Ranked {
             (a.sequence_number, a.data_file.file_path()).cmp(&(b.sequence_number, b.data_file.file_path()))
         });
         let sorted = files.iter().all(|f| scan.in_key_order(f));
+        let once = files.iter().all(|f| scan.says(f, Contract::in_key_order_once));
         let (mut groups, mut rows) = (vec![], 0u64);
         for (rank, f) in files.iter().enumerate() {
             rows += f.data_file.record_count();
@@ -881,7 +929,7 @@ impl Ranked {
             let pf = scanned(storage, f)?.with_partition_values(vec![ScalarValue::UInt32(Some(rank))]);
             groups.push(FileGroup::new(vec![pf]));
         }
-        Ok(Self { groups, rows, sorted })
+        Ok(Self { groups, rows, sorted, once })
     }
 
     /// A Parquet scan of the files reading `read` (table column indices, then the [`RANK`], then the [`ROW`]), whose rows
@@ -921,10 +969,13 @@ impl Ranked {
         let mut stats = Statistics::new_unknown(&with_rank);
         stats.num_rows = Precision::Inexact(usize::try_from(self.rows).unwrap_or(usize::MAX));
         let lists = scan.in_lists(filters);
-        let groups = self
-            .groups
-            .iter()
-            .map(|g| FileGroup::new(g.iter().map(|pf| scan.with_access_plan(&schema, &lists, pf.clone())).collect()));
+        let files = self.groups.iter().flat_map(FileGroup::iter);
+        let mut files: Vec<_> = files.map(|pf| scan.with_access_plan(&schema, &lists, pf.clone())).collect();
+        // Rows with the same key would have to stay in the file's order, which a merge doesn't promise.
+        if ordered && self.once && scan.reads_in_parts() {
+            files = in_parts(files, state.config().target_partitions(), |path| scan.opened.footer(path));
+        }
+        let groups = files.into_iter().map(|file| FileGroup::new(vec![file]));
         // The filters remove rows, not only prune row groups: merging fewer rows saves more than
         // filtering them costs (a join's runtime filters on the key included). It's also required:
         // DataFusion takes a column a predicate fixes (`device = 4`) as constant and leaves it out
@@ -1030,7 +1081,8 @@ mod tests {
     use datafusion::prelude::SessionConfig;
     use timelake_format::rows::sort_and_split;
 
-    use crate::testing::{T0, append_unsorted, batch, faulty_lake, opts, schema};
+    use crate::testing::{T0, answer, append_unsorted, batch, faulty_lake, no_maintenance, opts, schema};
+    use crate::{Session, property};
 
     fn values(out: &[RecordBatch]) -> Vec<f64> {
         out.iter().flat_map(|b| b.column(0).as_primitive::<Float64Type>().values().to_vec()).collect()
@@ -1054,5 +1106,65 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(values(&out), [1.0, 2.0, 3.0]);
+    }
+
+    /// A file of many row groups, merged with files that have later and repeated rows, gives the same rows read in parts.
+    #[tokio::test]
+    async fn a_large_file_is_merged_in_parts() {
+        let (lake, _store) = faulty_lake();
+        let mut o = opts();
+        o.properties.insert(property::ROW_GROUP_ROWS.into(), "100".into());
+        let t = lake.create_table("iot.r", &schema(), o).await.unwrap();
+        let rows = |step: usize, value: f64| -> Vec<(i64, i32, f64)> {
+            let all = (0..10).flat_map(|device| (0..90).map(move |i| (T0 + i, device, value)));
+            all.step_by(step).collect()
+        };
+        let t = t.append(&[batch(&rows(1, 1.0))], no_maintenance()).await.unwrap().0;
+        let t = t.append(&[batch(&rows(7, 2.0))], no_maintenance()).await.unwrap().0;
+        t.append(&[batch(&rows(13, 3.0))], no_maintenance()).await.unwrap();
+        let long = [2, 7].into_iter().chain(100..125).map(|device| device.to_string()).collect::<Vec<_>>().join(", ");
+        for (partitions, strategy) in [1, 3, 16].into_iter().flat_map(|n| [(n, "merge"), (n, "keys-first")]) {
+            let config = Session::config().with_target_partitions(partitions);
+            let s = Session::with_config(lake.clone(), config);
+            s.sql(&format!("SET timelake.read_dedup_strategy = '{strategy}'")).await.unwrap();
+            // DataFusion would split them as well, if they are fewer than the partitions.
+            s.sql("SET datafusion.optimizer.repartition_file_scans = false").await.unwrap();
+            // The files have 9, 2, and 1 row groups. Of those with devices 2 and 7, the first has 4: 2 and 3, and 7 and 8,
+            // each pair with the border in the rows of a device. Lists leave out the others before files are cut.
+            for (sql, row_groups) in [
+                ("SELECT device, time, value FROM iot.r ORDER BY device, time", 12),
+                ("SELECT device, time, value FROM iot.r WHERE device IN (2, 7) ORDER BY device, time", 7),
+                (&format!("SELECT device, time, value FROM iot.r WHERE device IN ({long}) ORDER BY device, time"), 7),
+                (
+                    "SELECT device, count(*) AS n, sum(value) AS v FROM iot.r WHERE value > 1 GROUP BY device \
+                     ORDER BY device",
+                    12,
+                ),
+            ] {
+                s.sql("SET timelake.read_dedup_in_parts = false").await.unwrap();
+                let (whole, plan) = (answer(&s, sql).await.unwrap(), scans(&s, sql).await);
+                for (setting, limit, in_parts) in
+                    [("auto", 0, true), ("true", 0, true), ("auto", 1 << 30, false), ("true", 1 << 30, true)]
+                {
+                    s.sql(&format!("SET timelake.read_dedup_in_parts = {setting}")).await.unwrap();
+                    s.sql(&format!("SET timelake.memory_limit = '{limit}'")).await.unwrap();
+                    let context = format!("{strategy}, {setting}, limit {limit}, {partitions} partitions: {sql}");
+                    assert_eq!(answer(&s, sql).await.unwrap(), whole, "{context}");
+                    let now = scans(&s, sql).await;
+                    assert_eq!(now != plan, in_parts && partitions > 1, "{context}");
+                    if in_parts && partitions == 16 {
+                        let parts = format!("file_groups={{{row_groups} groups");
+                        assert!(now.iter().any(|scan| scan.contains(&parts)), "{context}: {now:?}");
+                    }
+                }
+                s.sql("SET timelake.memory_limit = '0'").await.unwrap();
+            }
+        }
+    }
+
+    /// The lines of the plan that say what its scans read.
+    async fn scans(s: &Session, sql: &str) -> Vec<String> {
+        let plan = answer(s, &format!("EXPLAIN {sql}")).await.unwrap();
+        plan.lines().filter(|line| line.contains("file_groups")).map(str::to_string).collect()
     }
 }

@@ -1,0 +1,16 @@
+uv run --no-sync python - <<'PY'
+import os,subprocess,sys
+sys.argv=["x","run","LAKE","a=b"]
+src=open("bench/results/experiments/2027-01-02/series/series.py.txt").read().split("\ndef measure")[0]
+exec(src)
+for c in (2,8):
+  for q in ("rows, last 24 h, 1000","each, last 24 h, all"):
+    for on in ("false","true"):
+      peaks=[]
+      for _ in range(3):
+        p=subprocess.Popen(["taskset","-c",f"0-{c-1}","AFTER","--warehouse",a.lake,"sql","--set","read_dedup_in_parts="+on,"--bench-runs","1",queries("l")[q]],stdout=subprocess.DEVNULL)
+        _,status,used=os.wait4(p.pid,0)
+        assert status==0,q
+        peaks.append(used.ru_maxrss//1024)
+      print(c,q,"parts="+on,"peak MiB",sorted(peaks),flush=True)
+PY

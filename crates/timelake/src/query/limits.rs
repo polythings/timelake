@@ -76,6 +76,11 @@ fn io_causes(e: &DataFusionError) -> impl Iterator<Item = &io::Error> {
     std::iter::successors(Some(e as &dyn std::error::Error), |e| e.source()).filter_map(|e| e.downcast_ref())
 }
 
+/// Whether the session has a memory limit.
+pub(super) fn has_memory_limit(options: &ConfigOptions) -> bool {
+    MemoryLimit::of(options).is_some()
+}
+
 impl MemoryLimit {
     fn of(options: &ConfigOptions) -> Option<Self> {
         let bytes = session::<u64>(options, property::MEMORY_LIMIT).filter(|&b| b > 0)?;
