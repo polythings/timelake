@@ -1,0 +1,34 @@
+{"kind": "run", "started": "2027-01-02T12:22:20+00:00", "workload": "iiot", "scale": "small", "params": {"days": 30, "tags": 500, "seed": 20261015}, "target": "local", "tuning": "tuned", "state": "maintained", "tables": {"timelake": {"run": "20270102T084523Z-iiot-small-local-iot-databases", "state": "maintained", "tables": {"readings": {"files": 30, "rows": 185477969, "bytes": 353211099}, "readings_1h": {"files": 1, "rows": 359775, "bytes": 12681806}, "tags": {"files": 1, "rows": 500, "bytes": 6408}}}, "iotdb": {"run": "20270102T084523Z-iiot-small-local-iot-databases", "state": "maintained", "tables": null}}, "commit": "0aabb933d6a1fe3aadf0a4ee3d3a0abf3a2b7ab4", "dirty": false, "machine": "c8gd.2xlarge", "versions": {"timelake": "0.7.0", "duckdb": "2.0.1", "apache-iotdb": "2.0.12", "iotdb": "2.0.12"}, "mix": {"latest": 30.0, "alarms": 5.0, "latest-all": 5.0, "hour": 30.0, "range": 10.0, "day": 10.0, "days": 10.0}, "zipf": 1.1, "seed": 1, "clock": 2, "builds": {"package": {"sha256": "ddbf9fc18bc7"}, "cli": {"sha256": "46727e23e2f3"}}}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "kept", "read": "all", "reads": 400, "p50_ms": 2.96, "p90_ms": 11.37, "p99_ms": 66.63, "max_ms": 111.08}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "kept", "read": "alarms", "reads": 20, "p50_ms": 26.87, "p90_ms": 29.08, "p99_ms": 33.05, "max_ms": 33.57}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "kept", "read": "day", "reads": 47, "p50_ms": 3.1, "p90_ms": 4.55, "p99_ms": 5.58, "max_ms": 5.67}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "kept", "read": "days", "reads": 41, "p50_ms": 10.75, "p90_ms": 66.3, "p99_ms": 77.36, "max_ms": 81.62}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "kept", "read": "hour", "reads": 106, "p50_ms": 3.04, "p90_ms": 3.44, "p99_ms": 4.24, "max_ms": 4.26}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "kept", "read": "latest", "reads": 112, "p50_ms": 1.0, "p90_ms": 1.23, "p99_ms": 1.45, "max_ms": 1.66}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "kept", "read": "latest-all", "reads": 30, "p50_ms": 0.94, "p90_ms": 1.13, "p99_ms": 1.72, "max_ms": 1.93}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "kept", "read": "range", "reads": 44, "p50_ms": 10.29, "p90_ms": 11.08, "p99_ms": 68.22, "max_ms": 111.08}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "fresh", "read": "all", "reads": 20, "p50_ms": 10.34, "p90_ms": 22.67, "p99_ms": 73.78, "max_ms": 82.47}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "fresh", "read": "alarms", "reads": 1, "p50_ms": 36.72, "p90_ms": 36.72, "p99_ms": 36.72, "max_ms": 36.72}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "fresh", "read": "day", "reads": 3, "p50_ms": 10.47, "p90_ms": 10.54, "p99_ms": 10.56, "max_ms": 10.56}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "fresh", "read": "days", "reads": 2, "p50_ms": 51.79, "p90_ms": 76.34, "p99_ms": 81.86, "max_ms": 82.47}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "fresh", "read": "hour", "reads": 7, "p50_ms": 10.37, "p90_ms": 10.61, "p99_ms": 10.73, "max_ms": 10.75}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "fresh", "read": "latest", "reads": 5, "p50_ms": 7.71, "p90_ms": 7.73, "p99_ms": 7.73, "max_ms": 7.73}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "fresh", "read": "latest-all", "reads": 1, "p50_ms": 7.52, "p90_ms": 7.52, "p99_ms": 7.52, "max_ms": 7.52}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "fresh", "read": "range", "reads": 1, "p50_ms": 20.21, "p90_ms": 20.21, "p99_ms": 20.21, "max_ms": 20.21}
+{"kind": "reads", "system": "iotdb", "reader": "iotdb", "process": "kept", "read": "all", "reads": 400, "p50_ms": 4.63, "p90_ms": 10.01, "p99_ms": 160.24, "max_ms": 172.78}
+{"kind": "reads", "system": "iotdb", "reader": "iotdb", "process": "kept", "read": "alarms", "reads": 20, "p50_ms": 4.72, "p90_ms": 6.7, "p99_ms": 7.7, "max_ms": 7.83}
+{"kind": "reads", "system": "iotdb", "reader": "iotdb", "process": "kept", "read": "day", "reads": 47, "p50_ms": 4.28, "p90_ms": 8.04, "p99_ms": 11.06, "max_ms": 11.97}
+{"kind": "reads", "system": "iotdb", "reader": "iotdb", "process": "kept", "read": "days", "reads": 41, "p50_ms": 7.8, "p90_ms": 160.23, "p99_ms": 171.07, "max_ms": 172.78}
+{"kind": "reads", "system": "iotdb", "reader": "iotdb", "process": "kept", "read": "hour", "reads": 106, "p50_ms": 4.16, "p90_ms": 5.84, "p99_ms": 6.99, "max_ms": 8.39}
+{"kind": "reads", "system": "iotdb", "reader": "iotdb", "process": "kept", "read": "latest", "reads": 112, "p50_ms": 3.91, "p90_ms": 5.1, "p99_ms": 5.9, "max_ms": 6.07}
+{"kind": "reads", "system": "iotdb", "reader": "iotdb", "process": "kept", "read": "latest-all", "reads": 30, "p50_ms": 8.17, "p90_ms": 8.94, "p99_ms": 9.28, "max_ms": 9.35}
+{"kind": "reads", "system": "iotdb", "reader": "iotdb", "process": "kept", "read": "range", "reads": 44, "p50_ms": 10.26, "p90_ms": 24.9, "p99_ms": 97.84, "max_ms": 97.85}
+{"kind": "reads", "system": "iotdb", "reader": "iotdb", "process": "fresh", "read": "all", "reads": 20, "p50_ms": 6.11, "p90_ms": 11.44, "p99_ms": 152.25, "max_ms": 183.25}
+{"kind": "reads", "system": "iotdb", "reader": "iotdb", "process": "fresh", "read": "alarms", "reads": 1, "p50_ms": 6.54, "p90_ms": 6.54, "p99_ms": 6.54, "max_ms": 6.54}
+{"kind": "reads", "system": "iotdb", "reader": "iotdb", "process": "fresh", "read": "day", "reads": 3, "p50_ms": 6.03, "p90_ms": 6.78, "p99_ms": 6.94, "max_ms": 6.96}
+{"kind": "reads", "system": "iotdb", "reader": "iotdb", "process": "fresh", "read": "days", "reads": 2, "p50_ms": 96.35, "p90_ms": 165.87, "p99_ms": 181.51, "max_ms": 183.25}
+{"kind": "reads", "system": "iotdb", "reader": "iotdb", "process": "fresh", "read": "hour", "reads": 7, "p50_ms": 6.15, "p90_ms": 6.36, "p99_ms": 6.42, "max_ms": 6.43}
+{"kind": "reads", "system": "iotdb", "reader": "iotdb", "process": "fresh", "read": "latest", "reads": 5, "p50_ms": 5.71, "p90_ms": 5.76, "p99_ms": 5.77, "max_ms": 5.77}
+{"kind": "reads", "system": "iotdb", "reader": "iotdb", "process": "fresh", "read": "latest-all", "reads": 1, "p50_ms": 10.48, "p90_ms": 10.48, "p99_ms": 10.48, "max_ms": 10.48}
+{"kind": "reads", "system": "iotdb", "reader": "iotdb", "process": "fresh", "read": "range", "reads": 1, "p50_ms": 20.1, "p90_ms": 20.1, "p99_ms": 20.1, "max_ms": 20.1}
+{"kind": "end", "differing": []}

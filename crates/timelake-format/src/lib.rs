@@ -214,6 +214,13 @@ pub mod property {
     /// On a rollup: the run of `CREATE` or `REFRESH MATERIALIZED ROLLUP` that computes it for the first time. Others
     /// leave that to it until it hasn't committed for [`ROLLUP_CREATE_TIMEOUT`].
     pub const ROLLUP_CREATING: &str = "timelake.rollup-creating";
+    /// On a rollup: when a refresh of it last began a long step, or failed (ms since the epoch).
+    pub const ROLLUP_TRIED_AT: &str = "timelake.rollup-tried-at";
+    /// On a rollup: how many refreshes in a row did that, without buckets in between. After two, other rollups come first.
+    pub const ROLLUP_TRIES: &str = "timelake.rollup-tries";
+    /// On a rollup: what it reflected then, and how far its refresh had come. Once its snapshot says something else, a refresh
+    /// has written buckets, and the two above mean nothing.
+    pub const ROLLUP_TRIED_WITH: &str = "timelake.rollup-tried-with";
     /// On a rollup: the UUID of its raw table, which another table with the same name hasn't.
     pub const ROLLUP_SOURCE_UUID: &str = "timelake.rollup-source-uuid";
     /// On a rollup: inline maintenance of the raw table refreshes the rollup once its last refresh

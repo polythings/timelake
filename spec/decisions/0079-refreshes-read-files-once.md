@@ -135,6 +135,7 @@ So a refresh without a limit of time or values reads each part of a file about o
   queries are cut by time as before, and read a file as often as before.
 - **The narrowest rollup first, with a limit of time, isn't built.** With runs of 5 s, it read 3% less at first and 18%
   less after a day of appends, and with runs of 20 s no less. But the widest rollups would wait until all others are done.
+  Since then, [decision 89](0089-narrower-rollups-first.md) puts the narrower ones first, and keeps time for the others.
 
 **What got worse:** without a memory limit, the peak is up to 32% higher, since a query now reads more rows at a time
 where many of them share a bucket. With the limit, it is up to 42% higher in the small refreshes, 1.0 GB to 1.4 GB, and
