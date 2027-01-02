@@ -15,7 +15,10 @@
 //!
 //! So [`ForgetPadded`] puts a [`PaddedExec`] below such a step, which hands the rows on and says less about them. Where
 //! NULL is put in, only that columns are equal to each other, since they are NULL together, and for grouping sets nothing.
-//! For the side whose order a join doesn't keep, all but the order. It is only there if the input has something to forget.
+//! For the side whose order a hash join doesn't keep, all but the order. It is only there if the input has something to forget.
+//!
+//! Above a sort-merge join there is one, too, which says nothing about its order. DataFusion would otherwise put a sort by
+//! columns of both sides below the join, after this rule, and the join would say again that it keeps it.
 //!
 //! DataFusion 56 has NULL right, and its main branch, for 57, the orders
 //! ([apache/datafusion#25053](https://github.com/apache/datafusion/pull/25053)). The test `datafusion_needs_this` fails at
@@ -102,10 +105,22 @@ impl PhysicalOptimizerRule for ForgetPadded {
                     _ => Arc::clone(child),
                 })
                 .collect();
-            Ok(if any { Transformed::yes(node.replace_children(children, changed)?) } else { Transformed::no(node) })
+            let node =
+                if any { Transformed::yes(node.replace_children(children, changed)?) } else { Transformed::no(node) };
+            Ok(if says_both_orders(node.data.as_ref()) {
+                Transformed::yes(Arc::new(PaddedExec::new(node.data, Left::AllButOrder)))
+            } else {
+                node
+            })
         })
         .data()
     }
+}
+
+/// Whether `node` is a sort-merge join that says it is sorted by one side and then by the other, if both are.
+fn says_both_orders(node: &dyn ExecutionPlan) -> bool {
+    node.downcast_ref::<SortMergeJoinExec>()
+        .is_some_and(|join| matches!(join.join_type(), JoinType::Inner | JoinType::Left | JoinType::Right))
 }
 
 /// For each input of `node` about which not all stays true, what is left to say about it. Empty if there is none.
@@ -123,13 +138,11 @@ fn padded(node: &dyn ExecutionPlan) -> Vec<Option<Left>> {
         return vec![];
     };
     let padded = Some(Left::OrderAndEqualColumns);
-    let (hash, merge) = (node.is::<HashJoinExec>(), node.is::<SortMergeJoinExec>());
+    let hash = node.is::<HashJoinExec>();
     match join {
-        // A hash join keeps the order of its second input, and a merge join that of its first.
+        // A hash join keeps the order of its second input.
         JoinType::Inner if hash => vec![Some(Left::AllButOrder), None],
-        JoinType::Inner if merge => vec![None, Some(Left::AllButOrder)],
-        JoinType::Right if hash || merge => vec![Some(Left::EqualColumns), None],
-        JoinType::Left if merge => vec![None, Some(Left::EqualColumns)],
+        JoinType::Right if hash => vec![Some(Left::EqualColumns), None],
         JoinType::Left => vec![None, padded],
         JoinType::Right => vec![padded, None],
         JoinType::Full => vec![padded, padded],
