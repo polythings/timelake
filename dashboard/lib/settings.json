@@ -267,13 +267,13 @@
     "default": {
       "value": "256"
     },
-    "description": "How many temporary files (`spill-to-disk`) a query reads at the same time, about, all its partitions together. With more files than that, it merges some of them into larger ones first, which writes their rows once more. Files that aren't being read or written are closed. 0 is no limit: then a query can fail where a process may have few open files.",
+    "description": "How many temporary files (`spill-to-disk`) a query merges at the same time, about, all its partitions together. Each needs a buffer. With more files than that, it merges some of them into larger ones first, which writes their rows once more. 0 is no limit: then a large sort can run out of memory. Files are only open while a block of them is written or read, whatever this is set to.",
     "kind": "count",
     "levels": ["session"],
-    "name": "max-open-spill-files",
-    "property": "timelake.max-open-spill-files",
+    "name": "max-merged-spill-files",
+    "property": "timelake.max-merged-spill-files",
     "since": "0.8.0",
-    "sql": "timelake.max_open_spill_files"
+    "sql": "timelake.max_merged_spill_files"
   },
   {
     "default": {

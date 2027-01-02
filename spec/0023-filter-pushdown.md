@@ -34,6 +34,13 @@ for local files only.
 - **Filters that joins give to scans** (#731) go by a column's name in DataFusion 55, which can be another column's further down. Those on a name that
   leads to more than one column stop there, and the scan reads those rows (`query/same_names.rs`,
   [decision 70](decisions/0070-rules-around-join-faults.md)).
+- **Keys of a grouping or a join** (#747, #793): after some groupings and after `unnest`, DataFusion 55 takes a column for a key that is in
+  several rows, and rules that rely on it drop rows or steps. `query/true_keys.rs` corrects the keys in `FROM`, at the
+  end of the analyzer, and before each of the four optimizer rules that rely on them
+  ([decision 83](decisions/0083-only-true-keys.md)).
+- **Columns with one value only** (#764, #795): DataFusion 55 still takes them for constants after an outer join or grouping sets have
+  put NULL beside that value, and leaves out sorts by them. `query/null_padding.rs` puts a step below such a join or
+  grouping that hands the rows on without that claim ([decision 83](decisions/0083-only-true-keys.md)).
 - **Measured** (2026-10-17, [`bench/results/PERFORMANCE.md`](../bench/results/PERFORMANCE.md), P8): TSBS geomeans 4–5%
   faster on local disk, selective group-bys up to 40%; first queries 12–17% slower at 20 ms per request. The Phase 0
   baseline found the same direction in plain DataFusion: 1.2–1.6× slower on object storage (extra range requests),

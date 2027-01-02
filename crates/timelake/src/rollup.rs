@@ -1624,7 +1624,7 @@ impl<'a> Work<'a> {
             }
             Err(e) => e,
         };
-        let (Error::LimitExceeded(_), Some(memory)) = (&e, self.memory) else { return Err(e) };
+        let (Error::LimitExceeded(cause), Some(memory)) = (&e, self.memory) else { return Err(e) };
         // Buckets that take more than was estimated, or many threads that each need some.
         let half = part.long().map_or(0, |long| long / self.def.width / 2);
         if half > 0 {
@@ -1635,8 +1635,9 @@ impl<'a> Work<'a> {
             }
         }
         Err(Error::LimitExceeded(format!(
-            "the smallest query of the refresh, one bucket, needs more memory than the {memory} bytes it may take. Raise \
-             the storage option {REFRESH_MEMORY_BYTES_OPTION}, or timelake.memory_limit for REFRESH"
+            "the smallest query of the refresh, one bucket, needs more memory than the {memory} bytes it may take, or more \
+             disk for what doesn't fit. Raise the storage option {REFRESH_MEMORY_BYTES_OPTION}, or timelake.memory_limit \
+             for REFRESH ({cause})"
         )))
     }
 

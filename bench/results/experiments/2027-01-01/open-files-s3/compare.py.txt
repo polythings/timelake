@@ -1,0 +1,24 @@
+"""Time, peak memory, and open files of queries under a memory limit, one build or variant after the other. Linux only.
+ROUNDS=8 LAKE=LAKE python compare.py.txt FOLDER NAME=BUILD[,VARIABLE=VALUE...] ...
+LAKE has iot.r from `SERIES=200000 python fds.py.txt FOLDER BUILD overlap:200`. Prints a line of JSON for each run."""
+import contextlib, io, json, os, runpy, sys
+from pathlib import Path
+
+folder, builds = sys.argv[1], dict(a.split("=", 1) for a in sys.argv[2:])
+sys.argv = ["fds", folder, ""]
+fds = runpy.run_path(str(Path(__file__).with_name("fds.py.txt")))
+NUMBERS = "FROM generate_series(1, 100000000)"
+SORT = f"SELECT count(*) AS n, max(r) AS of FROM (SELECT v, row_number() OVER (ORDER BY v) AS r FROM (SELECT (value * 7919) % 200000033 AS v {NUMBERS})) WHERE v >= 0"
+GROUPS = f"SELECT count(*) AS n, sum(n) AS of FROM (SELECT value % 75000000 AS g, count(*) AS n {NUMBERS} GROUP BY g)"
+CASES = [("scan", fds["BY_DAY"], 1000), ("scan", fds["BY_DAY"], 5000), ("sort", SORT, 200), ("groups", GROUPS, 200)]
+for round in range(int(os.environ.get("ROUNDS", "8"))):
+    for name, build in builds.items():
+        build, *variables = build.split(",")
+        fds["run"].__globals__["build"] = build
+        for case, query, limit in CASES:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                status, text = fds["run"]("sql", "--set", f"memory-limit={limit}000000", query, env=dict(v.split("=") for v in variables))
+            got = json.loads(next(line for line in out.getvalue().splitlines() if line.startswith("{")))
+            kept = {k: got[k] for k in ("s", "cpu s", "MB", "most", "left behind")}
+            print(json.dumps({"case": case, "limit MB": limit, "build": name, **kept, **({"failed": text[-150:]} if status else {})}), flush=True)

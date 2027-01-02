@@ -53,6 +53,8 @@ and other columns or take a list apart with `unnest`, and put `DISTINCT`, groupi
 The 2 and the 5 sort by a column with one value only, on the side that an outer join fills with NULL (#764). Up to 12 of each
 20,000 never ended, with and without the changes (#796).
 
+The second set includes query 2219, which [record 70](0070-rules-around-join-faults.md) lists as wrong because of #747. It is right now.
+
 Times on a c8gd.2xlarge (8 Arm cores), 5 million readings of 1,000 machines on local disk, medians of four rounds, in ms:
 
 | | Planning, main | Planning, corrected keys | Query, main | Query, corrected keys |

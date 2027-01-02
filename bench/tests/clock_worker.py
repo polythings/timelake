@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from timebench import worker
 from timebench.config import BenchConfig
-from timebench.systems import Result
+from timebench.systems import Result, Undecoded
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -36,6 +36,8 @@ def watch() -> None:
 
     def look(answer: Answer) -> Result:
         assert not running, "the answer was looked at while the clock ran"
+        if isinstance(answer, Undecoded):
+            answer = answer.arrow()
         return Result(getattr(answer, "num_rows", None) or max(getattr(answer, "rowcount", 0), 0))
 
     vars(worker).update(Clock=Watched, look=look)

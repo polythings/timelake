@@ -1,7 +1,7 @@
 """Stand-ins for the database servers: they answer the queries of ``SQL``, and nothing else.
 
-``python stand_ins.py`` serves PostgreSQL's protocol and InfluxDB's Arrow Flight, and prints their ports. The files
-that ClickHouse and QuestDB make over HTTP are only for ``test_export.py``.
+``python stand_ins.py`` serves PostgreSQL's protocol, InfluxDB's Arrow Flight, and IoTDB's sessions, and prints their
+ports. The files that ClickHouse and QuestDB make over HTTP are only for ``test_export.py``.
 """
 
 from __future__ import annotations
@@ -14,12 +14,21 @@ import socketserver
 import struct
 import threading
 import urllib.parse
-from typing import ClassVar, override
+from typing import TYPE_CHECKING, ClassVar, override
 
 import pyarrow as pa
 import pyarrow.csv as pacsv
 import pyarrow.parquet as pq
+from iotdb.thrift.common.ttypes import TSStatus
+from iotdb.thrift.rpc import IClientRPCService
+from iotdb.thrift.rpc.ttypes import TSExecuteStatementResp, TSFetchResultsResp, TSOpenSessionResp
 from pyarrow import flight
+from thrift.protocol import TBinaryProtocol
+from thrift.server import TServer
+from thrift.transport import TSocket, TTransport
+
+if TYPE_CHECKING:
+    from iotdb.thrift.rpc.ttypes import TSExecuteStatementReq
 
 TIMES = [dt.datetime(2026, 1, 1, minute=m, tzinfo=dt.timezone.utc) for m in range(3)]
 ROWS = pa.table(
@@ -165,6 +174,78 @@ class Influx(flight.FlightServerBase):
         return flight.RecordBatchStream(answer_to(json.loads(ticket.ticket)["sql_query"]))
 
 
+class IoTDB:
+    """IoTDB's sessions: rows come in blocks of two, the first with the answer and the others when asked for."""
+
+    KINDS: ClassVar[dict[pa.DataType, tuple[int, str, int, str]]] = {
+        pa.timestamp("us", tz="UTC"): (8, "TIMESTAMP", 2, ">i8"),
+        pa.float64(): (4, "DOUBLE", 2, ">f8"),
+    }
+    """A type's number, its name, how a column of it is encoded, and its numbers."""
+    TEXT = (11, "STRING", 3, "")
+
+    def __init__(self) -> None:
+        self.rest: list[bytes] = []
+
+    def openSession(self, _: object) -> TSOpenSessionResp:  # noqa: N802 (the protocol's name)
+        return TSOpenSessionResp(TSStatus(200), 3, 1)
+
+    def requestStatementId(self, _: int) -> int:  # noqa: N802 (the protocol's name)
+        return 1
+
+    def executeQueryStatementV2(self, request: TSExecuteStatementReq) -> TSExecuteStatementResp:  # noqa: N802 (the protocol's name)
+        answer = answer_to(request.statement or "")
+        if answer is None:
+            return TSExecuteStatementResp(TSStatus(701, message="Unknown statement"))
+        kinds = [self.KINDS.get(t, self.TEXT)[1] for t in answer.schema.types]
+        first, *self.rest = [self.block(answer.slice(at, 2)) for at in range(0, max(answer.num_rows, 1), 2)]
+        return TSExecuteStatementResp(
+            TSStatus(200),
+            queryId=1,
+            columns=answer.schema.names,
+            dataTypeList=kinds,
+            queryResult=[first],
+            moreData=bool(self.rest),
+        )
+
+    def fetchResultsV2(self, _: object) -> TSFetchResultsResp:  # noqa: N802 (the protocol's name)
+        block = self.rest.pop(0)
+        return TSFetchResultsResp(TSStatus(200), True, True, queryResult=[block], moreData=bool(self.rest))
+
+    def block(self, rows: pa.Table) -> bytes:
+        """Rows as the server serializes them."""
+        kinds = [self.KINDS.get(t, self.TEXT) for t in rows.schema.types]
+        head = struct.pack(">i", len(kinds)) + bytes(k[0] for k in kinds) + struct.pack(">i", rows.num_rows)
+        times = b"\0" + bytes(8 * rows.num_rows)
+        return head + bytes([2, *(k[2] for k in kinds)]) + times + b"".join(map(self.column, rows.columns, kinds))
+
+    def column(self, values: pa.ChunkedArray, kind: tuple[int, str, int, str]) -> bytes:
+        """A column without nulls."""
+        if kind == self.TEXT:
+            texts = [str(v).encode() for v in values.to_pylist()]
+            return b"\0" + b"".join(struct.pack(">i", len(t)) + t for t in texts)
+        if pa.types.is_timestamp(values.type):
+            values = values.cast(pa.timestamp("ms", tz="UTC")).cast(pa.int64())
+        return b"\0" + values.to_numpy().astype(kind[3]).tobytes()
+
+
+def serve_iotdb() -> int:
+    """Serves IoTDB's sessions in a thread; the port."""
+    socket = TSocket.TServerSocket("127.0.0.1", 0)
+    socket.listen()
+    server = TServer.TThreadedServer(
+        IClientRPCService.Processor(IoTDB()),
+        socket,
+        TTransport.TFramedTransportFactory(),
+        TBinaryProtocol.TBinaryProtocolAcceleratedFactory(),
+        daemon=True,
+    )
+    vars(socket)["listen"] = lambda: None  # it listens already
+    threading.Thread(target=server.serve, daemon=True).start()
+    assert socket.handle
+    return socket.handle.getsockname()[1]
+
+
 class Files(http.server.BaseHTTPRequestHandler):
     """The files that ClickHouse and QuestDB make of a query, sent in chunks as they send them."""
 
@@ -218,11 +299,13 @@ class Files(http.server.BaseHTTPRequestHandler):
 
 
 def main() -> None:
-    """Serves both until the process is stopped."""
+    """Serves them until the process is stopped."""
     postgres = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Postgres)
     influx = Influx("grpc+tcp://127.0.0.1:0")
     threading.Thread(target=postgres.serve_forever, daemon=True).start()
-    print(json.dumps({"postgres": postgres.server_address[1], "influx": influx.port}), flush=True)
+    print(
+        json.dumps({"postgres": postgres.server_address[1], "influx": influx.port, "iotdb": serve_iotdb()}), flush=True
+    )
     influx.serve()
 
 

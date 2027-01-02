@@ -13,5 +13,10 @@ it plans 200 times (`EXPLAIN`), runs 15 times, and prints the median and the lea
 - `plans-main.txt`, `plans-keys.txt`, and `plans-both.txt`: their plans, without the names of files.
 - `random_queries.py.txt`: compares random queries with DuckDB. The counts are in the decision.
 
-**To repeat it:** in the repository's folder, with a build's `timelake` installed, `python times.py.txt NAME PLANS.txt` and
-`python random_queries.py.txt Grouped 0 20000 8`.
+**To repeat it:** in the repository's folder, with a build's `timelake`. The first needs NumPy, and the second DuckDB and
+pytest, because it takes the queries from `crates/timelake-py/tests/test_joins.py`. `uv sync --all-packages` installs all of them.
+
+```bash
+python bench/results/experiments/2027-01-02/true-keys/times.py.txt NAME PLANS.txt
+python bench/results/experiments/2027-01-02/true-keys/random_queries.py.txt Grouped 0 20000 8
+```

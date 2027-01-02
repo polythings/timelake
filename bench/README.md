@@ -45,6 +45,8 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   data is generated on first use into `data/workloads/<workload>-<scale>/`. Both stream in 5-minute windows
   (`--param window_minutes=…`; `--param max_windows=N` for a quick check):
   - `tsbs-iot` ([spec 44](../spec/0044-timebench.md)): `small` (50 trucks), `standard` (500 trucks, the published runs), `large` (5,000).
+    `--param late=20:6` and `--param twice=2`: 20% of the rows arrive up to 6 hours late, as in `iiot` below, and 2%
+    arrive again within an hour.
   - `tsbs-devops`, TSBS's cpu-only use case and its 15 query types: `small` (100 hosts), `standard` (4,000 hosts,
     104M rows, the size published TSBS results use). Its file is in time order, so it streams without being held in
     memory.
@@ -84,6 +86,7 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   | `clickhouse` | Arrow inserts into `MergeTree` ordered by time (`ReplacingMergeTree` by series and time where rows repeat) | none (background merges) | ordered by (series, time), monthly partitions, `OPTIMIZE … FINAL`, materialized views where rows don't repeat | `clickhouse` (with `FINAL`) |
   | `questdb` | QWP (`questdb.connect().dataframe`) into WAL tables, `DEDUP UPSERT KEYS` where rows repeat | none (waits for the WAL) | indexed series symbol, materialized views | `questdb` (PGWire) |
   | `influxdb3` | line protocol over HTTP, 4 concurrent requests | none (Core has no compaction) | query file limit raised, last value cache | `influxdb3` (SQL over Arrow Flight) |
+  | `iotdb` | tablets over its native session, 10,000 rows each, the rows of a device beside each other | `FLUSH` | attributes of the devices in the tables of their readings, `last_by` for the newest rows | `iotdb` (its native session) |
   | `reference` | a local Parquet file per commit | none | the same | `duckdb`, rows that arrived twice removed |
 
   Paimon and Hudi need a JVM to write. `infra/jvm.sh` puts a JDK, Maven, and the writer (`tools/jvmwriter`) into `.bin/jvm`; it
@@ -97,7 +100,12 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   the maintenance does). A run has only `ducklake` unless it names the others. One process at a time can use a DuckDB file while
   another writes, so readers that probe during ingest fail there.
 
-  The database servers run in Docker at pinned versions: `infra/servers.sh up` starts them (data in
+  IoTDB is loaded and asked in its table model ([why](../spec/decisions/0085-iotdb-table-model.md)). Its server runs without a container:
+  `infra/servers.sh up iotdb` gets its archive and a JDK, on Linux only, and keeps its data in `data/servers/iotdb`
+  (port 26667, `BENCH_IOTDB`). It takes half of the machine's memory unless `IOTDB_MEMORY` (such as `8G`) says how
+  much. `up` without a name doesn't start it, and a run has `iotdb` only if it names it.
+
+  The other database servers run in Docker at pinned versions: `infra/servers.sh up` starts them (data in
   `data/servers/`, ports 25432, 28123, 29900/28812, 28181, 28182), and `eval "$(infra/servers.sh env)"` sets the
   variables the adapters read (`BENCH_TIMESCALEDB_DSN`, `BENCH_CLICKHOUSE_URL`, ...; all in `timebench/config.py`,
   read once per process). A system missing a setting fails its ingest and the run goes on. Each dataset gets its own
@@ -201,6 +209,7 @@ should be none. `tests/test_clock.py` checks both for every reader and every kin
 | DuckDB or DataFusion on Parquet files (`parquet`, `reference`) | the same | the same | the files are listed, and their columns are read from one file of each table (DuckDB) or from all of them (DataFusion) | no data; DataFusion keeps the listing, DuckDB lists the files again in every run |
 | TimescaleDB, QuestDB | the server, asked by a new Python process | the whole answer in the client's memory, in PostgreSQL's binary format; turning it into Python values isn't in it | the connection is open | the server's memory, warm from ingest and earlier queries |
 | ClickHouse, InfluxDB 3 | the same | the whole answer as an Arrow table | the connection is open | the same |
+| IoTDB | the same | the whole answer in the client's memory, in the blocks of columns that the server sends; turning them into Arrow isn't in it | the session is open | the same |
 
 What isn't equal, and whom it favours:
 - **Opening the tables** (favours the others): their metadata is read before the clock starts, Timelake's while it runs.
@@ -212,8 +221,8 @@ What isn't equal, and whom it favours:
   in Python. Through Python, the same first runs take 2.7 ms more in the median (on 2026-12-25 a mean of 19.8 instead
   of 16.6 ms for `iiot`, scale `tiny`, and 13.5 instead of 10.6 ms for `tsbs-devops`, scale `small`), and repeats take
   the same time. That was on the local disk; on S3 it isn't measured.
-- **PostgreSQL's binary format** (favours TimescaleDB and QuestDB): the answer isn't turned into values that a program
-  can use. Python takes about 0.5 ms for 1,000 values.
+- **PostgreSQL's binary format, and IoTDB's blocks** (favour TimescaleDB, QuestDB, and IoTDB): the answer isn't turned
+  into values that a program can use. Python takes about 0.5 ms for 1,000 values.
 - **Servers** (favours them): they run all the time, with an open connection and warm memory. Everything else starts with
   nothing in memory.
 
@@ -313,6 +322,9 @@ and sends them, one after the other, to each system that an earlier run left tab
 series' latest value, 1% for a machine's last 10 alarms, 5% for every series' latest value, 9% for one series' last
 hour, and 1% for a long range (`--mix`; the queries are in `queries/<suite>_reads`). Some series are asked for far more
 often than others: the r-th most popular one in proportion to 1 / r^1.1 (`--zipf`).
+
+Two kinds are only read if `--mix` has them: `day`, one series' raw values of the last day, and `days`, those of 30 days
+(3 in TSBS IoT), such as `--mix latest=40,latest-all=10,hour=30,day=10,days=10`.
 
 To compare with results from before the alarms were added, use `--mix latest=85,latest-all=5,hour=9,range=1`. The
 reads of the other three kinds are the same with both mixes.
