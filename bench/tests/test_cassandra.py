@@ -10,6 +10,7 @@ import struct
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Self
 
+import duckdb
 import pytest
 
 from timebench.queries import raw_queries
@@ -113,6 +114,14 @@ def test_cassandra_has_a_plan_for_every_query(name: str) -> None:
             assert "@EPOCH" not in plan.sql
     said = [sql for suite in ("iiot", "tsbs_iot") for n, sql in raw_queries(suite) if n.endswith("[cassandra]")]
     assert said
+
+
+def test_a_mean_of_no_values_is_null() -> None:
+    query = next(q for q in suite_queries("iot_point") if q.name == "fleet-last-hour-avg")
+    plan = Plan.parse(query.sql_for("cassandra", Tuning.TUNED))
+    con = duckdb.connect()
+    con.execute("CREATE TABLE r AS FROM (VALUES ('1', 0.0, 0), ('2', 3.0, 2)) AS t (series, total, n)")
+    assert sorted(con.execute(plan.sql).fetchall()) == [(1, None), (2, 1.5)]
 
 
 def test_pages_are_read_with_nulls_and_texts() -> None:

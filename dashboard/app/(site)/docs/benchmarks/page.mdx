@@ -31,7 +31,9 @@ uv run timebench report latest
   (`bench/profiles/lakehouse.toml`).
   Apache IoTDB runs as one node from its project's archive, without Docker, in its table model. Its runs are started by hand, too, and so are those of
   Apache Cassandra: one node, with a row for each value, as IoT platforms keep them, and with a row for each reading. Cassandra
-  has no joins, so the client does what it can't, and that counts.
+  has no joins, so the client does what it can't, and that counts. [Their results beside Timelake](https://github.com/polythings/timelake/tree/main/bench/results/experiments/2027-01-02/iot-databases),
+  with sizes, memory, and costs: IoTDB and tuned Cassandra load rows that arrive late faster than
+  Timelake, and Cassandra with default settings slower.
   InfluxDB 3 Core runs twice: as shipped, and with its 432-file query limit raised.
 - **Right answers:** a `reference` system keeps every row that arrived, once. Every other answer is checked against it
   (row count and column sums), and a wrong one is marked next to its time.
