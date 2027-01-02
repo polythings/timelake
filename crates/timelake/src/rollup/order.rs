@@ -77,7 +77,7 @@ async fn to_refresh(raw: &Table, opts: &MaintainOptions, expired: &[LiveEntry]) 
         let mode = if last_chance { RollupRefresh::Always } else { opts.rollups };
         let now = mode != RollupRefresh::Due || due(raw, &name, opts.turns.as_ref());
         let known = raw.lake().known(&name).map(|(_, rollup)| rollup);
-        let tried = known.as_ref().map(Tried::of).unwrap_or_default();
+        let tried = known.as_ref().map_or_default(Tried::of);
         let last = known.as_ref().map_or(0, refreshed_at).max(tried.at);
         now.then_some(Outdated { def, last, failed: tried.times > 1, name, mode, unsure })
     });
