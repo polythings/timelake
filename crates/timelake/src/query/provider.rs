@@ -1122,13 +1122,24 @@ mod tests {
         let t = t.append(&[batch(&rows(1, 1.0))], no_maintenance()).await.unwrap().0;
         let t = t.append(&[batch(&rows(7, 2.0))], no_maintenance()).await.unwrap().0;
         t.append(&[batch(&rows(13, 3.0))], no_maintenance()).await.unwrap();
-        for partitions in [1, 3, 16] {
+        let long = [2, 7].into_iter().chain(100..125).map(|device| device.to_string()).collect::<Vec<_>>().join(", ");
+        for (partitions, strategy) in [1, 3, 16].into_iter().flat_map(|n| [(n, "merge"), (n, "keys-first")]) {
             let config = Session::config().with_target_partitions(partitions);
             let s = Session::with_config(lake.clone(), config);
-            for sql in [
-                "SELECT device, time, value FROM iot.r ORDER BY device, time",
-                "SELECT device, time, value FROM iot.r WHERE device IN (2, 7) ORDER BY device, time",
-                "SELECT device, count(*) AS n, sum(value) AS v FROM iot.r WHERE value > 1 GROUP BY device ORDER BY device",
+            s.sql(&format!("SET timelake.read_dedup_strategy = '{strategy}'")).await.unwrap();
+            // DataFusion would split them as well, if they are fewer than the partitions.
+            s.sql("SET datafusion.optimizer.repartition_file_scans = false").await.unwrap();
+            // The files have 9, 2, and 1 row groups. Of those with devices 2 and 7, the first has 4: 2 and 3, and 7 and 8,
+            // each pair with the border in the rows of a device. Long lists leave out the others before files are cut.
+            for (sql, row_groups) in [
+                ("SELECT device, time, value FROM iot.r ORDER BY device, time", 12),
+                ("SELECT device, time, value FROM iot.r WHERE device IN (2, 7) ORDER BY device, time", 12),
+                (&format!("SELECT device, time, value FROM iot.r WHERE device IN ({long}) ORDER BY device, time"), 7),
+                (
+                    "SELECT device, count(*) AS n, sum(value) AS v FROM iot.r WHERE value > 1 GROUP BY device \
+                     ORDER BY device",
+                    12,
+                ),
             ] {
                 s.sql("SET timelake.read_dedup_in_parts = false").await.unwrap();
                 let (whole, plan) = (answer(&s, sql).await.unwrap(), scans(&s, sql).await);
@@ -1137,9 +1148,14 @@ mod tests {
                 {
                     s.sql(&format!("SET timelake.read_dedup_in_parts = {setting}")).await.unwrap();
                     s.sql(&format!("SET timelake.memory_limit = '{limit}'")).await.unwrap();
-                    let context = format!("{setting}, limit {limit}, {partitions} partitions: {sql}");
+                    let context = format!("{strategy}, {setting}, limit {limit}, {partitions} partitions: {sql}");
                     assert_eq!(answer(&s, sql).await.unwrap(), whole, "{context}");
-                    assert_eq!(scans(&s, sql).await != plan, in_parts && partitions > 1, "{context}");
+                    let now = scans(&s, sql).await;
+                    assert_eq!(now != plan, in_parts && partitions > 1, "{context}");
+                    if in_parts && partitions == 16 {
+                        let parts = format!("file_groups={{{row_groups} groups");
+                        assert!(now.iter().any(|scan| scan.contains(&parts)), "{context}: {now:?}");
+                    }
                 }
                 s.sql("SET timelake.memory_limit = '0'").await.unwrap();
             }

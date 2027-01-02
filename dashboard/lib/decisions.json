@@ -816,7 +816,7 @@
     "rawData": "all",
     "summary": "When files are merged to remove copies, several partitions read the row groups of a large file at the same time (setting `read-dedup-in-parts`). By default (`auto`), only in a session without a `memory-limit`: with one, files are read whole, so that no query fails that fits today. `true` reads them in parts with a limit, too. The first query of raw rows of 100 to 1,000 series takes 31 to 68% less time. Repeated ones take about as long as before. If one of the files can have several rows of the same key, all are read whole, since the merge wouldn't keep the order of these rows.",
     "specs": [12, 24],
-    "issues": []
+    "issues": [821]
   },
   {
     "number": 90,

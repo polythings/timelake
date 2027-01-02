@@ -31,6 +31,9 @@ The columns are those of `recent`.
 - `memory-limits.txt`: the least `memory-limit` with which a query ran twice, whole and in parts, found by halving between 16 and
   1,536 MiB to within 16, by the number of cores. 1,536 means that it needs about that or more. From `memory_limits.py.txt`, on
   the build machine, where other jobs ran. It was ended after 30 minutes, so 12 queries with 8 cores are missing.
+- `auto-limits.jsonl`: the default (`auto`) without a `memory-limit` and with one of 4 GiB, for the queries over the last 6 and 24 hours
+  of table `l`, from `auto_limits.py.txt`, by the number of cores. 3 processes each, with a first and 3 repeated queries. The machine of
+  `final.jsonl`, and commit 25a3f4141 (SHA-256 9b6721090566d46e…).
 
 **To repeat it:** `python series.py.txt load LAKE BUILD --tables l`, then
 `python series.py.txt run LAKE before=BEFORE whole=AFTER+read_dedup_in_parts=false parts=AFTER --tables l --cores 2 --rounds 3 --warm 3`.

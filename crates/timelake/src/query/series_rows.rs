@@ -862,4 +862,34 @@ mod tests {
             assert!(looked_up(&s, &sql).await >= 2, "{partitions}");
         }
     }
+
+    /// So are those of a file that is merged with another one, also if the first ones and some in the middle have none of
+    /// the series, and if a series goes on in the next part. Older copies stay out, by whichever strategy.
+    #[tokio::test]
+    async fn a_large_file_is_merged_in_parts() {
+        let folder = tempfile::tempdir().unwrap();
+        let lake = lake(folder.path(), &["tag", "line"], &[(property::ROW_GROUP_ROWS, "7500")]).await;
+        let tags = (20..46).chain(70..99).map(|tag| format!("'tag-{tag:02}'")).collect::<Vec<_>>().join(", ");
+        let sql = format!(
+            "SELECT tag, count(*) AS n, sum(value) AS v FROM iot.r WHERE tag IN ({tags}) GROUP BY tag ORDER BY tag"
+        );
+        let plain =
+            session(&lake, &["timelake.series_row_lookup = false", "timelake.read_dedup_in_parts = false"]).await;
+        let expected = answer(&plain, &sql).await.unwrap();
+        for (partitions, strategy) in [1, 3, 16].into_iter().flat_map(|n| [(n, "merge"), (n, "keys-first")]) {
+            let target = format!("datafusion.execution.target_partitions = {partitions}");
+            let strategy = format!("timelake.read_dedup_strategy = '{strategy}'");
+            // DataFusion would split them as well.
+            let unsplit = "datafusion.optimizer.repartition_file_scans = false";
+            let whole = session(&lake, &[&target, &strategy, unsplit, "timelake.read_dedup_in_parts = false"]).await;
+            let parts = session(&lake, &[&target, &strategy, unsplit]).await;
+            let context = format!("{target}, {strategy}");
+            assert_eq!(answer(&whole, &sql).await.unwrap(), expected, "{context}");
+            assert_eq!(answer(&parts, &sql).await.unwrap(), expected, "{context}");
+            let (whole, parts) = (looked_up(&whole, &sql).await, looked_up(&parts, &sql).await);
+            assert!(if partitions == 1 { parts == whole } else { parts > whole }, "{context}: {parts}, {whole}");
+            // Each file has 14 row groups.
+            assert!(!context.contains("merge") || parts < 28, "{context}: {parts}");
+        }
+    }
 }

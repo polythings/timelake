@@ -6,7 +6,7 @@ decided: 2027-01-02
 confidence: high
 raw-data: all
 specs: [12, 24]
-issues: []
+issues: [821]
 ---
 
 # 88. Files that are merged to remove copies are read in parts
@@ -72,6 +72,28 @@ jobs ran:
 | Rows of 1,000 series, 24 hours | 663 → 695 MiB | 676 → 703 MiB |
 | Average of each of all series, 24 hours | 830 → 1,034 MiB | 764 → 937 MiB |
 
+**`auto` without a `memory-limit`, and with one of 4 GiB,** under which files are read whole. The same table and machine, medians of 3
+processes, each with a first and 3 repeated queries, so the peaks are higher than above. Without and with the limit:
+
+| | Cores | First query | Repeated | Peak memory |
+|---|---:|---:|---:|---:|
+| Rows of 100 series, 6 hours | 2 | 370 and 808 ms | 142 and 142 ms | 165 and 159 MiB |
+| Rows of 100 series, 6 hours | 8 | 237 and 703 ms | 56 and 56 ms | 183 and 179 MiB |
+| Exact 95th percentile of each of 100 series, 6 hours | 2 | 327 and 757 ms | 142 and 139 ms | 163 and 158 MiB |
+| Exact 95th percentile of each of 100 series, 6 hours | 8 | 243 and 711 ms | 53 and 52 ms | 185 and 180 MiB |
+| Rows of 1,000 series, 6 hours | 2 | 652 and 1,166 ms | 464 and 467 ms | 315 and 289 MiB |
+| Rows of 1,000 series, 6 hours | 8 | 364 and 922 ms | 201 and 223 ms | 344 and 318 MiB |
+| Rows of 1,000 series, 24 hours | 2 | 980 and 1,437 ms | 744 and 758 ms | 678 and 656 MiB |
+| Rows of 1,000 series, 24 hours | 8 | 543 and 1,050 ms | 385 and 401 ms | 707 and 674 MiB |
+| Exact 95th percentile of each of 1,000 series, 24 hours | 2 | 725 and 1,224 ms | 548 and 557 ms | 376 and 337 MiB |
+| Exact 95th percentile of each of 1,000 series, 24 hours | 8 | 348 and 870 ms | 193 and 204 ms | 438 and 380 MiB |
+| Average of each of all series, 24 hours | 2 | 1,767 and 2,509 ms | 1,517 and 2,032 ms | 1,385 and 1,031 MiB |
+| Average of each of all series, 24 hours | 8 | 580 and 1,123 ms | 426 and 648 ms | 1,296 and 1,031 MiB |
+
+Memory grows most for the average of each of all series over 24 hours with 2 cores: 1,031 → 1,385 MiB, 34%. The repeated queries of
+all series take longer with a limit than they did before this change without one (2,032 and 1,622 ms with 2 cores), so a part of their
+difference comes from the limit, not from reading whole.
+
 **With a `memory-limit`,** a query whose merge or aggregation doesn't fit ends with an error that names the limit, whole or in parts.
 It doesn't get slower instead. The least limit with which a query ran, 2 cores, whole → in parts, to within 16 MiB:
 
@@ -103,7 +125,7 @@ the setting on and off.
 
 ## What the measurements can't show
 
-- **What got worse:** queries of all series need about a quarter more memory. Repeated queries of 100 series take 2 to 4% longer with
+- **What got worse:** queries of all series need about a quarter to a third more memory. Repeated queries of 100 series take 2 to 4% longer with
   8 cores (54 → 56 ms), about the noise.
 - Files with many wide columns, where each part holds more in memory.
 - Tables on a local disk were tested, but not timed.
@@ -112,4 +134,5 @@ the setting on and off.
 
 - Repeated queries turn out to matter more than first ones. The next step would be the small files: pages with fewer series, or
   merging these files sooner.
-- A count of the memory that the parts of a scan will take, so that a session with a limit can use them where they fit.
+- A count of the memory that the parts of a scan will take, so that a session with a limit can use them where they fit
+  ([#821](https://github.com/polythings/timelake/issues/821)).
