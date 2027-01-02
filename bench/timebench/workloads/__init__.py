@@ -107,6 +107,8 @@ class Workload(ABC):
     """The suite of small reads of one series (``timebench reads``), with ``@SERIES`` for the series."""
     live_table: ClassVar[str | None] = None
     """The time-series table whose newest timestamp tells how fresh a reader's view is."""
+    live_column: ClassVar[str | None] = None
+    """A column of it that (nearly) every row has a value in, for systems that are asked for values and not for rows."""
     span_days: float
     """How many days of data the workload holds (scales its costs to a month)."""
 
@@ -194,7 +196,11 @@ class Workload(ABC):
         # Placeholders take no nested parentheses: the maximum comes from a subquery.
         newest = f"SELECT max({time_column}) AS newest FROM {self.live_table}"
         sql = f"SELECT CAST(floor(@EPOCH(newest)) AS BIGINT) AS newest FROM ({newest}) AS t"
-        return Query("probe", "freshness", sql)
+        variants = {}
+        if self.live_column:  # Cassandra: the newest value of each series. The client: the newest of their times.
+            fetch = f"LATEST r = {self.live_column} FROM {self.live_table}; "
+            variants["cassandra"] = fetch + sql.replace(newest, "SELECT max(time) AS newest FROM r")
+        return Query("probe", "freshness", sql, variants)
 
 
 def workloads() -> dict[str, type[Workload]]:

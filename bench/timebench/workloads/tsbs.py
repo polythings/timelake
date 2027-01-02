@@ -239,6 +239,7 @@ class TsbsIot(TsbsWorkload):
     dashboard_suite = "iot_point"
     reads_suite = "tsbs_iot_reads"
     live_table = "readings"
+    live_column = "latitude"
 
     @override
     def series(self) -> list[str]:

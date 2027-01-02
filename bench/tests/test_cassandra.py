@@ -102,7 +102,9 @@ def test_a_plan_is_read() -> None:
 def test_cassandra_has_a_plan_for_every_query(name: str) -> None:
     workload = workloads()[name]()
     now = workload.stages()[-1].now
-    for query in [*workload.queries(), *suite_queries(workload.reads_suite or "")]:
+    freshness = workload.freshness_query()
+    assert freshness is not None
+    for query in [freshness, *workload.queries(), *suite_queries(workload.reads_suite or "")]:
         assert "cassandra" in query.variants, query.name
         for tuning in Tuning:
             plan = Plan.parse(query.sql_for("cassandra", tuning, now))
