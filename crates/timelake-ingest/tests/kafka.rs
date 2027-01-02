@@ -345,6 +345,34 @@ async fn messages_that_the_cluster_has_deleted_are_reported() {
     assert_eq!(query(&dir, &letters).await.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
 }
 
+/// A crash before that would leave it out for good: the group would be behind the gap already.
+#[tokio::test]
+async fn a_loss_is_stored_before_the_group_hears_of_it() {
+    let _limit = limit();
+    let (cluster, dir) = (Cluster::start(1), TempDir::new().unwrap());
+    let often = "auto.commit.interval.ms: 50, session.timeout.ms: 3000, heartbeat.interval.ms: 500";
+    let options = &format!(", ack: received, options: {{{often}}}");
+    cluster.send_seconds(0..3).await;
+    let r = read(&cluster, &dir, options, SLOW).await;
+    cluster.has_read(3).await;
+    r.stop().await;
+    // The mock cluster keeps 5 MiB of a partition.
+    cluster.send_large(3..12, 900_000).await;
+
+    let r = read(&cluster, &dir, options, SLOW).await;
+    r.accepted(6).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!((cluster.read(), r.pipeline.stats().commits), (3, 0));
+    r.pipeline.flush().await.unwrap();
+    cluster.has_read(12).await;
+    assert_eq!(
+        query(&dir, "SELECT source FROM iot.r_dead_letter").await.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        1
+    );
+    r.stop().await;
+    assert_eq!(count(&dir).await, 8);
+}
+
 /// Its messages would be left out up to the offset that the group had read of the topic before. A topic with the same
 /// messages is the same one, as after a copy to another cluster.
 #[tokio::test]

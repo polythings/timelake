@@ -9,6 +9,7 @@ use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer as _, ConsumerContext};
 use rdkafka::error::{KafkaError, KafkaResult};
 use rdkafka::message::{BorrowedMessage, Message as _};
+use rdkafka::types::RDKafkaErrorCode;
 use rdkafka::{Offset, TopicPartitionList};
 use uuid::Uuid;
 
@@ -198,17 +199,22 @@ fn messages(client: &ClientConfig, topic: &str, offsets: HashMap<i32, i64>) -> K
         let polled = reader.poll(Duration::from_millis(100))?;
         Some(polled.map(|message| (message.partition(), message.offset(), Last::of(&message))))
     };
-    at(offsets, poll)
+    at(offsets, SOON, poll)
 }
 
 /// Of what `poll` has, the messages at these offsets of the partitions. A compacted topic can have lost one, since
-/// there was a later message with its key. Then the next one comes, or the end, and nothing is known of it.
+/// there was a later message with its key. Then the next one comes, or the end, and nothing is known of it. An error if
+/// neither comes `within` this time: that says nothing about the topic.
 fn at(
     mut offsets: HashMap<i32, i64>,
+    within: Duration,
     mut poll: impl FnMut() -> Option<KafkaResult<(i32, i64, Last)>>,
 ) -> KafkaResult<HashMap<i32, Last>> {
-    let (mut found, end) = (HashMap::new(), Instant::now() + SOON);
-    while !offsets.is_empty() && Instant::now() < end {
+    let (mut found, end) = (HashMap::new(), Instant::now() + within);
+    while !offsets.is_empty() {
+        if Instant::now() >= end {
+            return Err(KafkaError::MessageConsumption(RDKafkaErrorCode::OperationTimedOut));
+        }
         match poll() {
             Some(Ok((partition, offset, message))) => {
                 if offsets.remove(&partition) == Some(offset) {
@@ -216,8 +222,15 @@ fn at(
                 }
             }
             Some(Err(KafkaError::PartitionEOF(partition))) => drop(offsets.remove(&partition)),
+            // The client tries the other brokers by itself.
+            Some(Err(KafkaError::MessageConsumption(
+                RDKafkaErrorCode::BrokerTransportFailure
+                | RDKafkaErrorCode::AllBrokersDown
+                | RDKafkaErrorCode::Resolve
+                | RDKafkaErrorCode::OperationTimedOut,
+            )))
+            | None => {}
             Some(Err(e)) => return Err(e),
-            None => {}
         }
     }
     Ok(found)
@@ -277,13 +290,28 @@ mod tests {
         let eof = |partition| Some(Err(KafkaError::PartitionEOF(partition)));
         // In partition 0 it is there, in 1 a later one comes, and in 2 none does.
         let mut polled = [Some(Ok((1, 8, other))), None, eof(2), Some(Ok((0, 6, READ))), eof(0)].into_iter();
-        let there = at([(0, 6), (1, 6), (2, 6)].into(), || polled.next().unwrap()).unwrap();
+        let there = at([(0, 6), (1, 6), (2, 6)].into(), SOON, || polled.next().unwrap()).unwrap();
         assert_eq!(there, [(0, READ)].into());
         assert_eq!(polled.len(), 1);
         for partition in 0..3 {
             let place = place(Group::At(7, MARK), (2, 9), there.get(&partition).copied(), Start::Earliest);
             assert_eq!((place.offset, place.mark, place.is_new, place.gap), (7, MARK, false, None));
         }
+    }
+
+    /// Otherwise a topic that was created again would count as the same one.
+    #[test]
+    fn a_message_that_is_not_found_out_about_is_an_error() {
+        let error = |code| Some(Err(KafkaError::MessageConsumption(code)));
+        // One of several brokers is down.
+        let mut polled = [error(RDKafkaErrorCode::BrokerTransportFailure), Some(Ok((0, 6, READ)))].into_iter();
+        assert_eq!(at([(0, 6)].into(), SOON, || polled.next().unwrap()).unwrap(), [(0, READ)].into());
+
+        let mut first = Some(Ok((0, 6, READ)));
+        let why = at([(0, 6), (1, 6)].into(), Duration::from_millis(20), || first.take()).unwrap_err();
+        assert_eq!(why.rdkafka_error_code(), Some(RDKafkaErrorCode::OperationTimedOut));
+        let why = at([(0, 6)].into(), SOON, || error(RDKafkaErrorCode::TopicAuthorizationFailed)).unwrap_err();
+        assert_eq!(why.rdkafka_error_code(), Some(RDKafkaErrorCode::TopicAuthorizationFailed));
     }
 
     #[test]

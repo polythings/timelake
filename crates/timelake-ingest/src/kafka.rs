@@ -368,8 +368,15 @@ impl Session {
             // Without a loss it hears of it, too: `latest` would be somewhere else the next time.
             if is_new {
                 let source = format!("{topic}/{partition}");
-                let gap = gap.map(|gap| self.relay.input.gap(gap).with_source(source));
-                if self.relay.take(gap, Position { topic, partition, next: offset, mark }).await.is_err() {
+                let place = Position { topic, partition, next: offset, mark };
+                let taken = match gap {
+                    Some(gap) => {
+                        let gap = self.relay.input.gap(gap).with_source(source);
+                        self.relay.take_until_stored(gap, place).await
+                    }
+                    None => self.relay.take(None, place).await,
+                };
+                if taken.is_err() {
                     return self.pipeline_ended();
                 }
             }

@@ -294,7 +294,8 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   acknowledged in the order they came, so none is acknowledged while an earlier one isn't committed.
 - **Kafka** (`kafka.rs`, feature `kafka`, not in the default since it builds librdkafka): the consumer group's offsets
   are stored after the commit to the table, so a crash loses nothing. Messages that were committed just before, or whose
-  partition moved to another reader meanwhile, come again.
+  partition moved to another reader meanwhile, come again. That is `ack: committed`, the default. `ack: received` gives
+  it up: offsets are stored at once, and a crash loses what isn't committed yet.
   - **The insertion time comes from the topic**, as for Kinesis: the message's timestamp, made to ascend within a
     partition with the offset. So a repeat has the rank it had. The last one is kept in the metadata of the group's
     offset, which is written together with the offset, so no other place is needed.
@@ -308,7 +309,7 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
     began, and can't tell after a restart. What else isn't noticed is
     [#578](https://github.com/polythings/timelake/issues/578).
   - Losses are reported as for Kinesis, with `on_gap`. The group's offset moves past one only once its dead letter is
-    committed.
+    committed, with either `ack`.
   - A repeated message is written again, and `dedup` decides, as for MQTT. Numbered batches as for Kinesis would need a
     place for the offsets that the table's commit can check ([#47](https://github.com/polythings/timelake/issues/47)).
   - The rules see the topics as a whole, not a part for each partition. A key can move to another partition when a topic

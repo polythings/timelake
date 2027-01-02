@@ -295,7 +295,7 @@ Another program can change the table while the pipeline runs. The pipeline sees 
 A batch that was read before may not fit the new schema, because it has a value for a column that was dropped or renamed, or for one that got another type. A new column, or a wider type such as `long` instead of `int`, is no reason. None of the rows of such a batch are stored, and the other batches of the same commit are. It has to be read again, so that its records are judged by the new schema:
 
 - **[A Kinesis input](/docs/ingestion/kinesis)** still has the records, and does that by itself.
-- **An input for [MQTT](/docs/ingestion/mqtt) or [Kafka](/docs/ingestion/kafka)** keeps the messages until they are stored, and does that by itself too.
+- **An input for [MQTT](/docs/ingestion/mqtt) or [Kafka](/docs/ingestion/kafka)** keeps the messages until they are stored, and does that by itself too. With `ack: received` there is one exception: if that happens in the last commit of a stop, they are lost, and the log has an error with their number.
 - **A client of the [HTTP input](#http)** gets the answer 503, and sends the batch again.
 - **In a library**, `Receipt::committed` returns `WaitError::SchemaChanged`. Push the batch again, with the same id if it has one. The pipeline goes on, but has no copy of the batch, only the rows that it made of it.
 

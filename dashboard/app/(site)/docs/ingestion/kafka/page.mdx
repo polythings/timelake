@@ -36,7 +36,7 @@ cargo install --git https://github.com/polythings/timelake timelake-ingest --fea
 timelake-ingest pipeline.yaml
 ```
 
-In a program of your own, `KafkaReader::new(&pipeline, config)?.run(stop)` reads until `stop` resolves.
+In a program of your own, `KafkaReader::new(&pipeline, config)?.run(stop)` reads until `stop` resolves. Use Tokio’s multi-thread runtime: whenever the input gets partitions, it waits for the cluster’s answers, and on a current-thread runtime the program’s other tasks wait too.
 
 | Setting | Default | |
 |---|---|---|
@@ -83,6 +83,7 @@ Each is an error in the log, a row in the dead-letter table with the partition a
 A later message for the same `(series key, time)` replaces the earlier one, in a table with `dedup` on. Later means later in the partition: the insertion time of a row is the message’s timestamp, and within a partition it is made to ascend with the offset. So it doesn’t matter when a message is read, or by which reader, and one that is written a second time replaces nothing.
 
 - For messages in different partitions, or from different inputs, the timestamps decide. A topic has the sender’s time in them, or the cluster’s with `message.timestamp.type=LogAppendTime`. Give a reading and its correction the same key, so that they are in one partition.
+- After a crash between the commit to the table and that of the offset, messages are read again. If the cluster has deleted some of them by then, the others can get an earlier insertion time than before. A correction whose own timestamp is earlier than that of the value it corrects can then rank below it. It takes all three.
 - A sender whose clock is far ahead gives its values a time that later corrections from elsewhere don’t reach. The cluster can refuse such messages (`message.timestamp.after.max.ms`).
 - The last insertion time is kept in the metadata of the group’s offset, as `inserted=1767225600000000`, beside the timestamp and the hash of the last message. If the offsets are moved by hand, it begins again with the timestamps.
 

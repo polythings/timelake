@@ -580,14 +580,18 @@ const OWN_OPTIONS: [(&str, Option<&str>); 9] = [
 impl KafkaConfig {
     fn validate(&self) -> Result<()> {
         let invalid = |why: &str| Err(Error::config(format!("input {:?}: {why}", self.name)));
-        // The client takes both as one text with commas.
-        let named = |names: &[String]| {
-            !names.is_empty() && names.iter().all(|n| !n.is_empty() && !n.contains([',', ' ', '\0']))
+        let named = |names: &[String], without: &[char]| {
+            !names.is_empty() && names.iter().all(|n| !n.is_empty() && !n.contains(without))
         };
-        if !named(&self.brokers) {
+        // The client takes them as one text with commas.
+        if !named(&self.brokers, &[',', ' ', '\0']) {
             return invalid("brokers: give at least one, each as host:port");
         }
-        if !named(&self.topics) {
+        // A comma can be part of a regular expression, as in `^line-[0-9]{1,3}$`, but not of a name.
+        let (patterns, names): (Vec<_>, Vec<_>) = self.topics.iter().cloned().partition(|topic| topic.starts_with('^'));
+        let are_named = (patterns.is_empty() || named(&patterns, &[' ', '\0']))
+            && (names.is_empty() || named(&names, &[',', ' ', '\0']));
+        if self.topics.is_empty() || !are_named {
             return invalid("topics: name at least one");
         }
         if self.group.as_ref().is_some_and(String::is_empty) {
@@ -1554,7 +1558,8 @@ limits: {max_held_bytes: 134217728}
             Config::from_yaml_with(&format!("name: p\noutputs: {{table: {{name: iot.r}}}}\n{input}"), vars)
         };
         let options = "options: {sasl.password: s3cr3t, session.timeout.ms: 9000, check.crcs: true}";
-        let config = kafka(&format!("brokers: ['a:9092', 'b:9092'], topics: ['^plant-.*'], {options}")).unwrap();
+        let config =
+            kafka(&format!("brokers: ['a:9092', 'b:9092'], topics: ['^plant-[0-9]{{1,3}}$'], {options}")).unwrap();
         assert!(!format!("{config:?}").contains("s3cr3t"));
         let InputConfig::Kafka(input) = &config.inputs[0] else { panic!("not a Kafka input") };
         assert_eq!((input.start, input.ack, input.format), (Start::Earliest, Ack::Committed, MessageFormat::Json));
@@ -1565,6 +1570,7 @@ limits: {max_held_bytes: 134217728}
             ("brokers: ['a:9092,b:9092'], topics: [t]", "brokers"),
             ("brokers: ['a:9092'], topics: []", "topics"),
             ("brokers: ['a:9092'], topics: ['']", "topics"),
+            ("brokers: ['a:9092'], topics: ['t,u']", "topics"),
             ("brokers: ['a:9092'], topics: [t], group: ''", "group"),
             ("brokers: ['a:9092'], topics: [t], start: middle", "earliest"),
             ("brokers: ['a:9092'], topics: [t], options: {group.id: s3cr3t}", "the key \"group\""),
