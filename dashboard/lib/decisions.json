@@ -856,5 +856,18 @@
     "summary": "A step that says less goes below each outer join and grouping set whose input has something to forget, right before the rule that leaves out sorts (`query/null_padding.rs`). At the start of the physical plan would be too early: the scan learns only later that `WHERE k = 2` leaves one value of `k`, and one of 20,000 queries stayed wrong.",
     "specs": [23],
     "issues": [764, 795]
+  },
+  {
+    "number": 93,
+    "slug": "0093-no-mixed-buckets",
+    "title": "A bucket isn't put together from narrower buckets and rows",
+    "status": "rejected",
+    "supersededBy": null,
+    "decided": "2027-01-02",
+    "confidence": "medium",
+    "rawData": "all",
+    "summary": "Measured, and not built. In the usual run, where the narrower rollups are refreshed first, the wide ones find what they need, so nothing changes. If a wide rollup is refreshed or queried alone, it only helps when no row is late: even 2% late rows are in nearly every minute of the day, so nearly all of the day is read from rows. That case isn't worth a second way to compute buckets, each of which has to be right with deletes, corrections, and rows that come during a refresh.",
+    "specs": [27],
+    "issues": [808]
   }
 ]

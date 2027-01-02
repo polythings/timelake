@@ -132,6 +132,7 @@ missing.
 | 90 | [Joins whose partitions can be skipped give no filter to scans](0090-joins-without-a-wait.md) | Accepted | 2027-01-02 | High | Partly |
 | 91 | [A join is sorted by one side only](0091-one-order-after-a-join.md) | Accepted | 2027-01-02 | High | Partly |
 | 92 | [Columns that NULL is put into don't count as constants](0092-constants-below-outer-joins.md) | Accepted | 2027-01-02 | High | Partly |
+| 93 | [A bucket isn't put together from narrower buckets and rows](0093-no-mixed-buckets.md) | Rejected | 2027-01-02 | Medium | In the repository |
 
 <!-- decisions:end -->
 
