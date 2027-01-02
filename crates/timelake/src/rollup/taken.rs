@@ -120,7 +120,7 @@ impl<'a> Taken<'a> {
         if let Some(readings) = known.get(&of) {
             return Ok(*readings);
         }
-        let raw = self.raw.clone().with_files(Arc::new(files));
+        let raw = self.raw.clone().with_only(Arc::new(files));
         let readings = crate::query::readings_in(&raw, column.map(|(_, name)| name), within).await?;
         known.insert(of, readings);
         Ok(readings)

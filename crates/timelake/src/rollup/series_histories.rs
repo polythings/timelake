@@ -141,7 +141,7 @@ impl History {
         let uploads = Uploads::default();
         let (mut removed, mut added) = (vec![], vec![]);
         for f in t.files().await.unwrap().iter() {
-            let of = t.clone().without_check().with_files(Arc::new(vec![f.clone()]));
+            let of = t.clone().without_check().with_only(Arc::new(vec![f.clone()]));
             let all = crate::query::all_rows(&of).await.unwrap();
             let meant = |rows: &RecordBatch| readings(rows).iter().any(is_meant);
             if !all.iter().any(meant) {
@@ -183,7 +183,7 @@ impl History {
             return;
         }
         let file = files[usize::try_from(self.below(files.len() as u64)).unwrap()].clone();
-        let of = t.clone().without_check().with_files(Arc::new(vec![file.clone()]));
+        let of = t.clone().without_check().with_only(Arc::new(vec![file.clone()]));
         let (rows, uploads) = (crate::query::all_rows(&of).await.unwrap(), Uploads::default());
         let added = t.write_files(&rows, &uploads).await.unwrap().0;
         let sequence_numbers = vec![t.metadata().last_sequence_number() + 1; added.len()];
@@ -399,7 +399,7 @@ async fn changed_by_others(store: &Arc<FaultyStore>, change: impl Fn(Reading) ->
     let t = reopen(store).table("iot.r").await.unwrap();
     let (uploads, mut removed, mut added) = (Uploads::default(), vec![], vec![]);
     for f in t.files().await.unwrap().iter() {
-        let of = t.clone().without_check().with_files(Arc::new(vec![f.clone()]));
+        let of = t.clone().without_check().with_only(Arc::new(vec![f.clone()]));
         let all = crate::query::all_rows(&of).await.unwrap();
         let old: Vec<_> = all.iter().flat_map(readings).collect();
         if old.iter().all(|r| change(*r) == Some(*r)) {

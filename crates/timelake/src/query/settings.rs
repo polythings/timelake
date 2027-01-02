@@ -91,6 +91,9 @@ pub(crate) const IN_LIST_PRUNING: Override<bool> =
 /// `series-row-lookup`.
 pub(crate) const SERIES_ROW_LOOKUP: Override<bool> =
     Override { property: property::SERIES_ROW_LOOKUP, table: |c| c.series_row_lookup };
+/// `last-value-index-queries`.
+pub(crate) const LAST_VALUE_INDEX_QUERIES: Override<bool> =
+    Override { property: property::LAST_VALUE_INDEX_QUERIES, table: |c| c.last_value_index_queries };
 /// `newest-first`.
 pub(crate) const NEWEST_FIRST: Override<bool> =
     Override { property: property::NEWEST_FIRST, table: |c| c.newest_first };

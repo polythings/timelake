@@ -1,0 +1,181 @@
+"""Has anything arrived lately? Questions about the newest minutes of a table that gets small files all the time.
+
+python recent.py.txt load LAKE BUILD                          makes the tables iot.c (clean) and iot.l (late and repeated rows)
+python recent.py.txt run LAKE NAME=BUILD [NAME=BUILD ...]      times each question: a new process, then the same again in it
+python recent.py.txt explain LAKE BUILD                        EXPLAIN ANALYZE of each
+
+Made-up tags of made-up plants: 10,000 of them, a reading every 30 seconds.
+"""
+
+import argparse
+import hashlib
+import json
+import statistics
+import subprocess
+import tempfile
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+SERIES, EVERY = 10_000, 30
+START = datetime(2026, 9, 7)
+TODAY = START + timedelta(days=2)
+SMALL = TODAY + timedelta(hours=9)  # from here on, a file for each minute
+END = SMALL + timedelta(hours=2)
+SILENT = 100  # the last tags stopped an hour before the end
+p = argparse.ArgumentParser()
+p.add_argument("what", choices=["load", "run", "explain"])
+p.add_argument("lake")
+p.add_argument("builds", nargs="+")
+p.add_argument("--tables", default="c,l")
+p.add_argument("--queries", default="")
+p.add_argument("--cores", type=int, default=0)
+p.add_argument("--rounds", type=int, default=5)
+p.add_argument("--warm", type=int, default=5)
+p.add_argument("--set", action="append", default=[])
+p.add_argument("--option", action="append", default=[])
+a = p.parse_args()
+
+
+def run(build, *args):
+    pinned = ["taskset", "-c", f"0-{a.cores - 1}"] if a.cores else []
+    options = [x for o in a.option for x in ("-o", o)]
+    done = subprocess.run([*pinned, build, "--warehouse", a.lake, *options, *args], capture_output=True, text=True)
+    if done.returncode:
+        raise SystemExit(f"{args}: {done.stdout[-2000:]}{done.stderr[-2000:]}")
+    return done.stdout, done.stderr
+
+
+def name(i):
+    return f"plant-{i // 200:03}/line-{i // 20 % 10}/tag-{i % 20:02}"
+
+
+NAMES = pa.array([name(i) for i in range(SERIES)])
+
+
+def table(ticks, tags, rng):
+    level = np.random.default_rng(1).uniform(10, 500, SERIES)[tags]
+    values = np.round((level + np.sin(ticks / 400 + level) * level / 20 + rng.normal(0, 0.2, len(tags))) * 20) / 20
+    times = np.datetime64(START, "us") + ticks * np.timedelta64(EVERY, "s")
+    names = pa.DictionaryArray.from_arrays(pa.array(tags.astype(np.int32)), NAMES).cast(pa.string())
+    return pa.table({"time": times, "tag": names, "value": values})
+
+
+def readings(since, until):
+    first, last = (int((t - START).total_seconds()) // EVERY for t in (since, until))
+    ticks = np.repeat(np.arange(first, last), SERIES)
+    tags = np.tile(np.arange(SERIES), last - first)
+    quiet = int((END - timedelta(hours=1) - START).total_seconds()) // EVERY
+    here = (ticks < quiet) | (tags < SERIES - SILENT)
+    return table(ticks[here], tags[here], np.random.default_rng(first))
+
+
+def late(since, number):
+    """200 readings of up to 90 minutes before, some of them there already."""
+    rng = np.random.default_rng(number)
+    now = int((since - START).total_seconds()) // EVERY
+    return table(now - rng.integers(1, 180, 200), rng.integers(0, SERIES - SILENT, 200), rng)
+
+
+def load(build):
+    with tempfile.TemporaryDirectory() as folder:
+        file = f"{folder}/r.parquet"
+
+        def write(t, rows, first=False):
+            pq.write_table(rows, file, compression="lz4")
+            if first:
+                run(build, "import", f"iot.{t}", file, "--time-column", "time", "--series-key", "tag", "--chunk", "day")
+                run(build, "alter", f"iot.{t}", "--set", "auto-maintain=false")
+            else:
+                run(build, "append", f"iot.{t}", file, "--no-maintain")
+
+        for t in a.tables.split(","):
+            at = START
+            while at < SMALL:
+                write(t, readings(at, at + timedelta(hours=3)), at == START)
+                at += timedelta(hours=3)
+            run(build, "maintain", f"iot.{t}")
+            number = 0
+            while at < END:
+                rows = readings(at, at + timedelta(minutes=1))
+                write(t, pa.concat_tables([rows, late(at, number)]) if t == "l" else rows)
+                if t == "l" and number % 10 == 5:
+                    write(t, rows)  # sent again
+                at, number = at + timedelta(minutes=1), number + 1
+            info = json.loads(run(build, "info", f"iot.{t}", "--json")[0])
+            print(t, {k: v for k, v in info.items() if k in ("files", "bytes", "rows")}, flush=True)
+
+
+def queries(t):
+    ago = f"time > TIMESTAMP '{END - timedelta(minutes=10)}'"
+    some = ", ".join(f"'{name(int(i))}'" for i in np.linspace(5, SERIES - SILENT - 5, 20))
+    stopped = ", ".join(f"'{name(i)}'" for i in range(SERIES - 20, SERIES))
+    one, r = name(4321), f"iot.{t}"
+    return {
+        "any": f"SELECT 1 AS found FROM {r} WHERE {ago} LIMIT 1",
+        "any of 20": f"SELECT 1 AS found FROM {r} WHERE {ago} AND tag IN ({some}) LIMIT 1",
+        "any of 20 stopped": f"SELECT 1 AS found FROM {r} WHERE {ago} AND tag IN ({stopped}) LIMIT 1",
+        "exists": f"SELECT 1 AS found WHERE EXISTS (SELECT 1 FROM {r} WHERE {ago})",
+        "newest time": f"SELECT max(time) AS newest FROM {r}",
+        "newest time, recent": f"SELECT max(time) AS newest FROM {r} WHERE {ago}",
+        "newest time of 1": f"SELECT max(time) AS newest FROM {r} WHERE tag = '{one}'",
+        "how many": f"SELECT count(DISTINCT tag) AS tags FROM {r} WHERE {ago}",
+        "which": f"SELECT DISTINCT tag FROM {r} WHERE {ago} ORDER BY tag",
+        "newest of each": f"SELECT tag, max(time) AS newest FROM {r} GROUP BY tag ORDER BY tag",
+        "how many, between": f"SELECT count(DISTINCT tag) AS tags FROM {r} WHERE {ago} AND time <= TIMESTAMP '{END}'",
+        "any, between": f"SELECT 1 AS found FROM {r} WHERE {ago} AND time <= TIMESTAMP '{END}' LIMIT 1",
+        "any, by value": f"SELECT 1 AS found FROM {r} WHERE {ago} AND value > 522 LIMIT 1",
+        "any, no such value": f"SELECT 1 AS found FROM {r} WHERE {ago} AND value > 5000 LIMIT 1",
+        "how many rows": f"SELECT count(*) AS n FROM {r} WHERE {ago}",
+    }
+
+
+def chosen(t):
+    wanted = [q for q in a.queries.split(";") if q]
+    return {k: v for k, v in queries(t).items() if not wanted or k in wanted}
+
+
+def measure(builds):
+    settings = [x for s in a.set for x in ("--set", s)]
+    for t in a.tables.split(","):
+        for which, sql in chosen(t).items():
+            runs, expected = {b: [] for b in builds}, None
+            for number in range(a.rounds):
+                k = number % len(builds)
+                for b in list(builds)[k:] + list(builds)[:k]:
+                    path, *own = builds[b].split("+")  # BUILD+setting=value
+                    args = [*settings, *(x for s in own for x in ("--set", s))]
+                    runs[b].append(json.loads(run(path, "sql", *args, "--bench-runs", str(a.warm), sql)[0]))
+                    answer = (runs[b][-1]["rows"], runs[b][-1]["sums"])
+                    expected = expected or answer
+                    if answer != expected:
+                        print("WRONG", t, which, number, b, answer, expected, flush=True)
+            for b, results in runs.items():
+                cold = [r["times"][0] * 1000 for r in results]
+                warm = [x * 1000 for r in results for x in r["times"][1:]]
+                line = {"table": t, "query": which, "cores": a.cores, "build": b}
+                line |= {"cold": round(statistics.median(cold), 1), "warm": round(statistics.median(warm), 2)}
+                line |= {"rows": results[0]["rows"], "colds": [round(c) for c in cold]}
+                line["misses"] = results[0].get("cache_misses", [None])[0]
+                print(json.dumps(line), flush=True)
+
+
+def main():
+    if a.what != "explain":
+        builds = dict(b.split("=", 1) for b in a.builds) if "=" in a.builds[0] else {"build": a.builds[0]}
+        for b, path in builds.items():
+            print(b, hashlib.sha256(Path(path.split("+")[0]).read_bytes()).hexdigest()[:16], flush=True)
+        load(a.builds[0]) if a.what == "load" else measure(builds)
+        return
+    settings = [x for s in a.set for x in ("--set", s)]
+    for t in a.tables.split(","):
+        for which, sql in chosen(t).items():
+            args = ["sql", *settings, "--stats", "--format", "csv"]
+            out, err = run(a.builds[0], *args, f"EXPLAIN ANALYZE {sql}; {sql}")
+            print("=====", t, which, "\n", out[:9000], "\n", err[-1500:], flush=True)
+
+
+main()

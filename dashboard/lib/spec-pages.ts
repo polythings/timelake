@@ -142,4 +142,5 @@ export const DECISION_PAGES: Record<string, () => Promise<{ default: MDXContent 
   "0079-refreshes-read-files-once": () => import("@spec/decisions/0079-refreshes-read-files-once.md"),
   "0080-temporary-files-are-closed": () => import("@spec/decisions/0080-temporary-files-are-closed.md"),
   "0081-rows-of-series-first": () => import("@spec/decisions/0081-rows-of-series-first.md"),
+  "0087-what-needs-no-older-rows": () => import("@spec/decisions/0087-what-needs-no-older-rows.md"),
 }

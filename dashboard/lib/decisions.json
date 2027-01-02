@@ -739,5 +739,18 @@
     "summary": "A scan for some values of the series key finds their rows first, and decodes only these rows of the other columns (setting `series-row-lookup`, on by default). It does so if 1,000,000 rows of a file are left after its pages are pruned by series and time, or 50,000 in a file of up to 2 MiB behind the block cache. With 2 to 4 cores, a chart of 100 to 1,000 series from merged files takes about half the time when repeated, and 30 to 37% less the first time. Queries of a few series stay as they were. A rollup in hundreds of small files gains less, and is best merged by maintenance.",
     "specs": [24, 27],
     "issues": []
+  },
+  {
+    "number": 87,
+    "slug": "0087-what-needs-no-older-rows",
+    "title": "Whether anything has arrived is answered from the last-value index",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2027-01-02",
+    "confidence": "high",
+    "rawData": "all",
+    "summary": "SQL queries whose result stays the same without the older rows of a series read the last-value index (setting `last-value-index-queries`, on by default), if the snapshot's summary says that it has every series. Here they take 1 to 6 ms when repeated, however many rows the table has, and 37 to 48 ms the first time, most of it for opening the table. Conditions may be on the series key and a lower bound for the time. With an upper bound, the index is used if it leaves out no series' newest row. All other queries read the data files as before.",
+    "specs": [6, 21],
+    "issues": [57]
   }
 ]
