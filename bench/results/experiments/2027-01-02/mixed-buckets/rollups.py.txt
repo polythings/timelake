@@ -1,0 +1,88 @@
+"""Refreshes of one day of a table with many files and late rows. python mem.py FOLDER BUILD WHAT...
+env: SERIES, FILES, ROWS (per file), MEMORY, LEVELS, PARTS, CPUS"""
+import json, os, resource, subprocess, sys, threading, time
+from pathlib import Path
+import numpy as np, pyarrow as pa, pyarrow.parquet as pq
+E = os.environ.get
+SERIES, FILES, ROWS = int(E("SERIES", "30000")), int(E("FILES", "1000")), int(E("ROWS", "300000"))
+folder, build = Path(sys.argv[1]), sys.argv[2]; folder.mkdir(parents=True, exist_ok=True)
+lake = E("LAKE") or str(folder / "lake")
+ALL = {"1m": "1 minute", "5m": "5 minutes", "15m": "15 minutes", "1h": "1 hour", "6h": "6 hours", "12h": "12 hours", "1d": "1 day"}
+LEVELS = E("LEVELS", "1m 5m 15m 1h 6h 12h 1d").split()
+START = np.datetime64("2026-12-20T00:00:00", "us")
+tmp = E("TMPDIR", "/tmp")
+
+def io(pid):
+    try: return int(open(f"/proc/{pid}/io").readline().split()[1])
+    except OSError: return 0
+
+def run(*args, show=1500, limits=True, options=()):
+    def few():
+        if limits:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (1024, 1024)); os.sched_setaffinity(0, set(range(int(E("CPUS", "6")))))
+    begun, out = time.monotonic(), {"read GB": 0, "disk GB": 0}
+    p = subprocess.Popen([build, "-w", lake, *[x for o in options for x in ("-o", o)], *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, preexec_fn=few, env={**os.environ, **({"TL_PARTS": E("PARTS", "32")} if limits else {})})
+    free = os.statvfs(tmp); free = free.f_bavail * free.f_frsize
+    def watch():
+        while not over:
+            out["read GB"] = max(out["read GB"], round(io(p.pid) / 1e9, 2)); d = os.statvfs(tmp)
+            out["disk GB"] = max(out["disk GB"], round((free - d.f_bavail * d.f_frsize) / 1e9, 2)); time.sleep(0.05)
+    lines, over = [], []
+    def text():
+        for l in p.stdout: lines.append(l.decode())
+    t = threading.Thread(target=text); t.start()
+    w = threading.Thread(target=watch, daemon=True)
+    w.start(); t.join(); over.append(1); w.join(); _, status, used = os.wait4(p.pid, 0); p.returncode = status
+    print(json.dumps({"cmd": " ".join(args)[:60], "s": round(time.monotonic() - begun, 1), "cpu s": round(used.ru_utime + used.ru_stime, 1), "GB": round(used.ru_maxrss / 1e6, 2), "status": status, **out}), flush=True)
+    text = "".join(lines); print("   ", text.strip()[-show:], flush=True) if show else None
+    return text
+
+def file(i, late=0.05):
+    rng = np.random.default_rng(i); n = ROWS; long = 86_400_000_000 // FILES
+    at = i * long + rng.integers(0, long, n)
+    old = rng.random(n) < late; at = np.where(old, rng.integers(0, max(i, 1) * long, n), at)
+    return pa.table({"time": START + at.astype("timedelta64[us]"), "fan": rng.integers(0, SERIES, n).astype(np.int32), "speed": rng.integers(0, 4000, n) / 8})
+
+def sql(level):
+    return f"CREATE MATERIALIZED ROLLUP iot.r_{level} AS SELECT fan, time_bucket(INTERVAL '{ALL[level]}', time) AS bucket, {E('AGGS', 'count(*) AS n, sum(speed) AS total, avg(speed) AS mean, min(speed) AS low, max(speed) AS high')} FROM iot.r GROUP BY fan, bucket WITH (refresh_interval = 'off') WITH NO DATA"
+
+def load(name, ids, late=0.05):
+    d = folder / "files"; d.mkdir(exist_ok=True); out = []
+    for i in ids:
+        out.append(str(d / f"{name}{i}.parquet")); pq.write_table(file(i, late), out[-1], compression="lz4")
+    return out
+
+for what in sys.argv[3:]:
+    print("==", what, flush=True); w, _, n = what.partition(":")
+    quiet = dict(limits=False, show=200)
+    if w == "load":
+        fs = load("a", range(FILES))
+        run("import", "iot.r", fs[0], "--time-column", "time", "--series-key", "fan", "--chunk", "day", **quiet)
+        run("alter", "iot.r", "--set", "auto-maintain=false", **quiet)
+        for i in range(1, FILES, 200): run("append", "iot.r", "--rows-per-commit", "0", "--no-maintain", *fs[i:i + 200], **quiet)
+        for f in fs: os.unlink(f)
+    elif w == "late":  # a few more files with rows all over the day
+        fs = load("late", range(FILES - int(n), FILES), float(E("LATE", "0.05"))); run("append", "iot.r", "--rows-per-commit", "0", "--no-maintain", *fs, **quiet)
+    elif w == "now":  # a few more files with the newest rows only
+        fs = load("now", range(FILES - int(n), FILES), 0.0); run("append", "iot.r", "--rows-per-commit", "0", "--no-maintain", *fs, **quiet)
+    elif w == "query":  # n of them each: a day by fan, of all and of one
+        for where in ("", "WHERE fan = 77"):
+            q = f"SELECT count(*), sum(n), sum(total), min(low), max(high), sum(mean) FROM (SELECT fan, time_bucket(INTERVAL '1 day', time) AS b, count(*) AS n, sum(speed) AS total, avg(speed) AS mean, min(speed) AS low, max(speed) AS high FROM iot.r {where} GROUP BY 1, 2)"
+            for _ in range(int(n)): run("sql", q, show=300)
+    elif w == "rollups":
+        for l in (n.split(",") if n else LEVELS): run("sql", sql(l), **quiet)
+    elif w == "drop":
+        for l in (n.split(",") if n else LEVELS): run("sql", f"DROP MATERIALIZED ROLLUP IF EXISTS iot.r_{l}", **quiet)
+    elif w == "maintain": run("maintain", "iot.r", "--no-compact", "--no-retention", "--no-expire", "--no-index", *(["--max-refresh-time", n] if n else []), options=[f"timelake_refresh_memory_bytes={E('MEMORY', '5000000000')}"], show=int(E("SHOW", "6000")))
+    elif w == "refresh": run("sql", "--set", f"memory-limit={E('MEMORY', '5000000000')}", f"REFRESH MATERIALIZED ROLLUP iot.r_{n}", show=int(E("SHOW", "6000")))
+    elif w == "beside":  # maintenance, while another process appends a file with late rows every n seconds
+        stop, k = threading.Event(), [0]
+        fs = load("beside", range(FILES - 60, FILES))
+        def appends():
+            while not stop.is_set() and k[0] < 60:
+                subprocess.run([build, "-w", lake, "append", "iot.r", "--no-maintain", fs[k[0]]], capture_output=True, check=True); k[0] += 1; stop.wait(float(n or 5))
+        t = threading.Thread(target=appends); t.start(); time.sleep(1)
+        run("maintain", "iot.r", "--no-compact", "--no-retention", "--no-expire", "--no-index", options=[f"timelake_refresh_memory_bytes={E('MEMORY', '5000000000')}"], show=int(E("SHOW", "6000")))
+        stop.set(); t.join(); print("appends", k[0], flush=True)
+    elif w == "check":
+        for l in LEVELS: run("sql", f"SELECT '{l}' AS level, count(*), sum(n) AS n, sum(total) AS total, min(low), max(high) FROM iot.r_{l}", **quiet)

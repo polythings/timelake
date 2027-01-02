@@ -1,0 +1,74 @@
+{"set": "days", "late": 0.0, "build": "without", "what": "query by day, all series", "s": 21.1, "cpu_s": 85.8, "peak_gb": 7.57, "read_gb": 2.13, "disk_gb": 0.05, "status": 0}
+{"set": "days", "late": 0.0, "build": "without", "what": "query by day, all series", "s": 21.9, "cpu_s": 86.3, "peak_gb": 7.67, "read_gb": 2.13, "disk_gb": 0.63, "status": 0}
+{"set": "days", "late": 0.0, "build": "without", "what": "query by day, all series", "s": 18.7, "cpu_s": 84.3, "peak_gb": 7.58, "read_gb": 2.13, "disk_gb": 0.74, "status": 0}
+{"set": "days", "late": 0.0, "build": "without", "what": "query by day, one series", "s": 1.0, "cpu_s": 1.5, "peak_gb": 0.38, "read_gb": 0.28, "disk_gb": 0, "status": 0}
+{"set": "days", "late": 0.0, "build": "without", "what": "query by day, one series", "s": 1.1, "cpu_s": 1.5, "peak_gb": 0.41, "read_gb": 0.28, "disk_gb": 0, "status": 0}
+{"set": "days", "late": 0.0, "build": "without", "what": "query by day, one series", "s": 1.1, "cpu_s": 1.5, "peak_gb": 0.43, "read_gb": 0.28, "disk_gb": 0, "status": 0}
+{"set": "days", "late": 0.0, "build": "with", "what": "query by day, all series", "s": 0.6, "cpu_s": 1.0, "peak_gb": 0.31, "read_gb": 0.07, "disk_gb": 0, "status": 0}
+{"set": "days", "late": 0.0, "build": "with", "what": "query by day, all series", "s": 0.4, "cpu_s": 1.0, "peak_gb": 0.32, "read_gb": 0.07, "disk_gb": 0, "status": 0}
+{"set": "days", "late": 0.0, "build": "with", "what": "query by day, all series", "s": 0.4, "cpu_s": 1.0, "peak_gb": 0.32, "read_gb": 0.07, "disk_gb": 0, "status": 0}
+{"set": "days", "late": 0.0, "build": "with", "what": "query by day, one series", "s": 0.2, "cpu_s": 0.1, "peak_gb": 0.12, "read_gb": 0.01, "disk_gb": 0, "status": 0}
+{"set": "days", "late": 0.0, "build": "with", "what": "query by day, one series", "s": 0.1, "cpu_s": 0.1, "peak_gb": 0.12, "read_gb": 0, "disk_gb": 0, "status": 0}
+{"set": "days", "late": 0.0, "build": "with", "what": "query by day, one series", "s": 0.1, "cpu_s": 0.1, "peak_gb": 0.12, "read_gb": 0, "disk_gb": 0, "status": 0}
+{"set": "days", "late": 0.05, "build": "without", "what": "query by day, all series", "s": 18.6, "cpu_s": 84.9, "peak_gb": 7.53, "read_gb": 2.13, "disk_gb": 0.06, "status": 0}
+{"set": "days", "late": 0.05, "build": "without", "what": "query by day, all series", "s": 18.2, "cpu_s": 84.2, "peak_gb": 7.34, "read_gb": 2.13, "disk_gb": 0.23, "status": 0}
+{"set": "days", "late": 0.05, "build": "without", "what": "query by day, all series", "s": 17.5, "cpu_s": 81.9, "peak_gb": 7.44, "read_gb": 2.13, "disk_gb": 0.33, "status": 0}
+{"set": "days", "late": 0.05, "build": "without", "what": "query by day, one series", "s": 1.3, "cpu_s": 1.5, "peak_gb": 0.41, "read_gb": 0.28, "disk_gb": 0, "status": 0}
+{"set": "days", "late": 0.05, "build": "without", "what": "query by day, one series", "s": 1.0, "cpu_s": 1.5, "peak_gb": 0.42, "read_gb": 0.28, "disk_gb": 0, "status": 0}
+{"set": "days", "late": 0.05, "build": "without", "what": "query by day, one series", "s": 1.0, "cpu_s": 1.5, "peak_gb": 0.43, "read_gb": 0.28, "disk_gb": 0, "status": 0}
+{"set": "days", "late": 0.05, "build": "with", "what": "query by day, all series", "s": 15.7, "cpu_s": 80.3, "peak_gb": 7.64, "read_gb": 2.13, "disk_gb": 0.2, "status": 0}
+{"set": "days", "late": 0.05, "build": "with", "what": "query by day, all series", "s": 16.6, "cpu_s": 83.4, "peak_gb": 7.56, "read_gb": 2.13, "disk_gb": 2.72, "status": 0}
+{"set": "days", "late": 0.05, "build": "with", "what": "query by day, all series", "s": 17.9, "cpu_s": 84.5, "peak_gb": 8.01, "read_gb": 2.13, "disk_gb": 1.46, "status": 0}
+{"set": "days", "late": 0.05, "build": "with", "what": "query by day, one series", "s": 0.9, "cpu_s": 1.5, "peak_gb": 0.42, "read_gb": 0.28, "disk_gb": 0.29, "status": 0}
+{"set": "days", "late": 0.05, "build": "with", "what": "query by day, one series", "s": 1.1, "cpu_s": 1.5, "peak_gb": 0.41, "read_gb": 0.28, "disk_gb": 0.51, "status": 0}
+{"set": "days", "late": 0.05, "build": "with", "what": "query by day, one series", "s": 1.0, "cpu_s": 1.5, "peak_gb": 0.42, "read_gb": 0.28, "disk_gb": 0.49, "status": 0}
+{"set": "days", "late": 0.0, "build": "without", "what": "days alone", "s": 20.3, "cpu_s": 93.0, "peak_gb": 8.54, "read_gb": 5.81, "disk_gb": 6.35, "status": 0}
+{"set": "days", "late": 0.0, "build": "with", "what": "days alone", "s": 0.4, "cpu_s": 1.2, "peak_gb": 0.33, "read_gb": 0.08, "disk_gb": 0.01, "status": 0}
+{"set": "days", "late": 0.0, "build": "without", "what": "days alone", "s": 18.9, "cpu_s": 89.7, "peak_gb": 8.94, "read_gb": 5.48, "disk_gb": 4.57, "status": 0}
+{"set": "days", "late": 0.0, "build": "with", "what": "days alone", "s": 0.4, "cpu_s": 1.2, "peak_gb": 0.32, "read_gb": 0.08, "disk_gb": 0, "status": 0}
+{"set": "days", "late": 0.05, "build": "without", "what": "days alone", "s": 18.0, "cpu_s": 89.4, "peak_gb": 8.68, "read_gb": 5.65, "disk_gb": 5.99, "status": 0}
+{"set": "days", "late": 0.05, "build": "with", "what": "days alone", "s": 19.1, "cpu_s": 92.6, "peak_gb": 8.84, "read_gb": 5.63, "disk_gb": 6.93, "status": 0}
+{"set": "days", "late": 0.05, "build": "without", "what": "days alone", "s": 24.5, "cpu_s": 101.3, "peak_gb": 9.04, "read_gb": 6.2, "disk_gb": 9.03, "status": 0}
+{"set": "days", "late": 0.05, "build": "with", "what": "days alone", "s": 20.5, "cpu_s": 96.2, "peak_gb": 8.89, "read_gb": 5.88, "disk_gb": 7.52, "status": 0}
+{"set": "runs", "late": 0.0, "build": "with", "what": "minutes alone", "s": 0.9, "cpu_s": 1.1, "peak_gb": 0.32, "read_gb": 0.05, "disk_gb": 0.05, "status": 0}
+{"set": "runs", "late": 0.0, "build": "with", "what": "the other six", "s": 3.2, "cpu_s": 4.9, "peak_gb": 0.72, "read_gb": 1.43, "disk_gb": 0.02, "status": 0}
+{"set": "runs", "late": 0.0, "build": "without", "what": "days alone", "s": 39.6, "cpu_s": 108.6, "peak_gb": 8.68, "read_gb": 6.75, "disk_gb": 7.92, "status": 0}
+{"set": "runs", "late": 0.0, "build": "with", "what": "days alone", "s": 0.9, "cpu_s": 1.3, "peak_gb": 0.33, "read_gb": 0.08, "disk_gb": 0, "status": 0}
+{"set": "runs", "late": 0.0, "build": "without", "what": "days alone", "s": 38.0, "cpu_s": 112.4, "peak_gb": 8.66, "read_gb": 7.1, "disk_gb": 8.58, "status": 0}
+{"set": "runs", "late": 0.0, "build": "with", "what": "days alone", "s": 0.6, "cpu_s": 1.3, "peak_gb": 0.33, "read_gb": 0.08, "disk_gb": 0, "status": 0}
+{"set": "runs", "late": 0.02, "build": "without", "what": "minutes alone", "s": 6.5, "cpu_s": 15.2, "peak_gb": 4.15, "read_gb": 2.2, "disk_gb": 0.05, "status": 0}
+{"set": "runs", "late": 0.02, "build": "without", "what": "the other six", "s": 3.2, "cpu_s": 4.8, "peak_gb": 0.43, "read_gb": 0.88, "disk_gb": 0.03, "status": 0}
+{"set": "runs", "late": 0.02, "build": "with", "what": "minutes alone", "s": 6.0, "cpu_s": 15.1, "peak_gb": 4.03, "read_gb": 2.2, "disk_gb": 0.11, "status": 0}
+{"set": "runs", "late": 0.02, "build": "with", "what": "the other six", "s": 3.1, "cpu_s": 4.9, "peak_gb": 0.46, "read_gb": 0.88, "disk_gb": 0.05, "status": 0}
+{"set": "runs", "late": 0.02, "build": "without", "what": "minutes alone", "s": 6.4, "cpu_s": 15.3, "peak_gb": 4.27, "read_gb": 2.2, "disk_gb": 0.25, "status": 0}
+{"set": "runs", "late": 0.02, "build": "without", "what": "the other six", "s": 3.5, "cpu_s": 4.8, "peak_gb": 0.4, "read_gb": 0.88, "disk_gb": 0.16, "status": 0}
+{"set": "runs", "late": 0.02, "build": "with", "what": "minutes alone", "s": 5.7, "cpu_s": 15.0, "peak_gb": 4.26, "read_gb": 2.2, "disk_gb": 0.32, "status": 0}
+{"set": "runs", "late": 0.02, "build": "with", "what": "the other six", "s": 3.1, "cpu_s": 4.8, "peak_gb": 0.42, "read_gb": 0.88, "disk_gb": 0.08, "status": 0}
+{"set": "runs", "late": 0.02, "build": "without", "what": "days alone", "s": 31.8, "cpu_s": 106.6, "peak_gb": 8.94, "read_gb": 6.26, "disk_gb": 7.32, "status": 0}
+{"set": "runs", "late": 0.02, "build": "with", "what": "days alone", "s": 32.1, "cpu_s": 106.4, "peak_gb": 8.58, "read_gb": 6.48, "disk_gb": 7.58, "status": 0}
+{"set": "runs", "late": 0.02, "build": "without", "what": "days alone", "s": 30.7, "cpu_s": 108.2, "peak_gb": 8.88, "read_gb": 6.59, "disk_gb": 8.22, "status": 0}
+{"set": "runs", "late": 0.02, "build": "with", "what": "days alone", "s": 26.6, "cpu_s": 103.8, "peak_gb": 8.62, "read_gb": 5.71, "disk_gb": 6.0, "status": 0}
+{"set": "runs", "late": 0.2, "build": "without", "what": "minutes alone", "s": 6.0, "cpu_s": 21.4, "peak_gb": 3.98, "read_gb": 2.2, "disk_gb": 0.26, "status": 0}
+{"set": "runs", "late": 0.2, "build": "without", "what": "the other six", "s": 5.2, "cpu_s": 8.2, "peak_gb": 0.85, "read_gb": 0.62, "disk_gb": 0.24, "status": 0}
+{"set": "runs", "late": 0.2, "build": "with", "what": "minutes alone", "s": 5.2, "cpu_s": 21.1, "peak_gb": 3.67, "read_gb": 2.2, "disk_gb": 0.01, "status": 0}
+{"set": "runs", "late": 0.2, "build": "with", "what": "the other six", "s": 5.0, "cpu_s": 8.2, "peak_gb": 0.82, "read_gb": 0.62, "disk_gb": 0.19, "status": 0}
+{"set": "runs", "late": 0.2, "build": "without", "what": "minutes alone", "s": 5.6, "cpu_s": 21.3, "peak_gb": 3.67, "read_gb": 2.2, "disk_gb": 0.62, "status": 0}
+{"set": "runs", "late": 0.2, "build": "without", "what": "the other six", "s": 5.1, "cpu_s": 8.2, "peak_gb": 0.83, "read_gb": 0.62, "disk_gb": 0.05, "status": 0}
+{"set": "runs", "late": 0.2, "build": "with", "what": "minutes alone", "s": 7.3, "cpu_s": 22.1, "peak_gb": 4.49, "read_gb": 2.2, "disk_gb": 0.43, "status": 0}
+{"set": "runs", "late": 0.2, "build": "with", "what": "the other six", "s": 5.5, "cpu_s": 8.3, "peak_gb": 0.78, "read_gb": 0.62, "disk_gb": 0.27, "status": 0}
+{"set": "runs", "late": 0.2, "build": "without", "what": "days alone", "s": 28.1, "cpu_s": 104.0, "peak_gb": 8.66, "read_gb": 5.58, "disk_gb": 6.18, "status": 0}
+{"set": "runs", "late": 0.2, "build": "with", "what": "days alone", "s": 27.4, "cpu_s": 106.5, "peak_gb": 8.91, "read_gb": 6.27, "disk_gb": 6.5, "status": 0}
+{"set": "runs", "late": 0.2, "build": "without", "what": "days alone", "s": 26.1, "cpu_s": 105.8, "peak_gb": 8.72, "read_gb": 6.34, "disk_gb": 6.82, "status": 0}
+{"set": "runs", "late": 0.2, "build": "with", "what": "days alone", "s": 24.3, "cpu_s": 105.7, "peak_gb": 9.21, "read_gb": 6.2, "disk_gb": 6.61, "status": 0}
+{"set": "again", "late": 0.0, "build": "without", "what": "minutes alone", "s": 0.4, "cpu_s": 1.0, "peak_gb": 0.31, "read_gb": 0.05, "disk_gb": 0.01, "status": 0}
+{"set": "again", "late": 0.0, "build": "without", "what": "the other six", "s": 2.1, "cpu_s": 4.8, "peak_gb": 0.77, "read_gb": 1.43, "disk_gb": 0.02, "status": 0}
+{"set": "again", "late": 0.0, "build": "with", "what": "minutes alone", "s": 0.4, "cpu_s": 1.0, "peak_gb": 0.32, "read_gb": 0.05, "disk_gb": 0, "status": 0}
+{"set": "again", "late": 0.0, "build": "with", "what": "the other six", "s": 2.1, "cpu_s": 4.7, "peak_gb": 0.74, "read_gb": 1.43, "disk_gb": 0.01, "status": 0}
+{"set": "again", "late": 0.0, "build": "without", "what": "minutes alone", "s": 0.4, "cpu_s": 1.0, "peak_gb": 0.29, "read_gb": 0.05, "disk_gb": 0.01, "status": 0}
+{"set": "again", "late": 0.0, "build": "without", "what": "the other six", "s": 1.9, "cpu_s": 4.8, "peak_gb": 0.8, "read_gb": 1.43, "disk_gb": 0.01, "status": 0}
+{"set": "again", "late": 0.0, "build": "with", "what": "minutes alone", "s": 0.4, "cpu_s": 1.0, "peak_gb": 0.3, "read_gb": 0.05, "disk_gb": 0, "status": 0}
+{"set": "again", "late": 0.0, "build": "with", "what": "the other six", "s": 1.8, "cpu_s": 4.6, "peak_gb": 0.8, "read_gb": 1.43, "disk_gb": 0.02, "status": 0}
+{"set": "again", "late": 0.0, "build": "without", "what": "minutes alone", "s": 0.4, "cpu_s": 1.0, "peak_gb": 0.29, "read_gb": 0.05, "disk_gb": 0.01, "status": 0}
+{"set": "again", "late": 0.0, "build": "without", "what": "the other six", "s": 1.8, "cpu_s": 4.6, "peak_gb": 0.79, "read_gb": 1.43, "disk_gb": 0.02, "status": 0}
+{"set": "again", "late": 0.0, "build": "with", "what": "minutes alone", "s": 0.4, "cpu_s": 1.0, "peak_gb": 0.3, "read_gb": 0.05, "disk_gb": 0, "status": 0}
+{"set": "again", "late": 0.0, "build": "with", "what": "the other six", "s": 1.9, "cpu_s": 4.8, "peak_gb": 0.81, "read_gb": 1.43, "disk_gb": 0.02, "status": 0}
