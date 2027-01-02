@@ -63,6 +63,12 @@ def test_jsonl_round_trip(tmp_path: Path) -> None:
     assert read_jsonl(path) == [{"a": 1}, {"a": 2}]
 
 
+def test_jsonl_has_null_for_numbers_that_json_lacks(tmp_path: Path) -> None:
+    path = tmp_path / "r.jsonl"
+    append_jsonl(path, {"sums": [1.5, float("nan")], "probes": {"lag": float("inf")}, "rows": 3})
+    assert path.read_text() == '{"sums": [1.5, null], "probes": {"lag": null}, "rows": 3}\n'
+
+
 def test_read_jsonl_of_missing_file_is_empty(tmp_path: Path) -> None:
     assert read_jsonl(tmp_path / "missing.jsonl") == []
 

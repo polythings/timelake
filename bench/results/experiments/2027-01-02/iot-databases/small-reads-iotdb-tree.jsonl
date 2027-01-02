@@ -1,0 +1,8 @@
+{"kind": "load", "rows": 188362280, "seconds": 82.98060712900042}
+{"kind": "reads", "model": "tree", "read": "range", "reads": 44, "p50_ms": 5.62, "p90_ms": 15.1, "p99_ms": 101.9, "max_ms": 103.15, "last_tag": "M00034.motor_current", "last_rows": 720}
+{"kind": "reads", "model": "tree", "read": "latest", "reads": 112, "p50_ms": 1.15, "p90_ms": 1.64, "p99_ms": 2.18, "max_ms": 3.65, "last_tag": "M00027.vibration", "last_rows": 2}
+{"kind": "reads", "model": "tree", "read": "days", "reads": 41, "p50_ms": 4.74, "p90_ms": 158.5, "p99_ms": 171.15, "max_ms": 173.37, "last_tag": "M00024.flow", "last_rows": 258582}
+{"kind": "reads", "model": "tree", "read": "hour", "reads": 106, "p50_ms": 1.38, "p90_ms": 1.84, "p99_ms": 2.74, "max_ms": 2.98, "last_tag": "M00020.alarm", "last_rows": 1}
+{"kind": "reads", "model": "tree", "read": "alarms", "reads": 20, "p50_ms": 1.93, "p90_ms": 2.81, "p99_ms": 3.07, "max_ms": 3.08, "last_tag": "M00010.state", "last_rows": 9}
+{"kind": "reads", "model": "tree", "read": "latest-all", "reads": 30, "p50_ms": 7.87, "p90_ms": 8.72, "p99_ms": 9.23, "max_ms": 9.29, "last_tag": "M00043.alarm", "last_rows": 500}
+{"kind": "reads", "model": "tree", "read": "day", "reads": 47, "p50_ms": 1.59, "p90_ms": 5.66, "p99_ms": 7.26, "max_ms": 7.33, "last_tag": "M00045.pressure", "last_rows": 86400}

@@ -354,7 +354,7 @@ SINCE @TS('2026-01-03 12:00:00') UNTIL @TS('2026-01-03 12:10:00');
 SELECT t.name, t.driver
 FROM r JOIN tags t ON r.series = CAST(t.id AS VARCHAR)
 GROUP BY t.name, t.driver
-HAVING sum(r.total) / sum(r.n) < 1;
+HAVING sum(r.total) / nullif(sum(r.n), 0) < 1;
 
 -- name: long-driving-sessions [cassandra]
 -- Cassandra: each truck's means of 10 minutes. The client: the trucks of the fleet, and the count.
@@ -390,8 +390,8 @@ GROUP BY t.fleet;
 -- Cassandra: each truck's sums by day, of the rows while it moved. The client: the means of each fleet.
 FETCH r = sum(fuel_consumption) AS fuel, count(fuel_consumption) AS n, count(velocity) AS moving
 FROM readings WHERE velocity > 1;
-SELECT t.fleet, sum(r.fuel) / sum(r.n) AS avg_fuel_consumption,
-       sum(t.nominal_fuel_consumption * r.moving) / sum(r.moving) AS projected_fuel_consumption
+SELECT t.fleet, sum(r.fuel) / nullif(sum(r.n), 0) AS avg_fuel_consumption,
+       sum(t.nominal_fuel_consumption * r.moving) / nullif(sum(r.moving), 0) AS projected_fuel_consumption
 FROM r JOIN tags t ON r.series = CAST(t.id AS VARCHAR)
 WHERE t.fleet IS NOT NULL AND t.nominal_fuel_consumption IS NOT NULL AND t.name IS NOT NULL
 GROUP BY t.fleet;
@@ -440,7 +440,7 @@ ORDER BY 1, 2;
 -- Cassandra: each truck's sum by partition. The client: all else.
 FETCH r = sum(current_load) AS total, count(current_load) AS n FROM diagnostics;
 SELECT t.fleet, t.model, t.load_capacity, avg(d.avg_load / t.load_capacity) AS avg_load_percentage
-FROM (SELECT series, sum(total) / sum(n) AS avg_load FROM r GROUP BY series) d
+FROM (SELECT series, sum(total) / nullif(sum(n), 0) AS avg_load FROM r GROUP BY series) d
 JOIN tags t ON d.series = CAST(t.id AS VARCHAR)
 WHERE t.name IS NOT NULL
 GROUP BY t.fleet, t.model, t.load_capacity;

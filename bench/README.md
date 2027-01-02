@@ -335,6 +335,9 @@ series' latest value, 1% for a machine's last 10 alarms, 5% for every series' la
 hour, and 1% for a long range (`--mix`; the queries are in `queries/<suite>_reads`). Some series are asked for far more
 often than others: the r-th most popular one in proportion to 1 / r^1.1 (`--zipf`).
 
+The reference's reads took 9 to 13 GB of memory with 190 million rows. Leave it out of `--systems` when a database's server runs on the
+same machine and has half of its memory; the systems' answers are then checked against each other.
+
 Two kinds are only read if `--mix` has them: `day`, one series' raw values of the last day, and `days`, those of 30 days
 (3 in TSBS IoT), such as `--mix latest=40,latest-all=10,hour=30,day=10,days=10`.
 

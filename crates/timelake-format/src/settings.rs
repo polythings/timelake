@@ -137,6 +137,8 @@ pub enum Kind {
     Uuid,
     /// The state of an ingestion, as JSON ([`crate::ingest_state`]).
     IngestState,
+    /// Anything.
+    Text,
 }
 
 impl Kind {
@@ -169,6 +171,7 @@ impl Kind {
             Self::SequenceRanges => parses::<RolledBack>(s),
             Self::ChangedRows => parses::<ChangedRows>(s),
             Self::IngestState => parses::<Stored>(s),
+            Self::Text => Ok(()),
         }
     }
 }
@@ -194,6 +197,7 @@ impl fmt::Display for Kind {
             Self::RollupAggregates | Self::KeyIds | Self::ChangedRows | Self::IngestState => "JSON",
             Self::SequenceRanges => "ranges",
             Self::Uuid => "UUID",
+            Self::Text => "text",
         })
     }
 }
@@ -912,6 +916,32 @@ pub static SETTINGS: &[Setting] = &[
                       all of its buckets.",
     },
     Setting {
+        name: "rollup-tried-at",
+        kind: Kind::EpochMillis,
+        default: DefaultValue::Unset("none"),
+        levels: &[],
+        since: "unreleased",
+        description: "On a rollup: when maintenance last began a long step of its refresh, or failed.",
+    },
+    Setting {
+        name: "rollup-tries",
+        kind: Kind::Count,
+        default: DefaultValue::Unset("none"),
+        levels: &[],
+        since: "unreleased",
+        description: "On a rollup: how many refreshes in a row began a long step, or failed, without new buckets since. \
+                      After two, maintenance refreshes the table's other rollups first.",
+    },
+    Setting {
+        name: "rollup-tried-with",
+        kind: Kind::Text,
+        default: DefaultValue::Unset("none"),
+        levels: &[],
+        since: "unreleased",
+        description: "On a rollup: which version of its table it reflected when `rollup-tries` was written, and how far its \
+                      refresh had come. `rollup-tries` counts only while that is so.",
+    },
+    Setting {
         name: "rollup-source-uuid",
         kind: Kind::Uuid,
         default: DefaultValue::Unset("none"),
@@ -1056,6 +1086,9 @@ mod tests {
             property::ROLLUP_SKIP_EQUAL_ROWS,
             property::ROLLUP_CREATE_TIMEOUT,
             property::ROLLUP_CREATING,
+            property::ROLLUP_TRIED_AT,
+            property::ROLLUP_TRIES,
+            property::ROLLUP_TRIED_WITH,
             property::VERSION_CHECK_INTERVAL,
             property::COMMIT_TIMEOUT,
             property::DATA_PAGE_ROWS,
@@ -1069,7 +1102,7 @@ mod tests {
         ] {
             assert_eq!(find(key).map(Setting::property).as_deref(), Some(key));
         }
-        assert_eq!(SETTINGS.len(), 63, "a new setting needs a property constant and an entry above");
+        assert_eq!(SETTINGS.len(), 66, "a new setting needs a property constant and an entry above");
     }
 
     /// A stated default is what the contract uses when the property is unset.

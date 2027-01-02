@@ -1,0 +1,34 @@
+{"kind": "run", "started": "2027-01-02T12:34:10+00:00", "workload": "iiot", "scale": "small", "params": {"days": 30, "tags": 500, "seed": 20261015}, "target": "local", "tuning": "default", "state": "maintained", "tables": {"timelake": {"run": "20270102T095808Z-iiot-small-local-iot-databases-default", "state": "maintained", "tables": {"readings": {"files": 30, "rows": 185477969, "bytes": 353211050}, "tags": {"files": 1, "rows": 500, "bytes": 6408}}}, "cassandra": {"run": "20270102T095808Z-iiot-small-local-iot-databases-default", "state": "maintained", "tables": null}}, "commit": "0aabb933d6a1fe3aadf0a4ee3d3a0abf3a2b7ab4", "dirty": false, "machine": "c8gd.2xlarge", "versions": {"timelake": "0.7.0", "duckdb": "2.0.1", "cassandra-driver": "3.30.1", "cassandra": "5.0.9"}, "mix": {"latest": 30.0, "alarms": 5.0, "latest-all": 5.0, "hour": 30.0, "range": 10.0, "day": 10.0, "days": 10.0}, "zipf": 1.1, "seed": 1, "clock": 2, "builds": {"package": {"sha256": "ddbf9fc18bc7"}, "cli": {"sha256": "46727e23e2f3"}}}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "kept", "read": "all", "reads": 400, "p50_ms": 2.94, "p90_ms": 13.07, "p99_ms": 65.62, "max_ms": 75.6}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "kept", "read": "alarms", "reads": 20, "p50_ms": 26.25, "p90_ms": 26.97, "p99_ms": 27.96, "max_ms": 28.17}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "kept", "read": "day", "reads": 47, "p50_ms": 3.01, "p90_ms": 4.3, "p99_ms": 5.72, "max_ms": 5.82}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "kept", "read": "days", "reads": 41, "p50_ms": 10.27, "p90_ms": 65.62, "p99_ms": 72.3, "max_ms": 75.6}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "kept", "read": "hour", "reads": 106, "p50_ms": 3.01, "p90_ms": 3.38, "p99_ms": 3.72, "max_ms": 3.93}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "kept", "read": "latest", "reads": 112, "p50_ms": 1.04, "p90_ms": 1.28, "p99_ms": 1.41, "max_ms": 1.43}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "kept", "read": "latest-all", "reads": 30, "p50_ms": 0.93, "p90_ms": 1.15, "p99_ms": 1.22, "max_ms": 1.23}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "kept", "read": "range", "reads": 44, "p50_ms": 11.2, "p90_ms": 17.8, "p99_ms": 23.04, "max_ms": 23.87}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "fresh", "read": "all", "reads": 20, "p50_ms": 10.26, "p90_ms": 25.54, "p99_ms": 75.03, "max_ms": 84.07}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "fresh", "read": "alarms", "reads": 1, "p50_ms": 36.52, "p90_ms": 36.52, "p99_ms": 36.52, "max_ms": 36.52}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "fresh", "read": "day", "reads": 3, "p50_ms": 10.29, "p90_ms": 10.42, "p99_ms": 10.45, "max_ms": 10.46}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "fresh", "read": "days", "reads": 2, "p50_ms": 52.46, "p90_ms": 77.74, "p99_ms": 83.43, "max_ms": 84.07}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "fresh", "read": "hour", "reads": 7, "p50_ms": 10.35, "p90_ms": 10.53, "p99_ms": 10.59, "max_ms": 10.6}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "fresh", "read": "latest", "reads": 5, "p50_ms": 7.77, "p90_ms": 7.83, "p99_ms": 7.84, "max_ms": 7.84}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "fresh", "read": "latest-all", "reads": 1, "p50_ms": 7.48, "p90_ms": 7.48, "p99_ms": 7.48, "max_ms": 7.48}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "fresh", "read": "range", "reads": 1, "p50_ms": 24.32, "p90_ms": 24.32, "p99_ms": 24.32, "max_ms": 24.32}
+{"kind": "reads", "system": "cassandra", "reader": "cassandra", "process": "kept", "read": "all", "reads": 400, "p50_ms": 3.86, "p90_ms": 79.47, "p99_ms": 3836.88, "max_ms": 4275.81}
+{"kind": "reads", "system": "cassandra", "reader": "cassandra", "process": "kept", "read": "alarms", "reads": 20, "p50_ms": 4.4, "p90_ms": 6.06, "p99_ms": 6.98, "max_ms": 7.09}
+{"kind": "reads", "system": "cassandra", "reader": "cassandra", "process": "kept", "read": "day", "reads": 47, "p50_ms": 6.06, "p90_ms": 61.67, "p99_ms": 131.16, "max_ms": 131.47}
+{"kind": "reads", "system": "cassandra", "reader": "cassandra", "process": "kept", "read": "days", "reads": 41, "p50_ms": 70.33, "p90_ms": 3782.94, "p99_ms": 3828.47, "max_ms": 3832.77}
+{"kind": "reads", "system": "cassandra", "reader": "cassandra", "process": "kept", "read": "hour", "reads": 106, "p50_ms": 3.36, "p90_ms": 7.12, "p99_ms": 8.77, "max_ms": 9.41}
+{"kind": "reads", "system": "cassandra", "reader": "cassandra", "process": "kept", "read": "latest", "reads": 112, "p50_ms": 2.37, "p90_ms": 2.87, "p99_ms": 3.97, "max_ms": 4.34}
+{"kind": "reads", "system": "cassandra", "reader": "cassandra", "process": "kept", "read": "latest-all", "reads": 30, "p50_ms": 11.05, "p90_ms": 11.59, "p99_ms": 13.23, "max_ms": 13.62}
+{"kind": "reads", "system": "cassandra", "reader": "cassandra", "process": "kept", "read": "range", "reads": 44, "p50_ms": 78.8, "p90_ms": 468.09, "p99_ms": 4270.86, "max_ms": 4275.81}
+{"kind": "reads", "system": "cassandra", "reader": "cassandra", "process": "fresh", "read": "all", "reads": 20, "p50_ms": 40.82, "p90_ms": 139.73, "p99_ms": 3180.71, "max_ms": 3816.59}
+{"kind": "reads", "system": "cassandra", "reader": "cassandra", "process": "fresh", "read": "alarms", "reads": 1, "p50_ms": 40.73, "p90_ms": 40.73, "p99_ms": 40.73, "max_ms": 40.73}
+{"kind": "reads", "system": "cassandra", "reader": "cassandra", "process": "fresh", "read": "day", "reads": 3, "p50_ms": 42.97, "p90_ms": 52.19, "p99_ms": 54.26, "max_ms": 54.5}
+{"kind": "reads", "system": "cassandra", "reader": "cassandra", "process": "fresh", "read": "days", "reads": 2, "p50_ms": 1959.82, "p90_ms": 3445.23, "p99_ms": 3779.45, "max_ms": 3816.59}
+{"kind": "reads", "system": "cassandra", "reader": "cassandra", "process": "fresh", "read": "hour", "reads": 7, "p50_ms": 40.81, "p90_ms": 41.8, "p99_ms": 41.94, "max_ms": 41.96}
+{"kind": "reads", "system": "cassandra", "reader": "cassandra", "process": "fresh", "read": "latest", "reads": 5, "p50_ms": 39.83, "p90_ms": 40.6, "p99_ms": 40.64, "max_ms": 40.64}
+{"kind": "reads", "system": "cassandra", "reader": "cassandra", "process": "fresh", "read": "latest-all", "reads": 1, "p50_ms": 47.8, "p90_ms": 47.8, "p99_ms": 47.8, "max_ms": 47.8}
+{"kind": "reads", "system": "cassandra", "reader": "cassandra", "process": "fresh", "read": "range", "reads": 1, "p50_ms": 469.84, "p90_ms": 469.84, "p99_ms": 469.84, "max_ms": 469.84}
+{"kind": "end", "differing": []}

@@ -1,0 +1,34 @@
+{"kind": "run", "started": "2027-01-02T09:34:32+00:00", "workload": "iiot", "scale": "small", "params": {"days": 30, "tags": 500, "seed": 20261015}, "target": "local", "tuning": "tuned", "state": "maintained", "tables": {"reference": {"run": "20270102T084523Z-iiot-small-local-iot-databases", "state": "maintained", "tables": null}, "timelake": {"run": "20270102T084523Z-iiot-small-local-iot-databases", "state": "maintained", "tables": {"readings": {"files": 30, "rows": 185477969, "bytes": 353211099}, "readings_1h": {"files": 1, "rows": 359775, "bytes": 12681806}, "tags": {"files": 1, "rows": 500, "bytes": 6408}}}}, "commit": "a12874a99739e5975cad3e1414b4d86fdbc3ec69", "dirty": false, "machine": "c8gd.2xlarge", "versions": {"duckdb": "2.0.1", "timelake": "0.7.0"}, "mix": {"latest": 30.0, "alarms": 5.0, "latest-all": 5.0, "hour": 30.0, "range": 10.0, "day": 10.0, "days": 10.0}, "zipf": 1.1, "seed": 1, "clock": 2, "builds": {"package": {"sha256": "ddbf9fc18bc7"}, "cli": {"sha256": "46727e23e2f3"}}}
+{"kind": "reads", "system": "reference", "reader": "duckdb", "process": "kept", "read": "all", "reads": 400, "p50_ms": 175.53, "p90_ms": 395.24, "p99_ms": 4837.77, "max_ms": 4969.84}
+{"kind": "reads", "system": "reference", "reader": "duckdb", "process": "kept", "read": "alarms", "reads": 20, "p50_ms": 175.42, "p90_ms": 201.85, "p99_ms": 220.94, "max_ms": 222.1}
+{"kind": "reads", "system": "reference", "reader": "duckdb", "process": "kept", "read": "day", "reads": 47, "p50_ms": 53.96, "p90_ms": 63.94, "p99_ms": 78.94, "max_ms": 84.37}
+{"kind": "reads", "system": "reference", "reader": "duckdb", "process": "kept", "read": "days", "reads": 41, "p50_ms": 303.11, "p90_ms": 406.18, "p99_ms": 461.64, "max_ms": 486.66}
+{"kind": "reads", "system": "reference", "reader": "duckdb", "process": "kept", "read": "hour", "reads": 106, "p50_ms": 41.44, "p90_ms": 55.75, "p99_ms": 89.27, "max_ms": 97.46}
+{"kind": "reads", "system": "reference", "reader": "duckdb", "process": "kept", "read": "latest", "reads": 112, "p50_ms": 280.14, "p90_ms": 371.43, "p99_ms": 414.35, "max_ms": 418.39}
+{"kind": "reads", "system": "reference", "reader": "duckdb", "process": "kept", "read": "latest-all", "reads": 30, "p50_ms": 4755.37, "p90_ms": 4844.37, "p99_ms": 4940.84, "max_ms": 4969.84}
+{"kind": "reads", "system": "reference", "reader": "duckdb", "process": "kept", "read": "range", "reads": 44, "p50_ms": 277.33, "p90_ms": 385.84, "p99_ms": 426.7, "max_ms": 450.7}
+{"kind": "reads", "system": "reference", "reader": "duckdb", "process": "fresh", "read": "all", "reads": 20, "p50_ms": 259.02, "p90_ms": 501.18, "p99_ms": 3802.85, "max_ms": 4570.28}
+{"kind": "reads", "system": "reference", "reader": "duckdb", "process": "fresh", "read": "alarms", "reads": 1, "p50_ms": 273.72, "p90_ms": 273.72, "p99_ms": 273.72, "max_ms": 273.72}
+{"kind": "reads", "system": "reference", "reader": "duckdb", "process": "fresh", "read": "day", "reads": 3, "p50_ms": 155.13, "p90_ms": 156.03, "p99_ms": 156.23, "max_ms": 156.25}
+{"kind": "reads", "system": "reference", "reader": "duckdb", "process": "fresh", "read": "days", "reads": 2, "p50_ms": 439.84, "p90_ms": 486.24, "p99_ms": 496.68, "max_ms": 497.84}
+{"kind": "reads", "system": "reference", "reader": "duckdb", "process": "fresh", "read": "hour", "reads": 7, "p50_ms": 146.78, "p90_ms": 204.65, "p99_ms": 245.04, "max_ms": 249.53}
+{"kind": "reads", "system": "reference", "reader": "duckdb", "process": "fresh", "read": "latest", "reads": 5, "p50_ms": 285.33, "p90_ms": 401.62, "p99_ms": 408.51, "max_ms": 409.27}
+{"kind": "reads", "system": "reference", "reader": "duckdb", "process": "fresh", "read": "latest-all", "reads": 1, "p50_ms": 4570.28, "p90_ms": 4570.28, "p99_ms": 4570.28, "max_ms": 4570.28}
+{"kind": "reads", "system": "reference", "reader": "duckdb", "process": "fresh", "read": "range", "reads": 1, "p50_ms": 531.22, "p90_ms": 531.22, "p99_ms": 531.22, "max_ms": 531.22}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "kept", "read": "all", "reads": 400, "p50_ms": 2.98, "p90_ms": 11.2, "p99_ms": 67.93, "max_ms": 172.6}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "kept", "read": "alarms", "reads": 20, "p50_ms": 26.87, "p90_ms": 28.68, "p99_ms": 29.22, "max_ms": 29.27}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "kept", "read": "day", "reads": 47, "p50_ms": 3.07, "p90_ms": 4.52, "p99_ms": 5.6, "max_ms": 5.69}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "kept", "read": "days", "reads": 41, "p50_ms": 10.93, "p90_ms": 67.29, "p99_ms": 80.05, "max_ms": 85.56}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "kept", "read": "hour", "reads": 106, "p50_ms": 3.06, "p90_ms": 3.53, "p99_ms": 4.21, "max_ms": 4.31}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "kept", "read": "latest", "reads": 112, "p50_ms": 1.02, "p90_ms": 1.28, "p99_ms": 1.44, "max_ms": 2.32}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "kept", "read": "latest-all", "reads": 30, "p50_ms": 0.95, "p90_ms": 1.15, "p99_ms": 1.64, "max_ms": 1.83}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "kept", "read": "range", "reads": 44, "p50_ms": 10.37, "p90_ms": 10.99, "p99_ms": 103.3, "max_ms": 172.6}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "fresh", "read": "all", "reads": 20, "p50_ms": 10.37, "p90_ms": 22.24, "p99_ms": 75.75, "max_ms": 85.11}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "fresh", "read": "alarms", "reads": 1, "p50_ms": 35.84, "p90_ms": 35.84, "p99_ms": 35.84, "max_ms": 35.84}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "fresh", "read": "day", "reads": 3, "p50_ms": 10.36, "p90_ms": 10.48, "p99_ms": 10.51, "max_ms": 10.51}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "fresh", "read": "days", "reads": 2, "p50_ms": 52.72, "p90_ms": 78.63, "p99_ms": 84.46, "max_ms": 85.11}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "fresh", "read": "hour", "reads": 7, "p50_ms": 10.47, "p90_ms": 10.67, "p99_ms": 10.67, "max_ms": 10.67}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "fresh", "read": "latest", "reads": 5, "p50_ms": 7.68, "p90_ms": 8.0, "p99_ms": 8.02, "max_ms": 8.03}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "fresh", "read": "latest-all", "reads": 1, "p50_ms": 7.56, "p90_ms": 7.56, "p99_ms": 7.56, "max_ms": 7.56}
+{"kind": "reads", "system": "timelake", "reader": "timelake", "process": "fresh", "read": "range", "reads": 1, "p50_ms": 20.73, "p90_ms": 20.73, "p99_ms": 20.73, "max_ms": 20.73}
+{"kind": "end", "differing": []}

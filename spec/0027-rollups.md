@@ -6,14 +6,14 @@ status: done
 updated: 2027-01-02
 versions: [0.5.0, 0.7.0, unreleased]
 related: [12, 28, 30, 31]
-issues: [15, 136, 616, 638, 679, 763, 777]
+issues: [15, 136, 616, 638, 679, 763, 777, 808]
 ---
 
 # 27. Materialized rollups
 
 **Done** · updated 2027-01-02 · versions 0.5.0, 0.7.0, unreleased · milestones: [Time-series SQL](milestones/time-series-sql.md), [Millions of series](milestones/millions-of-series.md)
 · related: [spec 12](0012-late-data-and-dedup.md), [spec 28](0028-function-library.md), [spec 30](0030-signal-aggregates.md), [spec 31](0031-m4.md)
-· decision records: [A rollup that another program rewrote is out of use until it is created again](decisions/0021-rollup-out-of-use.md), [New rows can land in objects before they are committed, off by default](decisions/0041-landing-objects.md), [A refresh computes only the series that changed](decisions/0049-refresh-by-series.md), [A long refresh is saved in steps, and its memory is limited by query](decisions/0067-refreshes-in-steps.md), [A rollup is listed before it is computed](decisions/0078-creations-that-stop.md), [A refresh reads each file once](decisions/0079-refreshes-read-files-once.md), [Temporary files of queries are closed between writing and reading](decisions/0080-temporary-files-are-closed.md), [Queries of many series find the rows of these series first](decisions/0081-rows-of-series-first.md), [A temporary file is open only for one block, and a process reads 64 at once](decisions/0082-open-files-of-the-process.md)
+· decision records: [A rollup that another program rewrote is out of use until it is created again](decisions/0021-rollup-out-of-use.md), [New rows can land in objects before they are committed, off by default](decisions/0041-landing-objects.md), [A refresh computes only the series that changed](decisions/0049-refresh-by-series.md), [A long refresh is saved in steps, and its memory is limited by query](decisions/0067-refreshes-in-steps.md), [A rollup is listed before it is computed](decisions/0078-creations-that-stop.md), [A refresh reads each file once](decisions/0079-refreshes-read-files-once.md), [Temporary files of queries are closed between writing and reading](decisions/0080-temporary-files-are-closed.md), [Queries of many series find the rows of these series first](decisions/0081-rows-of-series-first.md), [A temporary file is open only for one block, and a process reads 64 at once](decisions/0082-open-files-of-the-process.md), [Narrower rollups come before the one that has waited longest](decisions/0089-narrower-rollups-first.md)
 
 ## Summary
 
@@ -215,15 +215,25 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
     record of the columns.
 - **A refresh after an append has a limit** (#679, `timelake.inline-maintenance-values`, 15 million rows × columns of
   the raw table, for all rollups of the table together). After a load of history, one append would otherwise compute
-  everything, and take as long. The rollup whose last commit is oldest comes first, then the others from the narrowest
-  on, each with what is left. If the first one isn't the narrowest, it gets up to half of the limit. If a rollup that
-  isn't the first can't have all that it lacks, the ones after it wait, since they would read raw rows in its place. The
-  exception is a single bucket with more values than the limit: it is computed if nothing else was, so there is one at
-  most in an append. A step that fails doesn't count towards the limit, so that a rollup that fails each time
+  everything, and take as long. The narrowest rollup comes first, since wider ones are computed from it
+  ([decision 89](decisions/0089-narrower-rollups-first.md)). If another one has the oldest last commit, those that are
+  narrower get up to half of the limit, and then it has its turn, with all that is left. After it, the others go on from
+  where they stopped. If one of them can't have all that it lacks, the ones after it wait, since they would read raw rows
+  in its place. The exception is a single bucket with more values than the limit: it is computed when its rollup has
+  its turn, so there is one at most in an append. A rollup whose refresh failed twice in a row comes after all others
+  until it has newer buckets, also in a run without a limit. After one failure, which can be an error of the store, it keeps
+  its place, since wider ones would read raw rows without it. A failure counts as its turn. Its time and how many there were in
+  a row are in `timelake.rollup-tried-at` and `timelake.rollup-tries`, for other processes. They count as long as the rollup's
+  snapshot says what it said then about the rows that it reflects, and about how far a refresh has come
+  (`timelake.rollup-tried-with`). So a merge of the rollup's files, which makes a newer snapshot, doesn't clear them. How
+  long a rollup has waited goes by its last refresh, too, and not by a merge since. A process that is killed can't write that it failed. So a run over several rollups writes it before the first
+  step of each one, if that step has at least a 50th of the rows of a usual step (1 million). Of several that failed,
+  the one that was tried last comes last. A step that fails doesn't count towards the limit, so that a rollup that fails each time
   doesn't take the turns of the others: that costs at most the reading of one step for each failing rollup in an append.
   `timelake maintain` and `REFRESH` have no limit.
 - **A caller's limit:** `maintain` takes one by time and one by values. It ends between two steps, after one at least if
-  there is one to take, reports `more_to_refresh`, and gives rollups their turns as after an append.
+  there is one to take, reports `more_to_refresh`, and gives rollups their turns as after an append. If a rollup that
+  isn't the narrowest has waited longest, it takes one step at least, too.
 - **What the raw table dropped stays as it was computed.** Retention drops whole partitions, and the commit that does
   records in `timelake.dropped-before` up to where. The time only moves forward. A bucket that starts before it may have
   lost rows, and a refresh leaves it alone (except the first refresh, which takes what there is): computed again from a
@@ -627,8 +637,9 @@ upgrade from 0.7.0: it would keep them, since only the other one's next refresh 
 
 All rollups of a run read the version of the raw table that the run began with, and which buckets of a narrower one are
 right is worked out for that version, whatever has been committed since (#746). In 0.7.0, it was worked out for the
-newest version: with an append between two rollups, the next one read the raw rows. If a refresh loses its commit to
-another process, or records what an earlier release dropped, it goes on with a newer version. A rollup that reflects a
+newest version: with an append between two rollups, the next one read the raw rows. A refresh that reaches the goal of an
+earlier one, or loses its commit to another process, goes on with that version, too. It takes a newer one if the raw table
+was rolled back behind it, or if the other process left buckets of newer rows. A rollup that reflects a
 newer version than the one read answers nothing, so a session that keeps a version longer reads the raw rows.
 Seven rollups of a day with 36 million rows, refreshed while a writer appended each second: 1.35 s instead of 1.87 s, and
 153 requests instead of 172. The refreshes after it, of few new rows, took the same
@@ -708,3 +719,6 @@ against 1.9 s, gaps over 30 days 0.24 s against 1.2 s. The counts come from both
   ([decision 79](decisions/0079-refreshes-read-files-once.md)).
 - 2027-01-02: a refresh whose temporary disk is full tries smaller queries, as one without memory does, and the error says
   which of them ran out (#792).
+- 2027-01-02: with a limit, the narrower rollups come before the one that has waited longest, and one that failed or
+  was killed twice in a row comes last. A rollup that goes on with an earlier refresh stays at the version that the run began with
+  ([decision 89](decisions/0089-narrower-rollups-first.md), #808).

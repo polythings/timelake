@@ -102,7 +102,7 @@ FETCH r = avg(velocity) AS avg_velocity, max(fuel_consumption) AS max_fuel FROM 
 SELECT time AS hour, avg_velocity, max_fuel FROM r ORDER BY hour;
 
 -- name: fleet-last-hour-avg [cassandra]
--- Cassandra: each truck's sum. The client: the means.
+-- Cassandra: each truck's sum. The client: the means, null for a truck without a speed in that hour.
 FETCH r = sum(velocity) AS total, count(velocity) AS n FROM readings
 SINCE @TS('2026-01-03 23:00:00') UNTIL @TS('2026-01-04 00:00:00');
-SELECT CAST(series AS INTEGER) AS tags_id, sum(total) / sum(n) AS avg_velocity FROM r GROUP BY series;
+SELECT CAST(series AS INTEGER) AS tags_id, sum(total) / nullif(sum(n), 0) AS avg_velocity FROM r GROUP BY series;
