@@ -45,6 +45,8 @@ AROUND = (
     "SELECT * FROM d WHERE d.id IN (SELECT $column FROM $table)",
     "SELECT id, k, sum(v) AS v FROM d GROUP BY $sets ORDER BY id, k, v",
     "SELECT id, count(*) OVER (ORDER BY id) AS n FROM (SELECT id, k FROM d GROUP BY $sets) e",
+    "SELECT id, k, string_agg(CAST(v AS varchar), ',' ORDER BY v) AS l FROM d GROUP BY $sets",
+    "SELECT $key, string_agg(CAST(v AS varchar), ',' ORDER BY v DESC) AS l FROM d GROUP BY $key",
 )
 """What stands around a grouping `d`."""
 

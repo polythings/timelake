@@ -57,6 +57,10 @@ Times on a c8gd.2xlarge (8 Arm cores), 5 million readings with 500,000 ids on lo
 
 Five more queries whose joins keep their filters took the same time with and without it, within 2%.
 
+None of the joins in our benchmarks loses its filter. With a build that writes down each join that does, `timebench run` planned 485
+queries of `tsbs-iot` (`small` and `standard`) and `iiot` (`tiny` and `small`), some of them several times. 208 of the plans have one to three joins
+that give a filter, and all kept them. The small query above is written down as one that loses it.
+
 **Raw results, except for the random queries:**
 [bench/results/experiments/2027-01-02/join-waits](../../bench/results/experiments/2027-01-02/join-waits/README.md).
 

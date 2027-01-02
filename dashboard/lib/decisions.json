@@ -756,7 +756,7 @@
   {
     "number": 83,
     "slug": "0083-only-true-keys",
-    "title": "Only keys and constants that are true reach the rules that rely on them",
+    "title": "Only keys that are true reach the rules that rely on them",
     "status": "accepted",
     "supersededBy": null,
     "decided": "2027-01-02",
@@ -764,7 +764,7 @@
     "rawData": "some",
     "summary": "The plan is corrected in `FROM`, where the planner picks up a subquery, at the end of the analyzer, and before each of the four rules that rely on keys (`query/true_keys.rs`). A plan without a wrong claim is only looked through. A key that is one still saves its work, and one case is new: grouped by a former key and what follows from it, the key is one again.",
     "specs": [23],
-    "issues": [747, 764, 793, 794, 795, 796]
+    "issues": [747, 793, 764, 794, 796]
   },
   {
     "number": 85,
@@ -780,6 +780,19 @@
     "issues": [770]
   },
   {
+    "number": 86,
+    "slug": "0086-cassandra-layouts",
+    "title": "The benchmarks keep readings in Cassandra in two layouts",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2027-01-02",
+    "confidence": "medium",
+    "rawData": "all",
+    "summary": "Both layouts. The one for each reading loads about 5 times faster here and takes half the space. The one for each value is ahead where a query reads one of many columns, such as `avg-daily-driving-duration`. It's what IoT platforms have to use, and a row for each reading is what Cassandra's docs lead to if the measurements are known: [a table for each query](https://cassandra.apache.org/doc/latest/cassandra/developing/data-modeling/index.html), and [time-window compaction](https://cassandra.apache.org/doc/latest/cassandra/managing/operating/compaction/twcs.html) for time series. We show both.",
+    "specs": [44],
+    "issues": [771]
+  },
+  {
     "number": 90,
     "slug": "0090-joins-without-a-wait",
     "title": "Joins whose partitions can be skipped give no filter to scans",
@@ -791,5 +804,18 @@
     "summary": "Joins with one build side for all partitions give no filter to scans if a step above can leave out single partitions of them (`query/join_waits.rs`). These queries read more, here 2.3 times as long, but they end. All other joins keep their filters.",
     "specs": [23],
     "issues": [796]
+  },
+  {
+    "number": 92,
+    "slug": "0092-constants-below-outer-joins",
+    "title": "Columns that NULL is put into don't count as constants",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2027-01-02",
+    "confidence": "high",
+    "rawData": "some",
+    "summary": "A step that says less goes below each outer join and grouping set whose input has something to forget, right before the rule that leaves out sorts (`query/null_padding.rs`). At the start of the physical plan would be too early: the scan learns only later that `WHERE k = 2` leaves one value of `k`, and one of 20,000 queries stayed wrong.",
+    "specs": [23],
+    "issues": [764, 795]
   }
 ]
