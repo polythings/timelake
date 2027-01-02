@@ -122,6 +122,7 @@ missing.
 | 78 | [A rollup is listed before it is computed](0078-creations-that-stop.md) | Accepted | 2026-12-31 | High | In the repository |
 | 79 | [A refresh reads each file once](0079-refreshes-read-files-once.md) | Accepted | 2027-01-01 | High | In the repository |
 | 80 | [Temporary files of queries are closed between writing and reading](0080-temporary-files-are-closed.md) | Accepted | 2027-01-01 | High | In the repository |
+| 81 | [Queries of many series find the rows of these series first](0081-rows-of-series-first.md) | Accepted | 2027-01-02 | Medium | Partly |
 | 82 | [A temporary file is open only for one block, and a process reads 64 at once](0082-open-files-of-the-process.md) | Accepted | 2027-01-02 | High | In the repository |
 
 <!-- decisions:end -->

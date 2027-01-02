@@ -135,6 +135,8 @@ pub mod property {
     pub const FILTER_PUSHDOWN: &str = "timelake.filter-pushdown";
     /// The Timelake reader prunes row groups and pages with `IN` lists of more than 20 values.
     pub const IN_LIST_PRUNING: &str = "timelake.in-list-pruning";
+    /// The Timelake reader looks up the rows of the series that a query asks for before it reads other columns.
+    pub const SERIES_ROW_LOOKUP: &str = "timelake.series-row-lookup";
     /// `ORDER BY time DESC LIMIT k` reads time partitions newest first and stops early.
     pub const NEWEST_FIRST: &str = "timelake.newest-first";
     /// How the signal aggregates get readings in time order: `auto` (default), `segments` or `merge`.

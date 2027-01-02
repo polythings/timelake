@@ -96,13 +96,13 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
-| 21 | [Timelake reader](0021-reader.md) | In progress | 0.1.0, unreleased | 2027-01-01 |
+| 21 | [Timelake reader](0021-reader.md) | In progress | 0.1.0, unreleased | 2027-01-02 |
 | 22 | [Block cache](0022-block-cache.md) | Done | 0.5.0, 0.7.0, unreleased | 2026-12-26 |
 | 23 | [Filter pushdown](0023-filter-pushdown.md) | Done | 0.7.0, unreleased | 2026-12-30 |
-| 24 | [Pruning with long IN lists](0024-in-list-pruning.md) | Done | 0.7.0 | 2026-10-18 |
+| 24 | [Pruning with long IN lists](0024-in-list-pruning.md) | Done | 0.7.0, unreleased | 2027-01-02 |
 | 25 | [Newest-first scans](0025-newest-first.md) | Done | 0.7.0, unreleased | 2026-12-24 |
 | 26 | [Scans in series order](0026-series-order.md) | Done | 0.7.0, unreleased | 2026-12-25 |
-| 27 | [Materialized rollups](0027-rollups.md) | Done | 0.5.0, 0.7.0, unreleased | 2027-01-01 |
+| 27 | [Materialized rollups](0027-rollups.md) | Done | 0.5.0, 0.7.0, unreleased | 2027-01-02 |
 
 ### SQL functions
 

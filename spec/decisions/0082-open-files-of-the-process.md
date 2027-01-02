@@ -51,14 +51,14 @@ the same day. Each command may use 6 processors and have 1,024 open files.
 The three rollups have the sums of the raw table in the end. No temporary file was left behind. Before, a command that failed left
 some, since the command line program ended before its tasks had.
 
-**On a local disk,** 200,000 series, medians of 14 rounds in turns while other jobs ran. Seconds / peak memory in MB / the most open files:
+**On a local disk,** 200,000 series, medians of 7 rounds in turns on a machine with 8 Graviton cores where nothing else ran. Seconds / peak memory in MB / the most open files:
 
-| | Before | Open for one block |
-|---|--:|--:|
-| Overlapping files, limit of 1 GB | fails: open files | 3.3 / 1,966 / 64 |
-| Overlapping files, limit of 5 GB | 2.4 / 1,916 / 406 | 2.2 / 1,941 / 28 |
-| Sort of 100 million rows, limit of 200 MB | 7.6 / 246 / 203 | 7.7 / 250 / 50 |
-| 75 million groups, limit of 200 MB | 6.5 / 310 / 267 | 6.6 / 335 / 64 |
+| | Before | Open for one block | The last 64 kept open |
+|---|--:|--:|--:|
+| Overlapping files, limit of 1 GB | fails: open files | 1.8 / 1,387 / 95 | 1.8 / 1,364 / 119 |
+| Overlapping files, limit of 5 GB | 1.3 / 1,263 / 106 | 1.3 / 1,298 / 81 | 1.3 / 1,283 / 80 |
+| Sort of 100 million rows, limit of 200 MB | 4.8 / 229 / 203 | 4.7 / 212 / 62 | 4.7 / 209 / 122 |
+| 75 million groups, limit of 200 MB | 3.0 / 268 / 267 | 3.0 / 265 / 61 | 2.9 / 255 / 127 |
 
 **Sizes of a block,** 4 rounds while other jobs ran, so only large differences count. The fastest run in seconds / the most memory in MB:
 

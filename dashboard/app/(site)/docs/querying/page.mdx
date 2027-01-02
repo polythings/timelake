@@ -351,6 +351,11 @@ Every other number with a decimal point is a `double`, which has 15 to 17 digits
 
 Filters are evaluated against each file’s Iceberg column bounds before any data is read, so a time range or a series key value skips whole files. Inside the sorted Parquet files, row-group statistics and page indexes skip the rest. That includes `IN` lists longer than the 20 values DataFusion prunes with, such as `tag IN (<50 machines>)`: Timelake skips the row groups and pages whose range holds none of the values (setting `in-list-pruning`). On the IIoT benchmark's compacted readings, a 100-tag list went from 54 to 31 ms on local disk. On object storage the same applies to a join's runtime filter, the list of keys a join to a filtered dimension table (`readings JOIN tags … WHERE t.area = …`) produces as the query runs.
 
+A page holds the rows of several series. For a query of many series, such as a chart of 100 machines over a day, Timelake
+reads the columns of the series key first and finds the rows of these series. It then decodes only those rows of the other
+columns (setting `series-row-lookup`). It does this for files with at least 1,000,000 rows left to read, and for small
+files behind the block cache with at least 50,000. For fewer rows, the additional request would take longer than it saves.
+
 A file with NaN in a float column is never skipped by that column, since the bounds leave NaN out. Neither is a file whose manifest entry doesn't count NaN, as with some other engines, and in files that Timelake 0.7.0 and older wrote to a table with a struct, list, or map column. Compaction adds the counts to the files it writes again. A filter such as `value > 100` therefore reads more of such files.
 
 A query sorted by time, newest first, with a limit (`ORDER BY time DESC LIMIT 100`) reads the newest time partition

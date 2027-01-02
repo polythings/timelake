@@ -3,7 +3,7 @@ number: 21
 title: Timelake reader
 area: Reading
 status: in-progress
-updated: 2027-01-01
+updated: 2027-01-02
 versions: [0.1.0, unreleased]
 related: [1, 6, 12, 22, 27, 33]
 issues: [17, 32, 36, 56, 62, 285, 286, 291, 541, 785]
@@ -11,7 +11,7 @@ issues: [17, 32, 36, 56, 62, 285, 286, 291, 541, 785]
 
 # 21. Timelake reader
 
-**In progress** · updated 2027-01-01 · versions 0.1.0, unreleased · milestone: [v0: a maintenance-free time-series table on S3](milestones/v0.md)
+**In progress** · updated 2027-01-02 · versions 0.1.0, unreleased · milestone: [v0: a maintenance-free time-series table on S3](milestones/v0.md)
 · related: [spec 1](0001-iceberg-tables.md), [spec 6](0006-last-value-index.md), [spec 12](0012-late-data-and-dedup.md), [spec 22](0022-block-cache.md), [spec 27](0027-rollups.md), [spec 33](0033-duckdb-extension.md)
 · decision records: [DataFusion is the engine inside Timelake, not DuckDB](decisions/0002-datafusion-inside.md), [The threshold for giving up partial aggregation stays](decisions/0028-partial-aggregation-threshold.md), [Files are split among cores only from 10 MiB on](decisions/0030-file-splits-ten-mebibytes.md), [The reader has a table provider of its own, not iceberg-datafusion](decisions/0032-own-table-provider.md), [Temporary files of queries are closed between writing and reading](decisions/0080-temporary-files-are-closed.md), [A temporary file is open only for one block, and a process reads 64 at once](decisions/0082-open-files-of-the-process.md)
 

@@ -229,6 +229,18 @@
   },
   {
     "default": {
+      "value": "true"
+    },
+    "description": "For a query of some series, `tag = 'a'` or `tag IN (…)`, the Timelake reader reads the columns of the series key first and finds the rows of these series. Of the other columns, it then reads only those rows.",
+    "kind": "boolean",
+    "levels": ["table", "session"],
+    "name": "series-row-lookup",
+    "property": "timelake.series-row-lookup",
+    "since": "0.8.0",
+    "sql": "timelake.series_row_lookup"
+  },
+  {
+    "default": {
       "value": "0"
     },
     "description": "The most memory the session's queries may use together for sorts, aggregations, and joins; 0 is no limit. A query that needs more writes to temporary files (`spill-to-disk`), and fails where it can't. Leaves out the block and metadata caches, which have limits of their own, the batches a scan is decoding, and the rows that a window function holds. A limit under 16 MiB per core also lowers the number of partitions a query runs in.",
