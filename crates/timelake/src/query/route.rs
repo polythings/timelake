@@ -390,7 +390,7 @@ fn with_column(plan: LogicalPlan, name: &str) -> DfResult<LogicalPlan> {
                     .with_projection(projection)
                     .with_filters(scan.filters)
                     .with_fetch(scan.fetch)
-                    .with_statistics_requests(scan.statistics_requests)
+                    .with_statistics_requests(*scan.statistics_requests)
                     .build()?;
                 return Ok(Transformed::yes(LogicalPlan::TableScan(s)));
             }

@@ -1,15 +1,12 @@
 //! What a plan says about which columns are a key, and which columns follow from others.
 //!
 //! DataFusion keeps both for each step of a plan, and leaves work out because of them: a `DISTINCT`, a column to sort or group
-//! by, the other rows that a join finds. Two kinds of steps say more than is true, and queries above them gave wrong rows
-//! without an error ([#747](https://github.com/polythings/timelake/issues/747)):
+//! by, the other rows that a join finds. A grouping says more than is true, and queries above it gave wrong rows without an
+//! error ([#747](https://github.com/polythings/timelake/issues/747)): after `GROUP BY m.id, r.day`, `m.id` counts as a key,
+//! and `r.day` as following from it, if `m` was grouped by `id` before the join
+//! ([apache/datafusion#27112](https://github.com/apache/datafusion/issues/27112), fixed for 57).
 //!
-//! - After `GROUP BY m.id, r.day`, `m.id` counts as a key, and `r.day` as following from it, if `m` was grouped by `id`
-//!   before the join ([apache/datafusion#27112](https://github.com/apache/datafusion/issues/27112), fixed for 57).
-//! - `unnest` keeps the keys of its input, though it makes several rows of one
-//!   ([#793](https://github.com/polythings/timelake/issues/793), right with DataFusion 56).
-//!
-//! [`corrected`] says what is true after such a step, and [`with_true_keys`] works out again what the steps above it say.
+//! [`corrected`] says what is true after one, and [`with_true_keys`] works out again what the steps above it say.
 //! Every rule that changes a plan can bring the wrong keys back, so this happens before each step that relies on them: in
 //! `FROM` before the query around it is planned ([`TrueKeysInFrom`]), before the check of subqueries that may return one
 //! row only, and before each of the rules in [`RELYING`] ([`TrueKeys`]).
@@ -25,7 +22,7 @@ use datafusion::common::{DFSchemaRef, Dependency, FunctionalDependence, Function
 use datafusion::config::ConfigOptions;
 use datafusion::error::Result as DfResult;
 use datafusion::logical_expr::planner::{PlannedRelation, RelationPlanner, RelationPlannerContext, RelationPlanning};
-use datafusion::logical_expr::{Aggregate, Expr, LogicalPlan, Unnest};
+use datafusion::logical_expr::{Aggregate, Expr, LogicalPlan};
 use datafusion::optimizer::optimizer::ApplyOrder;
 use datafusion::optimizer::{AnalyzerRule, OptimizerConfig, OptimizerRule};
 use datafusion::sql::sqlparser::ast::TableFactor;
@@ -69,10 +66,7 @@ pub(super) fn with_true_keys(plan: LogicalPlan) -> DfResult<Transformed<LogicalP
 /// `node` without keys that aren't any, if what the steps below say is true.
 fn corrected(mut node: LogicalPlan) -> DfResult<Transformed<LogicalPlan>> {
     let Some(dependencies) = true_dependencies(&node) else { return Ok(Transformed::no(node)) };
-    let (LogicalPlan::Aggregate(Aggregate { schema, .. }) | LogicalPlan::Unnest(Unnest { schema, .. })) = &mut node
-    else {
-        return Ok(Transformed::no(node));
-    };
+    let LogicalPlan::Aggregate(Aggregate { schema, .. }) = &mut node else { return Ok(Transformed::no(node)) };
     *schema = with_dependencies(schema, dependencies)?;
     Ok(Transformed::yes(node))
 }
@@ -84,20 +78,12 @@ fn with_dependencies(schema: &DFSchemaRef, dependencies: Vec<FunctionalDependenc
 
 /// What is true after `node`, if it says something else.
 fn true_dependencies(node: &LogicalPlan) -> Option<Vec<FunctionalDependence>> {
-    let (below, schema) = match node {
-        LogicalPlan::Aggregate(aggregate) => (&aggregate.input, &aggregate.schema),
-        LogicalPlan::Unnest(unnest) => (&unnest.input, &unnest.schema),
-        _ => return None,
-    };
-    if below.schema().functional_dependencies().is_empty() {
+    let LogicalPlan::Aggregate(aggregate) = node else { return None };
+    if aggregate.input.schema().functional_dependencies().is_empty() {
         return None;
     }
-    let right = match node {
-        LogicalPlan::Aggregate(aggregate) => after_grouping(aggregate)?,
-        LogicalPlan::Unnest(unnest) => after_unnest(unnest),
-        _ => return None,
-    };
-    (schema.functional_dependencies()[..] != right[..]).then_some(right)
+    let right = after_grouping(aggregate)?;
+    (aggregate.schema.functional_dependencies()[..] != right[..]).then_some(right)
 }
 
 /// A grouping has a key of its input only if it is unique there, or if all that is grouped by follows from it. What follows
@@ -151,27 +137,6 @@ fn computed_from(expr: &Expr, fixed: &HashSet<&String>) -> bool {
         && !expr.contains_outer()
         && !expr.contains_scalar_subquery()
         && expr.column_refs().iter().all(|column| fixed.contains(&column.flat_name()))
-}
-
-/// The rows that `unnest` makes of one have the same values in its other columns, but no key of the input is one any more.
-fn after_unnest(unnest: &Unnest) -> Vec<FunctionalDependence> {
-    let lists: HashSet<usize> = unnest.list_type_columns.iter().map(|(at, _)| *at).collect();
-    let changed = |at: &usize| lists.contains(at) || unnest.struct_type_columns.contains(at);
-    let place = |at: &usize| unnest.dependency_indices.iter().position(|from| from == at);
-    let known = unnest.input.schema().functional_dependencies().iter();
-    let after = |known: &FunctionalDependence| {
-        if known.source_indices.iter().any(changed) {
-            return None;
-        }
-        let source = known.source_indices.iter().map(place).collect::<Option<Vec<_>>>()?;
-        let unique = known.mode == Dependency::Single && lists.is_empty();
-        let follows =
-            |(_, from): &(usize, &usize)| unique || known.target_indices.contains(from) && !lists.contains(from);
-        let targets = unnest.dependency_indices.iter().enumerate().filter(follows).map(|(at, _)| at).collect();
-        let mode = if unique { Dependency::Single } else { Dependency::Multi };
-        Some(FunctionalDependence::new(source, targets, known.nullable).with_mode(mode))
-    };
-    known.filter_map(after).collect()
 }
 
 /// Takes keys that aren't any out of the plan, before a rule that relies on them, and at the end of the analyzer.
@@ -256,11 +221,9 @@ mod tests {
             "(SELECT m.id, r.day, count(*) AS n FROM {grouped} JOIN (VALUES (1, 1), (1, 2), (2, 1)) r(id, day) \
              ON r.id = m.id GROUP BY m.id, r.day) d"
         );
-        let twice = format!("(SELECT id, unnest([1, 2]) AS u FROM {grouped}) d");
         for (sql, right) in [
             (format!("SELECT DISTINCT id FROM {days}"), 2),
             (format!("SELECT * FROM (SELECT sum(day) OVER (ORDER BY id) AS s FROM {days}) WHERE s = 3"), 2),
-            (format!("SELECT DISTINCT id FROM {twice}"), 2),
         ] {
             let rows = SessionContext::new().sql(&sql).await.unwrap().count().await.unwrap();
             assert_ne!(rows, right, "DataFusion answers this itself: {sql}");

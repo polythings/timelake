@@ -10,6 +10,7 @@ use datafusion::config::ConfigOptions;
 use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::functions_window::expr_fn::row_number;
 use datafusion::logical_expr::{AggregateUDF, Expr, ExprFunctionExt, LogicalPlan};
+use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
 use datafusion::prelude::{DataFrame, SessionConfig, SessionContext, ident, lit};
 use datafusion::sql::sqlparser::dialect::{Dialect, dialect_from_str};
 
@@ -17,11 +18,12 @@ use super::CATALOG;
 use super::catalog::{INFORMATION_SCHEMA, LakeCatalog};
 use super::decimal_literals::decimal_literals;
 use super::depth::{self, MaxDepth};
+use super::external_files::ParquetFiles;
 use super::join_keys::keeping_join_keys;
 use super::join_waits::NoWaitForSkipped;
 use super::limits::{QueryLimits, SessionMemory, check_time_buckets, query_timeout, within};
 use super::map_entries::split_map_entries;
-use super::null_padding::forgetting_padded;
+use super::one_side_orders::forgetting_order;
 use super::provider::{TimelakeProvider, keys_known};
 use super::query_stats::{PlanCounters, QueryResult, ScanStats, Shared};
 use super::rewrite::LatestRewrite;
@@ -29,6 +31,7 @@ use super::rollup::{definition_of, refresh_session, rollup_frame};
 use super::route::{RollupRewrite, RouteMap, prepare};
 use super::settings::{SessionSettings, VERSION_CHECK_INTERVAL, session};
 use super::statement::{self, Options, RollupStatement, Statement, only};
+use super::time_zones::{AtTimeZone, utc_without_zone};
 use super::true_keys::{TrueKeys, TrueKeysInFrom, relying_on_true_keys};
 use crate::error::{Error, Result};
 use crate::lake::Lake;
@@ -91,11 +94,12 @@ impl Session {
         let routes = RouteMap::default();
         let state = SessionStateBuilder::new()
             .with_config(config)
+            .with_expr_planners(vec![Arc::new(AtTimeZone)])
             .with_default_features()
             .with_analyzer_rules(depth::analyzer_rules())
             .with_optimizer_rules(relying_on_true_keys(keeping_join_keys(depth::optimizer_rules())))
             .with_relation_planners(vec![Arc::new(TrueKeysInFrom)])
-            .with_physical_optimizer_rules(forgetting_padded(super::same_names::physical_optimizer_rules()))
+            .with_physical_optimizer_rules(forgetting_order(PhysicalOptimizer::new().rules))
             .with_physical_optimizer_rule(Arc::new(NoWaitForSkipped))
             .with_optimizer_rule(Arc::new(LatestRewrite))
             .with_optimizer_rule(Arc::new(super::newest::NewestFirst))
@@ -107,6 +111,7 @@ impl Session {
             .with_analyzer_rule(Arc::new(super::asof::AsofRule))
             .with_analyzer_rule(Arc::new(TrueKeys))
             .with_query_planner(Arc::new(Planner))
+            .with_table_factory("PARQUET", Arc::new(ParquetFiles))
             .build();
         let ctx = SessionContext::new_with_state(state);
         ctx.register_object_store(lake.storage().url(), lake.storage().object_store());
@@ -154,7 +159,7 @@ impl Session {
             let steps = max_depth.check_expression(&parsed.expr)?;
             Ok(depth::with_steps(steps, || {
                 let expr = state.create_logical_expr_from_sql_expr(parsed, schema)?;
-                decimal_literals(expr, schema).data()
+                utc_without_zone(decimal_literals(expr, schema).data()?, schema).data()
             })?)
         })
     }
@@ -547,6 +552,7 @@ fn register_functions(ctx: &SessionContext) {
     // time_bucket(width, ts [, origin]) is the name time-series users know for date_bin.
     let time_bucket = datafusion::functions::datetime::date_bin().as_ref().clone().with_aliases(["time_bucket"]);
     ctx.register_udf(time_bucket);
+    ctx.register_udf(super::time_zones::in_zone());
     ctx.register_udf(super::asof::marker_udf());
     ctx.register_udaf(super::m4::m4_udaf());
     ctx.register_udaf(super::ohlc::udaf());

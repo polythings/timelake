@@ -572,8 +572,7 @@ fn with_schema(footer: &ParquetMetaData, root: Type, arrow: &Schema) -> Result<P
     });
     Ok(ParquetMetaDataBuilder::new(file)
         .set_row_groups(groups.collect::<Result<_, _>>()?)
-        .set_column_index(footer.column_index().cloned())
-        .set_offset_index(footer.offset_index().cloned())
+        .set_page_index(footer.page_index().cloned())
         .build())
 }
 
@@ -599,6 +598,7 @@ mod tests {
     use arrow_array::{
         Array, ArrayRef, Float64Array, Int32Array, ListArray, MapArray, RecordBatch, StringArray, StructArray,
     };
+    use arrow_schema::Metadata;
     use parquet::arrow::ArrowWriter;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use parquet::file::properties::{EnabledStatistics, WriterProperties};
@@ -612,7 +612,7 @@ mod tests {
     /// A nullable field with an Iceberg field id, or none for 0.
     fn field(id: i32, name: &str, data_type: DataType) -> Field {
         let id = (id != 0).then(|| (PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string()));
-        Field::new(name, data_type, true).with_metadata(id.into_iter().collect())
+        Field::new(name, data_type, true).with_metadata(id.into_iter().collect::<Metadata>())
     }
 
     /// A table column of numbers.
@@ -761,8 +761,12 @@ mod tests {
                 assert_eq!(column.offset_index_offset(), before.offset_index_offset());
             }
         }
-        assert_eq!(fitted.column_index(), footer.column_index());
-        assert_eq!(fitted.offset_index(), footer.offset_index());
+        for column in 0..3 {
+            let (index, before) = (fitted.page_index_for_row_group(0), footer.page_index_for_row_group(0));
+            assert!(index.column_index(column).is_some() && index.offset_index(column).is_some());
+            assert_eq!(index.column_index(column), before.column_index(column));
+            assert_eq!(index.offset_index(column), before.offset_index(column));
+        }
         assert!(swapped.fit(&fitted).unwrap().footer.is_none());
         let back = table(&[number(1, "a"), number(2, "b"), number(3, "c")]);
         let again = back.fit(&fitted).unwrap().footer.unwrap();

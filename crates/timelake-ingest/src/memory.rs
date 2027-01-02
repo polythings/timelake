@@ -10,7 +10,7 @@ use timelake::arrow::array::{
     Array, ArrayData, ArrayRef, AsArray, ByteView, GenericByteArray, GenericByteViewArray, OffsetSizeTrait,
     RecordBatch, UInt32Array,
 };
-use timelake::arrow::buffer::NullBuffer;
+use timelake::arrow::buffer::{Buffer, NullBuffer};
 use timelake::arrow::compute::take_record_batch;
 use timelake::arrow::datatypes::{ArrowNativeType, ByteArrayType, ByteViewType, DataType, Fields};
 use timelake::arrow::downcast_dictionary_array;
@@ -117,12 +117,14 @@ pub(crate) fn used(batches: &[RecordBatch]) -> usize {
     let used = |column: &ArrayRef| {
         let data = column.to_data();
         let rows = data.get_slice_memory_size().unwrap_or_else(|_| data.get_array_memory_size());
+        // Arrow counts all that views point into, by its capacity.
+        let rows = rows.saturating_sub(viewed(&data, Buffer::capacity));
         // Of one row in a thousand columns, this is most.
         let rows = rows.saturating_add(size_of::<ArrayData>().saturating_mul(arrays(&data)));
         rows.saturating_add(match column.data_type() {
             DataType::Utf8View => column.as_string_view().total_buffer_bytes_used(),
             DataType::BinaryView => column.as_binary_view().total_buffer_bytes_used(),
-            _ => viewed(&data),
+            _ => viewed(&data, |texts| texts.capacity().max(texts.len())),
         })
     };
     batches.iter().flat_map(RecordBatch::columns).map(used).fold(0, usize::saturating_add)
@@ -133,11 +135,11 @@ fn arrays(data: &ArrayData) -> usize {
     1 + data.child_data().iter().map(arrays).sum::<usize>()
 }
 
-/// Bytes that views inside of `data` point into. A copy of such rows keeps all of them.
-fn viewed(data: &ArrayData) -> usize {
+/// Bytes that views inside of `data` point into, where a buffer has `bytes`. A copy of such rows keeps all of them.
+fn viewed(data: &ArrayData, bytes: fn(&Buffer) -> usize) -> usize {
     let views = matches!(data.data_type(), DataType::Utf8View | DataType::BinaryView);
-    let texts = data.buffers().iter().skip(1).filter(|_| views).map(|b| b.capacity().max(b.len()));
-    texts.chain(data.child_data().iter().map(viewed)).fold(0, usize::saturating_add)
+    let texts = data.buffers().iter().skip(1).filter(|_| views).map(bytes);
+    texts.chain(data.child_data().iter().map(|child| viewed(child, bytes))).fold(0, usize::saturating_add)
 }
 
 fn columns(batches: &[RecordBatch]) -> impl Iterator<Item = ArrayData> + '_ {

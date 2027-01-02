@@ -556,13 +556,14 @@ mod tests {
             (format!("SELECT * FROM {ROW_NUMBER} WHERE 1 = rn"), true),
             (format!("SELECT device, value FROM {ROW_NUMBER} WHERE rn = 1 AND value > 5"), true),
             (format!("SELECT device FROM {ROW_NUMBER} t WHERE t.rn = 1"), true),
+            // DataFusion leaves out what follows from the rest.
+            (format!("SELECT * FROM {ROW_NUMBER} WHERE rn = 1 AND rn < 5"), true),
             ("SELECT * FROM iot.r WHERE device = 1 ORDER BY time DESC LIMIT 1".into(), true),
             ("SELECT value FROM iot.r WHERE device IN (1, 2) ORDER BY time DESC LIMIT 1".into(), true),
             // Not the latest row per series: rn = 2, other conditions on rn, other windows.
             (format!("SELECT * FROM {ROW_NUMBER} WHERE rn = 2"), false),
             (format!("SELECT * FROM {ROW_NUMBER} WHERE rn <= 1"), false),
             (format!("SELECT * FROM {ROW_NUMBER} WHERE rn = 1 OR value > 5"), false),
-            (format!("SELECT * FROM {ROW_NUMBER} WHERE rn = 1 AND rn < 5"), false),
             ("SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY device ORDER BY time ASC) AS rn FROM iot.r) WHERE rn = 1".into(), false),
             ("SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY value ORDER BY time DESC) AS rn FROM iot.r) WHERE rn = 1".into(), false),
             ("SELECT * FROM (SELECT *, ROW_NUMBER() OVER (ORDER BY time DESC) AS rn FROM iot.r) WHERE rn = 1".into(), false),

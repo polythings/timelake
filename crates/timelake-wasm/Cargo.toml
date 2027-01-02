@@ -23,7 +23,7 @@ timelake-format = { path = "../timelake-format", features = ["head", "write"] }
 wasm-bindgen = "=0.2.129"
 js-sys = "0.3"
 wasm-bindgen-futures = "0.4"
-arrow-ipc = { version = "59.3", default-features = false, features = ["zstd"] }
+arrow-ipc = { version = "60.2", default-features = false, features = ["zstd"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde-wasm-bindgen = "0.6"
@@ -33,19 +33,16 @@ loko-store = "0.2"
 loko-clock = { version = "0.2", features = ["js"] }
 loko-random = { version = "0.2", features = ["js", "getrandom"] }
 bytes = "1"
-arrow-arith = "59.3"
-arrow-array = "59.3"
-arrow-cast = "59.3"
-arrow-json = "59.3"
-arrow-ord = "59.3"
-arrow-row = "59.3"
-arrow-schema = "59.3"
-arrow-select = "59.3"
-parquet = { version = "59.3", default-features = false, features = ["arrow", "zstd", "snap"] }
+arrow-arith = "60.2"
+arrow-array = "60.2"
+arrow-cast = "60.2"
+arrow-json = "60.2"
+arrow-ord = "60.2"
+arrow-row = "60.2"
+arrow-schema = "60.2"
+arrow-select = "60.2"
+parquet = { version = "60.2", default-features = false, features = ["arrow", "zstd", "snap"] }
 chrono = { version = "0.4", default-features = false, features = ["alloc"] }
-# ahash (through arrow) seeds from getrandom 0.2, which needs its JavaScript backend on wasm32. The writer's own random
-# numbers come from loko's JsRandom.
-getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
 
 [profile.release]
 opt-level = "s"

@@ -18,7 +18,7 @@ use parquet::arrow::arrow_writer::{
 };
 use parquet::basic::{BrotliLevel, Compression, Encoding, GzipLevel, ZstdLevel};
 use parquet::errors::ParquetError;
-use parquet::file::metadata::{KeyValue, ParquetMetaData, SortingColumn};
+use parquet::file::metadata::{KeyValue, ParquetMetaData, RowGroupMetaData, SortingColumn};
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterPropertiesPtr};
 use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::types::{BasicTypeInfo, ColumnPath, TypePtr};
@@ -250,7 +250,7 @@ impl FileWriter {
         let row_group_rows = props.max_row_group_row_count().unwrap_or(usize::MAX).max(1);
         let buffer = Buffer::default();
         let writer = SerializedFileWriter::new(buffer.clone(), parquet_schema.root_schema_ptr(), props)?;
-        let factory = ArrowRowGroupWriterFactory::new(&writer, schema.clone());
+        let factory = ArrowRowGroupWriterFactory::try_new(&writer, schema.clone())?;
         Ok(Self {
             schema,
             writer,
@@ -343,7 +343,8 @@ impl FileWriter {
             self.flush_row_group()?;
         }
         let metadata = self.writer.finish()?;
-        let rest = self.take_chunks();
+        let mut rest = self.take_chunks();
+        say_known_order(&mut rest, &metadata);
         let stats = FileStats::new(&metadata, self.taken, std::mem::take(&mut self.nan_counts));
         Ok((rest, FileStats { metadata: Arc::new(metadata), ..stats }))
     }
@@ -404,6 +405,41 @@ impl FileWriter {
             if let (Some(nans), Some(id)) = (nans, self.field_ids[i]) {
                 *self.nan_counts.entry(id).or_default() += nans;
             }
+        }
+    }
+}
+
+/// Changes the file's last bytes, `rest`, so that they say about each float column without NaN that its bounds follow the
+/// order of its type. The `parquet` crate says since 60 that they follow IEEE 754's total order, and a reader that doesn't
+/// know that one leaves the bounds out. PyArrow 26 reads every row group then. Without NaN, bounds in one order are right in
+/// the other, too. Of 0.0 and -0.0, readers have to expect both. With NaN, bounds in the order of the type leave it out without a
+/// word, and DuckDB 2.0 skipped files for `value > 7` that have it.
+///
+/// A footer ends with the orders of all columns, as three bytes each in Thrift's compact form: which one of the union, and
+/// the ends of an empty struct and of the union. Then come the end of the metadata, its length, and `PAR1`.
+fn say_known_order(rest: &mut [Vec<u8>], metadata: &ParquetMetaData) {
+    const ORDER_OF_TYPE: u8 = 0x1c;
+    const TOTAL_ORDER: u8 = 0x2c;
+    const INT96_ORDER: u8 = 0x3c;
+    let columns = metadata.file_metadata().schema_descr().num_columns();
+    let mut end: Vec<&mut u8> = rest.iter_mut().flatten().rev().skip(8).take(1 + 3 * columns).collect();
+    let as_expected = |(i, byte): (usize, &&mut u8)| match i % 3 {
+        0 if i > 0 => matches!(**byte, ORDER_OF_TYPE | TOTAL_ORDER | INT96_ORDER),
+        _ => **byte == 0,
+    };
+    if end.len() != 1 + 3 * columns || !end.iter().enumerate().all(as_expected) {
+        return;
+    }
+    for (i, order) in end[1..].chunks_mut(3).rev().enumerate() {
+        let without_nan = |group: &RowGroupMetaData| {
+            let column = group.column(i);
+            let only_null = |nulls| i64::try_from(nulls).is_ok_and(|nulls| nulls == column.num_values());
+            column.statistics().is_some_and(|bounds| {
+                bounds.nan_count_opt() == Some(0) || bounds.null_count_opt().is_some_and(only_null)
+            })
+        };
+        if *order[2] == TOTAL_ORDER && metadata.row_groups().iter().all(without_nan) {
+            *order[2] = ORDER_OF_TYPE;
         }
     }
 }
@@ -549,6 +585,41 @@ mod tests {
         assert_eq!(stats.iceberg.nan_counts, BTreeMap::from([(1, 2), (5, 1)]));
     }
 
+    /// Other readers only use bounds of floats whose order they know (#825).
+    #[test]
+    fn floats_without_nan_have_the_order_of_their_type() {
+        use parquet::basic::ColumnOrder::{IEEE_754_TOTAL_ORDER as TOTAL, TYPE_DEFINED_ORDER};
+        let floats = [[1.0, 2.0, 3.0], [1.0, 2.0, f64::NAN], [f64::NAN; 3], [-0.0, 0.0, 5.0]];
+        let mut fields: Vec<_> =
+            (1..).zip(floats).map(|(id, _)| field(&format!("f{id}"), DataType::Float64, id)).collect();
+        fields.push(field("half", DataType::Float32, 5));
+        fields.push(field("place", DataType::Struct(vec![field("x", DataType::Float64, 7)].into()), 6));
+        fields.extend((8..30).map(|id| field(&format!("n{id}"), DataType::Int32, id)));
+        let schema = Arc::new(Schema::new(fields));
+        let mut columns: Vec<ArrayRef> = floats.iter().map(|f| Arc::new(Float64Array::from(f.to_vec())) as _).collect();
+        columns.push(Arc::new(Float32Array::from(vec![None, Some(1.5), None])));
+        let x = Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0]));
+        columns.push(Arc::new(StructArray::from(vec![(Arc::new(field("x", DataType::Float64, 7)), x as ArrayRef)])));
+        columns.extend((8..30).map(|_| Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef));
+        let rows = RecordBatch::try_new(schema.clone(), columns).unwrap();
+
+        // One row group for each row, so NaN is only in the last one of the second column.
+        let properties = WriterProperties::builder().set_max_row_group_row_count(Some(1)).build();
+        let mut writer = FileWriter::new(schema, properties).unwrap();
+        writer.write(&rows).unwrap();
+        let (bytes, _) = writer.finish().unwrap();
+        let read = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes)).unwrap();
+        let orders = read.metadata().file_metadata().column_orders().unwrap().clone();
+        let total: Vec<_> = (0..orders.len()).filter(|&i| orders[i] == TOTAL).collect();
+        assert_eq!(total, [1, 2]);
+        assert!(orders.iter().all(|order| matches!(order, TOTAL | TYPE_DEFINED_ORDER(_))));
+        let back: Vec<_> = read.build().unwrap().map(Result::unwrap).collect();
+        assert_eq!(
+            format!("{:?}", arrow_select::concat::concat_batches(&rows.schema(), &back).unwrap()),
+            format!("{rows:?}")
+        );
+    }
+
     /// The footer of a file that a table with `contract` gets, written with `change`d properties.
     fn footer(
         schema: &SchemaRef,
@@ -671,7 +742,8 @@ mod tests {
         assert_eq!(stats.iceberg.upper_bounds[&1], [0x01, 0, 0, 0, 0, 0]);
     }
 
-    /// Every level the format accepts, and only those, is one Parquet writes.
+    /// Every level the format accepts, and only those, is one Parquet writes. Zstandard's 0 is left out: it stands for its
+    /// default, which isn't ours.
     #[test]
     fn compression_levels_are_parquets() {
         use crate::value::Choice;
@@ -680,7 +752,7 @@ mod tests {
             for level in (levels.start() - 1)..=(levels.end() + 1) {
                 let ours = crate::Compression::new(codec, Some(level));
                 let parquet = match codec {
-                    CompressionCodec::Zstd => ZstdLevel::try_new(level).is_ok(),
+                    CompressionCodec::Zstd => level != 0 && ZstdLevel::try_new(level).is_ok(),
                     CompressionCodec::Gzip => u32::try_from(level).is_ok_and(|l| GzipLevel::try_new(l).is_ok()),
                     _ => u32::try_from(level).is_ok_and(|l| BrotliLevel::try_new(l).is_ok()),
                 };

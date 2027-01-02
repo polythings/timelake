@@ -388,13 +388,13 @@ impl Bound {
 
     /// The pages of a row group that may have a row within the bound; `None` if the file has no index of its pages.
     fn pages(&self, statistics: &StatisticsConverter<'_>, footer: &ParquetMetaData, i: usize) -> Option<RowSelection> {
-        let (columns, offsets) = footer.column_index().zip(footer.offset_index())?;
+        let index = footer.page_index()?.as_ref();
         let nearest = if self.is_upper() {
-            statistics.data_page_mins(columns, offsets, [&i]).ok()?
+            statistics.data_page_mins(index, [&i]).ok()?
         } else {
-            statistics.data_page_maxes(columns, offsets, [&i]).ok()?
+            statistics.data_page_maxes(index, [&i]).ok()?
         };
-        let counts = statistics.data_page_row_counts(offsets, footer.row_groups(), [&i]).ok()??;
+        let counts = statistics.data_page_row_counts(index, footer.row_groups(), [&i]).ok()??;
         let selectors = counts.values().iter().enumerate().map(|(page, &rows)| {
             let rows = usize::try_from(rows).ok()?;
             let none = self.has(&nearest, page) == Some(false);

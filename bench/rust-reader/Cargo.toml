@@ -9,14 +9,14 @@ publish = false
 [workspace]
 
 [dependencies]
-vortex = { version = "=0.93.0", features = ["tokio"] }
-vortex-datafusion = "=0.93.0"
-datafusion = "55"
+vortex = { version = "=0.99.0", features = ["tokio"] }
+vortex-datafusion = "=0.99.0"
+datafusion = "56"
 tokio = { version = "1", features = ["full"] }
 anyhow = "1"
 serde_json = "1"
 url = "2"
-object_store = { version = "0.13", features = ["aws"] }
+object_store = { version = "0.14", features = ["aws"] }
 
 [profile.release]
 debug = false

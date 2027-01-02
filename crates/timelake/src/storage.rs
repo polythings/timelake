@@ -23,7 +23,7 @@ use iceberg::io::{
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey, S3ConditionalPut};
 use object_store::azure::{AzureConfigKey, MicrosoftAzureBuilder};
 use object_store::buffered::BufWriter;
-use object_store::client::{HttpConnector, ReqwestConnector};
+use object_store::client::HttpConnector;
 use object_store::gcp::{GoogleCloudStorageBuilder, GoogleConfigKey};
 use object_store::http::HttpBuilder;
 use object_store::list::{PaginatedListOptions, PaginatedListStore};
@@ -43,6 +43,7 @@ use url::Url;
 
 pub use crate::block_cache::CacheStats;
 use crate::block_cache::{CacheConfig, Cached, CachedStore};
+use crate::connector::Connector;
 use crate::contract::parse_duration;
 use crate::error::{Error, Result};
 use crate::rate_limit::RequestRate;
@@ -612,7 +613,7 @@ impl Storage {
         let refresh_rows = take_number(&mut options, REFRESH_ROWS_OPTION, "rows", DEFAULT_REFRESH_ROWS)?;
         let refresh_memory = take_bytes(&mut options, REFRESH_MEMORY_BYTES_OPTION, 0)?;
         let commit_requests = take_switch(&mut options, COMMIT_REQUESTS_OPTION)?.unwrap_or(true);
-        let store = Self::open_store(url, options, ReqwestConnector::default())?;
+        let store = Self::open_store(url, options, Connector)?;
         Ok(Self {
             metadata_cache_bytes,
             commit_queue,
@@ -1215,6 +1216,7 @@ impl Storage {
         match self.url.scheme() {
             "s3" | "s3a" => 1000,
             "az" | "abfs" | "abfss" => 256,
+            "gs" => 100,
             _ => 1,
         }
     }
@@ -2078,7 +2080,7 @@ mod tests {
     /// writer has put there since.
     #[tokio::test(start_paused = true)]
     async fn a_delete_of_a_name_that_comes_again_is_sent_once() {
-        for ((url, options), at_once) in stores().into_iter().zip([1000, 1, 256]) {
+        for ((url, options), at_once) in stores().into_iter().zip([1000, 100, 256]) {
             let server = FakeServer::new(|_| respond(503, "SlowDown"));
             let storage = Storage::open_store(&Url::parse(url).unwrap(), options, server).unwrap();
             assert_eq!(storage.deletes_at_once(), at_once, "{url}");

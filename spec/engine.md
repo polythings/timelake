@@ -66,3 +66,4 @@ None open.
 - 2026-10-20: D24 records why the reader has its own table provider instead of `iceberg-datafusion` (a v0 choice).
 - 2026-10-21: DataFusion 55.2 and Arrow 59 through `polythings-iceberg`, a fork of iceberg 0.10.1 on Arrow 59 (D29 supersedes D20, #184).
 - 2026-12-26: D3 is accepted; its reasons, and the spike that was never made, are in [decision 2](decisions/0002-datafusion-inside.md).
+- 2027-01-02: DataFusion 56 and Arrow 60, through `polythings-iceberg` 0.60 (#193).

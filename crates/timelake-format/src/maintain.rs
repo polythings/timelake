@@ -586,7 +586,7 @@ impl Input {
                 self.dictionaries.clear();
                 continue;
             }
-            if self.footer().offset_index().is_none() {
+            if !self.has_places_of_pages() {
                 self.batches = self.read_row_groups(host, self.group..self.group + 1).await?;
                 self.row = rows;
                 continue;
@@ -595,6 +595,13 @@ impl Input {
             self.batches = self.read_window(host, self.row, end).await?;
             self.row = end;
         }
+    }
+
+    /// Whether the footer says where the pages of each column to read are, in the current row group.
+    fn has_places_of_pages(&self) -> bool {
+        let index = self.footer().page_index_for_row_group(self.group);
+        let mut columns = 0..self.footer().row_group(self.group).num_columns();
+        columns.all(|i| !self.columns.leaf_included(i) || index.offset_index(i).is_some())
     }
 
     /// Rows per window: about `WINDOW_BYTES` of the row group's compressed data.
@@ -608,14 +615,12 @@ impl Input {
     async fn read_window<H: Host>(&mut self, host: &H, start: usize, end: usize) -> WriteResult<Batches> {
         let group = self.footer().row_group(self.group);
         let rows = group.num_rows().unsigned_abs();
-        let Some(index) = self.footer().offset_index().and_then(|i| i.get(self.group)) else {
-            return Err(crate::error::WriteError::Corrupt("offset index without the row group".into()));
-        };
+        let index = self.footer().page_index_for_row_group(self.group);
         let (mut ranges, mut dictionaries) = (vec![], vec![]);
-        for (_, (column, offsets)) in
-            group.columns().iter().zip(index).enumerate().filter(|(i, _)| self.columns.leaf_included(*i))
-        {
-            let pages = offsets.page_locations();
+        for (i, column) in group.columns().iter().enumerate().filter(|(i, _)| self.columns.leaf_included(*i)) {
+            let Some(pages) = index.page_locations(i) else {
+                return Err(crate::error::WriteError::Corrupt("offset index without one of the columns".into()));
+            };
             let covering: Vec<_> = pages
                 .iter()
                 .enumerate()

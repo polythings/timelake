@@ -16,8 +16,8 @@ use arrow::datatypes::DataType;
 use bytes::Bytes;
 use parquet::basic::Type;
 use parquet::errors::Result as ParquetResult;
+use parquet::file::metadata::page_index::{PageIndex, PageIndexBuilder, PageIndexProvider};
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData};
-use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use parquet::file::statistics::Statistics;
 use timelake_format::columns::{NAME_MAPPING, TableColumns, unclear_column};
 use timelake_format::file::DATA_PAGE_ROWS;
@@ -186,14 +186,7 @@ fn unsafe_columns(metadata: &ParquetMetaData, has_no_nan: impl Fn(i32) -> bool) 
 /// `metadata` without the bounds of `columns`, of row groups and of pages.
 fn without_bounds(metadata: ParquetMetaData, columns: &[usize]) -> Result<ParquetMetaData> {
     let mut metadata = metadata.into_builder();
-    let mut pages = metadata.take_column_index();
-    for group in pages.iter_mut().flatten() {
-        for &column in columns {
-            if let Some(index) = group.get_mut(column) {
-                *index = ColumnIndexMetaData::NONE;
-            }
-        }
-    }
+    let pages = metadata.take_page_index();
     let without_bounds = |group: RowGroupMetaData| {
         let mut group = group.into_builder();
         let mut chunks = group.take_columns();
@@ -214,7 +207,27 @@ fn without_bounds(metadata: ParquetMetaData, columns: &[usize]) -> Result<Parque
         group.set_column_metadata(chunks).build()
     };
     let groups = metadata.take_row_groups().into_iter().map(without_bounds).collect::<ParquetResult<Vec<_>>>()?;
-    Ok(metadata.set_row_groups(groups).set_column_index(pages).build())
+    let pages = pages.map(|pages| pages_without_bounds(pages.as_ref(), &groups, columns)).transpose()?;
+    Ok(metadata.set_row_groups(groups).set_page_index(pages.map(|pages| Arc::new(pages) as _)).build())
+}
+
+/// The index of the pages of `groups` without the bounds of `columns`.
+fn pages_without_bounds(
+    pages: &dyn PageIndexProvider,
+    groups: &[RowGroupMetaData],
+    columns: &[usize],
+) -> ParquetResult<PageIndex> {
+    let all = groups.first().map_or(0, RowGroupMetaData::num_columns);
+    let mut kept = PageIndexBuilder::try_new(groups.len(), all)?;
+    for (group, column) in (0..groups.len()).flat_map(|group| (0..all).map(move |column| (group, column))) {
+        if let Some(places) = pages.offset_index(group, column) {
+            kept.try_put_offset_index(places.clone(), group, column)?;
+        }
+        if let Some(bounds) = pages.column_index(group, column).filter(|_| !columns.contains(&column)) {
+            kept.try_put_column_index(bounds.clone(), group, column)?;
+        }
+    }
+    kept.try_build()
 }
 
 /// `metadata` as a head carries it, in a buffer of just its size: the one it is written to has spare capacity, which the

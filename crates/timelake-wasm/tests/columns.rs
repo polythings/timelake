@@ -29,7 +29,7 @@ const MINUTE: i64 = 60_000_000;
 fn field(id: i32, name: &str, data_type: DataType) -> Field {
     // Without an id for 0, as some writers leave it out.
     let id = (id != 0).then(|| (PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string()));
-    Field::new(name, data_type, true).with_metadata(id.into_iter().collect())
+    Field::new(name, data_type, true).with_metadata(id.into_iter().collect::<arrow_schema::Metadata>())
 }
 
 fn column(id: i32, name: &str, values: ArrayRef) -> (Field, ArrayRef) {

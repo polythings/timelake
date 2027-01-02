@@ -104,8 +104,8 @@
       "repeated requests": 0
     },
     "maintained/shift-report": {
-      "requests": 12,
-      "bytes": 5283296,
+      "requests": 8,
+      "bytes": 1087031,
       "repeated requests": 0
     },
     "maintained/daily-stats": {

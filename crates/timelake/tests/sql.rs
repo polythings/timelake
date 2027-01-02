@@ -4,7 +4,11 @@ pub mod common;
 
 use std::collections::HashMap;
 
+use arrow::datatypes::{DataType, Field, Schema};
+use arrow::util::display::array_value_to_string;
 use common::{T0, assert_usable, batch, opts, rows, scalar_i64, schema, session, strings, temp_lake};
+use datafusion::common::ToDFSchema;
+use datafusion::logical_expr::{Expr, Operator};
 use timelake::{AppendOptions, Lake, TableOptions};
 
 /// `SHOW TABLES` and `information_schema` list the lake without blocking the runtime, so they
@@ -75,5 +79,101 @@ async fn a_warehouse_can_be_in_any_folder() {
         assert!(folder.join("iot/readings/metadata/v1.metadata.json").exists(), "{name}");
         let folders: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
         assert_eq!(folders, [name]);
+    }
+}
+
+/// `a IS [NOT] DISTINCT FROM b OR c` is `(a IS [NOT] DISTINCT FROM b) OR c`, as in PostgreSQL (#810).
+#[tokio::test]
+async fn distinct_from_ends_before_and_and_or() {
+    let (_dir, lake) = temp_lake();
+    let s = session(lake.clone());
+    for (sql, right) in [
+        ("SELECT true IS DISTINCT FROM true OR true", "true"),
+        ("SELECT false IS NOT DISTINCT FROM true AND false", "false"),
+        ("SELECT 1 IS DISTINCT FROM 2 OR 3 IS DISTINCT FROM 3", "true"),
+        ("SELECT false AND true IS DISTINCT FROM false OR true", "true"),
+        ("SELECT NOT true IS DISTINCT FROM true AND false", "false"),
+        ("SELECT (SELECT true IS DISTINCT FROM true OR true)", "true"),
+        ("SELECT true IS DISTINCT FROM NULL IS DISTINCT FROM false IS NULL IN (true) OR false", "false"),
+        ("SELECT false IS DISTINCT FROM NULL IS NULL IN (false) OR false", "true"),
+        ("SELECT 1 IS DISTINCT FROM 1 IS NULL BETWEEN true AND true OR true", "true"),
+        ("SELECT count(*) = 1 FROM (VALUES (true)) v(a) WHERE a IS DISTINCT FROM true OR a", "true"),
+    ] {
+        let answer = rows(&s, sql).await.remove(0);
+        assert_eq!(array_value_to_string(answer.column(0), 0).unwrap(), right, "{sql}");
+    }
+
+    // A condition by itself, as in a rule.
+    let columns = Schema::new(vec![Field::new("a", DataType::Boolean, true)]).to_dfschema().unwrap();
+    for (sql, right) in [
+        ("a IS DISTINCT FROM true OR a", "a IS DISTINCT FROM Boolean(true) OR a"),
+        ("a AND a IS NOT DISTINCT FROM true OR a", "a AND a IS NOT DISTINCT FROM Boolean(true) OR a"),
+    ] {
+        let condition = s.expression(sql, &columns).unwrap();
+        assert!(matches!(&condition, Expr::BinaryExpr(or) if or.op == Operator::Or), "{condition}");
+        assert_eq!(condition.to_string(), right);
+    }
+}
+
+/// Queries that DataFusion 55 answered with other rows or with an error, and DataFusion 56 answers as DuckDB does.
+#[tokio::test]
+async fn what_datafusion_55_had_wrong() {
+    let (_dir, lake) = temp_lake();
+    let (readings, two) =
+        ("(VALUES (1, 5), (2, 7), (3, 7)) t(id, v)", "(SELECT id, 2 AS k FROM (VALUES (1), (2)) t(id))");
+    let (of_two, by_range) = ("(VALUES (1), (3)) a(id)", "(VALUES (1), (3), (2)) a(id)");
+    for (set, sql, right) in [
+        // A named window in brackets, which counts (#816).
+        ("", format!("SELECT count(*) OVER (w) AS n FROM {readings} WINDOW w AS (ORDER BY id) ORDER BY id"), "1 2 3"),
+        (
+            "",
+            format!(
+                "SELECT count(*) OVER (w ORDER BY id) AS n FROM {readings} WINDOW w AS (PARTITION BY v) ORDER BY id"
+            ),
+            "1 1 2",
+        ),
+        (
+            "",
+            format!(
+                "SELECT count(*) OVER u AS n FROM {readings} WINDOW w AS (PARTITION BY v), u AS (w ORDER BY id) ORDER BY id"
+            ),
+            "1 1 2",
+        ),
+        // NaN among the values of a group (#830).
+        (
+            "",
+            "SELECT unnest([min(v), max(v)]) AS n FROM (VALUES (1, 1.0::double), (1, 'NaN'), (1, 3.0)) t(g, v) GROUP BY g"
+                .into(),
+            "1.0 NaN",
+        ),
+        // A window sorted by a constant of one side of a join (#813).
+        ("", format!("SELECT count(*) OVER (ORDER BY b.k) AS n FROM {of_two} JOIN {two} b ON a.id = b.id"), "1"),
+        (
+            "",
+            format!("SELECT count(*) OVER (ORDER BY b.k) AS n FROM {of_two} RIGHT JOIN {two} b ON a.id = b.id"),
+            "2 2",
+        ),
+        // Rows without a match in a join by a range (#814).
+        (
+            "SET datafusion.optimizer.enable_piecewise_merge_join = true",
+            format!(
+                "SELECT coalesce(b.id, 0) AS n FROM {by_range} LEFT JOIN (VALUES (1), (2)) b(id) ON a.id > b.id ORDER BY a.id, 1"
+            ),
+            "0 1 1 2",
+        ),
+    ] {
+        for partitions in [1, 4] {
+            let s = session(lake.clone());
+            rows(&s, &format!("SET datafusion.execution.target_partitions = {partitions}")).await;
+            if !set.is_empty() {
+                rows(&s, set).await;
+            }
+            let found: Vec<_> = rows(&s, &sql)
+                .await
+                .iter()
+                .flat_map(|b| (0..b.num_rows()).map(|i| array_value_to_string(b.column(0), i).unwrap()))
+                .collect();
+            assert_eq!(found.join(" "), right, "{partitions} partitions: {sql}");
+        }
     }
 }

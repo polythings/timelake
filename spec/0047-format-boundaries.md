@@ -3,7 +3,7 @@ number: 47
 title: Table and file formats behind boundaries
 area: Tables and storage
 status: planned
-updated: 2026-10-21
+updated: 2027-01-02
 versions: []
 related: [1, 2, 7, 9, 12, 13, 21, 24]
 issues: [189, 190, 191, 193]
@@ -11,7 +11,7 @@ issues: [189, 190, 191, 193]
 
 # 47. Table and file formats behind boundaries
 
-**Planned** · updated 2026-10-21 · milestone: [Any table format, any file format](milestones/formats.md)
+**Planned** · updated 2027-01-02 · milestone: [Any table format, any file format](milestones/formats.md)
 · related: [spec 1](0001-iceberg-tables.md), [spec 2](0002-commits.md), [spec 7](0007-table-head.md), [spec 9](0009-settings.md), [spec 12](0012-late-data-and-dedup.md), [spec 13](0013-wasm-writes.md), [spec 21](0021-reader.md), [spec 24](0024-in-list-pruning.md)
 · decision records: [Data files stay Parquet, and Vortex waits until Iceberg has it](decisions/0001-vortex-waits-for-iceberg.md), [Timelake has a commit layer of its own on iceberg-rust's types](decisions/0013-own-commit-layer.md), [The reader has a table provider of its own, not iceberg-datafusion](decisions/0032-own-table-provider.md)
 
@@ -85,8 +85,8 @@ Iceberg reader.
 
 1. lakekit 0.1 is published and [#186](https://github.com/polythings/timelake/pull/186) is merged.
 2. [loko#2](https://github.com/polythings/loko/issues/2) gives `Send` futures, for the engine's multi-threaded executor.
-3. Arrow moves to the newest DataFusion's major, as lakekit's D17 has it ([#193](https://github.com/polythings/timelake/issues/193)). DataFusion 56 also brings a native
-   `ASOF JOIN`, after which Timelake's own (spec 28) can go.
+3. Arrow moves to the newest DataFusion's major, as lakekit's D17 has it ([#193](https://github.com/polythings/timelake/issues/193)). Done for DataFusion 56 and
+   Arrow 60. It also brings a native `ASOF JOIN`, after which Timelake's own (spec 28) can go.
 4. The table view: lakekit#13, here #189.
 5. File formats: lakekit#14, here #190.
 6. Vortex: lakekit#15, here #191.
@@ -112,3 +112,4 @@ Iceberg reader.
 
 - 2026-10-21: proposed, so that the engine assumes neither Iceberg nor Parquet, and the format code is shared with
   frost through lakekit.
+- 2027-01-02: DataFusion 56 and Arrow 60 (#193). Timelake's ASOF JOIN stays for now.

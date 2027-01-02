@@ -226,6 +226,11 @@ mod tests {
         assert!(may_match(decimal(), json!(1.5)));
         let unsigned = std::sync::Arc::new(UInt32Array::from(vec![u32::MAX]));
         assert!(may_match(unsigned, json!(u32::MAX)));
+        // A file with one of the zeros is read for the other.
+        for (zero, other) in [(0.0, "-0.0"), (-0.0, "0"), (-0.0, "0.0")] {
+            let column = std::sync::Arc::new(arrow_array::Float64Array::from(vec![zero]));
+            assert!(may_match(column, serde_json::from_str(other).unwrap()), "{zero:?} for {other}");
+        }
         // Plain integers still prune.
         assert!(!may_match(std::sync::Arc::new(Int32Array::from(vec![15])), json!(1.5)));
     }

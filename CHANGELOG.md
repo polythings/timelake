@@ -1041,6 +1041,43 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
+- **Breaking:** `AT TIME ZONE` changes the kind of time, as in PostgreSQL and DuckDB
+  ([#193](https://github.com/polythings/timelake/issues/193)). Before, it only said in which zone a time is shown. The same query
+  can give other rows without an error, so look at each that uses it. For a `time` with a zone, as in most tables:
+
+  | | Before | Now |
+  |---|---|---|
+  | `time AT TIME ZONE 'Europe/Berlin'` at 12:00 UTC in July | `2026-07-01T14:00:00+02:00` | `2026-07-01T14:00:00`, without a zone |
+  | `time_bucket(INTERVAL '1 day', time AT TIME ZONE 'Europe/Berlin')` | days of UTC | days of Berlin |
+  | `date_trunc('day', time AT TIME ZONE 'Europe/Berlin')` | the instant at which the local day begins | its date at `00:00:00`, without a zone |
+  | `time AT TIME ZONE 'Europe/Berlin' < '2026-07-01T00:00:00Z'` | compares instants | compares the local time with `00:00:00` |
+  | `time AT TIME ZONE 'UTC' AT TIME ZONE 'Europe/Berlin'` | the time in Berlin | an instant that is wrong by the offset: leave out the first step |
+
+  A time without a zone is UTC. For its local time, write `time AT TIME ZONE 'UTC' AT TIME ZONE 'Europe/Berlin'`, as before.
+  With one step, `time AT TIME ZONE 'Europe/Berlin'` takes it for the local time there and gives the instant, and buckets of that
+  work now instead of ending with an error. To show a time in a zone as before, write
+  `arrow_cast(time, 'Timestamp(Microsecond, Some("Europe/Berlin"))')`. For the instant at which a local day begins, write
+  `date_trunc('day', time AT TIME ZONE 'Europe/Berlin') AT TIME ZONE 'Europe/Berlin'`.
+- The engine uses DataFusion 56 and Arrow 60 ([#193](https://github.com/polythings/timelake/issues/193)). Programs that use the
+  Rust crate have to use these versions, too. What changes in queries:
+  - `value IN (0, 2, 3, 4)` finds `-0.0`, as `value = 0` does.
+  - `min` and `max` of each group are right with `NaN` among the values: `max` is `NaN`, and `min` the least number. They could
+    be any of the numbers, without an error. Rollups keep what they have stored until a bucket is computed again
+    ([#830](https://github.com/polythings/timelake/issues/830)).
+  - `a IS DISTINCT FROM b OR c` is `(a IS DISTINCT FROM b) OR c`. It was `a IS DISTINCT FROM (b OR c)`, so a query could give
+    wrong rows without an error ([#810](https://github.com/polythings/timelake/issues/810)).
+  - A named window in brackets counts: `OVER (w ORDER BY time)` left out what `w` says, without an error
+    ([#816](https://github.com/polythings/timelake/issues/816)).
+  - `IN (SELECT …)` can be among the columns of a query, and so can every `EXISTS` that refers to the outer query.
+  - `CREATE EXTERNAL TABLE … STORED AS PARQUET` no longer believes a file that says it is sorted. If it wasn't,
+    its rows could come in the wrong order without an error. DataFusion's own `register_parquet` still believes it.
+- Files on Google Cloud Storage are deleted in requests of up to 100.
+- Decimals with more than 18 digits are written with a dictionary if their values repeat. Such columns took 41 to 43% less space in
+  two made-up tables, and 3% more in one without repeated values.
+- In files that `COPY … TO` writes, the bounds of float columns follow an order that is new in the Parquet format. Programs that
+  don't know it yet, such as PyArrow 26, leave these bounds out and read all row groups. Files of tables only have it for
+  columns with `NaN`. DuckDB 2.0 lost rows with `NaN` from a whole file by the old bounds, as in `value > 7`, and has them in new
+  files.
 - Queries about what has arrived read the last-value index instead of data files: whether there is a row since some time
   (`LIMIT 1`, `EXISTS`), `max(time)`, of all or for each series, which series have rows, and how many (`count(DISTINCT tag)`)
   (#57). On S3, in a table of 10,000 series with a new file each minute, and 2 cores, they take

@@ -57,6 +57,7 @@ use std::time::{Duration, Instant};
 
 use arrow::array::RecordBatch;
 use arrow::datatypes::DataType;
+use futures::FutureExt;
 use iceberg::spec::SnapshotRef;
 use timelake_format::commit::MAX_ATTEMPTS;
 use timelake_format::history::{Commit, RolledBack};
@@ -1736,7 +1737,7 @@ pub(crate) async fn begin_record(raw: &Table) -> Result<Option<FirstRecord>> {
             return Err(Error::Conflict(format!("{}: other writers replaced files of it each time", raw.name())));
         }
         looks += 1;
-        let end = match Box::pin(dropped_unrecorded(&raw)).await? {
+        let end = match dropped_unrecorded(&raw).boxed().await? {
             Dropped::Until(end) => end,
             Dropped::Nothing => -FAR,
             Dropped::Unclear if raw.contract().changed_rows.is_some() => return Ok(None),
@@ -1778,7 +1779,7 @@ pub(crate) async fn first_record(raw: &Table) -> Result<Option<(Option<i64>, Vec
     if contract.dropped_before.is_some() || contract.rollups.is_empty() {
         return Ok(None);
     }
-    Ok(match Box::pin(dropped_unrecorded(raw)).await? {
+    Ok(match dropped_unrecorded(raw).boxed().await? {
         Dropped::Until(end) => Some((Some(end), labels(raw, &raw.files().await?, end, &[]))),
         Dropped::Nothing => Some((None, vec![])),
         Dropped::Unclear => None,

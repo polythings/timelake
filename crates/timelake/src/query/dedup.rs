@@ -9,7 +9,7 @@
 //! lands in the same slice), each slice merged by `(series…, time, rank)`, and [`DedupExec`] keeps
 //! the last row of each key in each slice.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -501,8 +501,8 @@ impl ExecutionPlan for DedupExec {
     ) -> DfResult<FilterDescription> {
         // A filter on the key alone keeps or drops every copy of a row together, so it can run
         // before dedup (and prune row groups); any other filter must see only the newest copy.
-        let keys: HashSet<usize> = self.keys.iter().copied().collect();
-        let child = ChildFilterDescription::from_child_with_allowed_indices(&parent_filters, keys, &self.input)?;
+        let keys = self.keys.iter().map(|&key| (key, key)).collect();
+        let child = ChildFilterDescription::from_child_with_column_mapping(&parent_filters, keys, &self.input)?;
         Ok(FilterDescription::new().with_child(child))
     }
 

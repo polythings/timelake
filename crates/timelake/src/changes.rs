@@ -16,7 +16,7 @@ use arrow::compute::cast;
 use arrow::datatypes::{DataType, Field, TimeUnit, TimestampMicrosecondType};
 use arrow::row::{RowConverter, Rows, SortField};
 use datafusion::common::ScalarValue;
-use datafusion::common::utils::normalize_float_zero;
+use datafusion::common::float_semantics::normalize_floats;
 
 use crate::error::{Error, Result};
 use crate::ranges::{FAR, Ranges, both, contains, floor, insert, joined, merge, subtract, widened};
@@ -285,7 +285,7 @@ fn bytes_of(key: &[u8], ranges: &Ranges) -> usize {
 /// the same series, as in `GROUP BY`.
 fn fitted(column: &ArrayRef, to: &DataType) -> Result<ArrayRef> {
     let column = if column.data_type() == to { column.clone() } else { cast(column, to)? };
-    Ok(normalize_float_zero(&column))
+    Ok(normalize_floats(&column))
 }
 
 /// Times in microseconds. Those of buckets that were just computed are in nanoseconds.

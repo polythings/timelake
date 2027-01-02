@@ -514,7 +514,9 @@ async fn a_query_that_needs_too_much_memory_is_cut() {
     let part = || Part::whole(Some(days_ago(14)..days_ago(4)));
     let (rows, too_many) = computed_within(&store, 1 << 30, part()).await.unwrap();
     assert!(rows > 18_000 && too_many == 0, "{rows} rows, {too_many}");
-    let few = computed_within(&store, 128 << 10, part()).await.unwrap();
+    // Temporary files are enough at first.
+    assert_eq!(computed_within(&store, 256 << 10, part()).await.unwrap(), (rows, 0));
+    let few = computed_within(&store, 64 << 10, part()).await.unwrap();
     assert!(few.0 == rows && few.1 > 0, "{few:?}");
     assert_eq!(computed_within(&store, 1 << 10, part()).await.unwrap().0, rows);
     with_a_large_bucket(&store).await;

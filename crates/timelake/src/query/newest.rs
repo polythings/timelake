@@ -867,7 +867,7 @@ mod tests {
             for file in 0..=rand(12) {
                 let own_device = 10 + i32::try_from(file).unwrap();
                 let strays = rand(4) == 0;
-                let rows: Vec<_> = (0..=rand(12))
+                let mut rows: Vec<_> = (0..=rand(12))
                     .map(|i| {
                         let time = T0 + rand(days.unsigned_abs()) * DAY + rand(3) * 8 * HOUR;
                         // A stray's times differ by a µs, so that no key is there twice.
@@ -875,6 +875,8 @@ mod tests {
                         (time + if strays { i } else { 0 }, device, rand(5) as f64)
                     })
                     .collect();
+                // Strays' files say that they are sorted.
+                rows.sort_by_key(|&(time, device, _)| (device, time));
                 table = if strays {
                     let day = i32::try_from(T0 / DAY + rand(days.unsigned_abs())).unwrap();
                     append_mistagged(&table, Some(day), batch(&rows), "device").await

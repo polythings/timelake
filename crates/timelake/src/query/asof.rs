@@ -14,8 +14,8 @@
 //!
 //! The parser reads Snowflake's form only, so [`with_match_conditions`] gives DuckDB's a
 //! `MATCH_CONDITION` that says which form it was. The word `ASOF` always stays: a join that isn't
-//! understood is an error, and never an ordinary join. DataFusion has no ASOF JOIN:
-//! [`rewrite_statement`] turns one into a left or inner join whose condition carries the match
+//! understood is an error, or DataFusion's own ASOF JOIN, and never an ordinary join. DataFusion has one since 56, which
+//! isn't used yet ([#193](https://github.com/polythings/timelake/issues/193)): [`rewrite_statement`] turns one into a left or inner join whose condition carries the match
 //! condition inside a marker function, [`AsofRule`] replaces that join with an [`AsofJoin`] node
 //! before the optimizer runs, and [`AsofJoinExec`] runs it: the right side is collected and each
 //! key's rows sorted by time, then each left row finds its match by binary search. On a day of the industrial benchmark's one-second readings (8.6 M rows) matched with
@@ -868,6 +868,7 @@ mod tests {
 
     use super::*;
     use crate::testing::{self, answer_on_empty_lake, assert_rows_once, faulty_lake, in_partitions, readings};
+    use datafusion::common::tree_node::TreeNode as _;
 
     /// A query's rows, without the header.
     async fn answer(sql: &str) -> crate::Result<Vec<String>> {
@@ -1141,18 +1142,20 @@ mod tests {
         }
     }
 
-    /// A join that [`rewrite_statement`] doesn't get to.
+    /// A join that [`rewrite_statement`] doesn't get to is never an ordinary one.
     #[tokio::test]
-    async fn the_planner_refuses_an_asof_join_that_stays() {
-        for join in ["ASOF JOIN r ON l.k = r.k AND l.t >= r.t", "ASOF JOIN r MATCH_CONDITION (l.t >= r.t) ON l.k = r.k"]
-        {
+    async fn the_planner_makes_no_ordinary_join_of_an_asof_join_that_stays() {
+        let plan = async |join: &str| {
             let sql = format!("{TABLES} SELECT l.t FROM l {join}");
             let tokens = Tokenizer::new(&GenericDialect {}, &sql).tokenize_with_location().unwrap();
             let mut parser = DFParserBuilder::new(with_match_conditions(tokens).unwrap()).build().unwrap();
-            let statement = parser.parse_statement().unwrap();
-            let error = SessionContext::new().state().statement_to_plan(statement).await.unwrap_err();
-            assert!(error.to_string().contains("Unsupported JOIN operator AsOf"), "{error}");
-        }
+            SessionContext::new().state().statement_to_plan(parser.parse_statement().unwrap()).await
+        };
+        // DataFusion takes what stands for INNER or LEFT for a column.
+        let error = plan("ASOF JOIN r ON l.k = r.k AND l.t >= r.t").await.unwrap_err();
+        assert!(error.to_string().contains("asof inner"), "{error}");
+        let planned = plan("ASOF JOIN r MATCH_CONDITION (l.t >= r.t) ON l.k = r.k").await.unwrap();
+        assert!(planned.exists(|node| Ok(matches!(node, LogicalPlan::AsOfJoin(_)))).unwrap(), "{planned}");
     }
 
     #[tokio::test]

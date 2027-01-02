@@ -141,8 +141,9 @@ impl RequestKind {
             "PROPFIND" => Self::List,
             "GET" if has("list-type") || query.split('&').any(|p| p == "comp=list") => Self::List,
             "GET" => Self::Get,
-            // S3 deletes many objects with one `POST ?delete`, Azure with a batch.
+            // S3 deletes many objects with one `POST ?delete`, Azure and GCS with a batch.
             "POST" if has("delete") || query.split('&').any(|p| p == "comp=batch") => Self::Delete,
+            "POST" if request.uri().path().ends_with("/batch/storage/v1") => Self::Delete,
             _ => Self::Put,
         }
     }
@@ -539,7 +540,12 @@ pub(crate) mod tests {
         let hmac = |key: &[u8], text: &str| {
             ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key), text.as_bytes()).as_ref().to_vec()
         };
-        let header = |name: &str| request.headers()[name].to_str().unwrap();
+        // The client adds the host when it sends the request.
+        let header = |name: &str| match request.headers().get(name) {
+            Some(value) => value.to_str().unwrap(),
+            None if name == "host" => request.uri().authority().unwrap().as_str(),
+            None => panic!("no {name}"),
+        };
         // AWS4-HMAC-SHA256 Credential=<key>/<date>/<region>/s3/aws4_request, SignedHeaders=<a;b>, Signature=<hex>
         let authorization = header("authorization");
         let part = |name: &str| authorization.split([' ', ',']).find_map(|p| p.strip_prefix(name)).unwrap();

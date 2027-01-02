@@ -70,7 +70,7 @@ zstd.workspace = true
 [dev-dependencies]
 peak_alloc.workspace = true
 rcgen.workspace = true
-# The version object_store uses.
+# For plain HTTP. 0.13, which the lake uses, would be the one built for TLS, and ask for a cryptography library.
 reqwest = { version = "0.12", default-features = false }
 tempfile.workspace = true
 # A clock that tests can move.

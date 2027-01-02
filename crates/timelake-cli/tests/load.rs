@@ -221,7 +221,10 @@ fn each_file_has_its_own_header() {
     assert!(error.contains("day-4.csv: ") && error.contains("required column \"time\" is missing"), "{error}");
     place.file("day-4.csv", "time,device,temp,temp\n2026-01-08T00:00:00Z,a,20.5,40\n");
     let error = place.error(&[&import, &TIME]);
-    assert!(error.contains("day-4.csv: ") && error.contains("number of fields"), "a name that is there twice: {error}");
+    assert!(
+        error.contains("day-4.csv: ") && error.contains("duplicate") && error.contains("temp"),
+        "a name that is there twice: {error}"
+    );
 }
 
 /// Of two rows with the same series and time, the later one wins: by its place in a file, by the names of the files that a

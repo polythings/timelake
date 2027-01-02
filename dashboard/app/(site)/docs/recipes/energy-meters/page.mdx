@@ -83,7 +83,7 @@ For a range of time, `steps` has to read one reading more than the range has: fi
 
 ## Tariffs
 
-The tariff goes by the local time of the site, so convert the time first. Here the day tariff is from 08:00 to 20:00 in Berlin, and the prices are made up:
+The tariff goes by the local time of the site, so convert the time first. The times of this table have no zone and are UTC, which the first `AT TIME ZONE` says. For a column with a zone, leave it out. Here the day tariff is from 08:00 to 20:00 in Berlin, and the prices are made up:
 
 ```console
 $ timelake sql "

@@ -150,11 +150,11 @@ impl HeadCodec for ArrowCodec {
 
     fn encode(&self, doc: &HeadDoc) -> Result<Vec<u8>> {
         let mut out = vec![];
-        let properties = Schema::empty().with_metadata(doc.properties.clone().into_iter().collect());
+        let properties = Schema::empty().with_metadata(doc.properties.clone());
         write_stream(&mut out, &properties, None)?;
         for (name, batch) in &doc.sections {
             let mut metadata = batch.schema().metadata().clone();
-            metadata.insert(SECTION_KEY.into(), name.clone());
+            metadata.insert(SECTION_KEY, name.clone());
             let schema = Arc::new(batch.schema().as_ref().clone().with_metadata(metadata));
             write_stream(&mut out, &schema, Some(&with_schema(batch, &schema)?))?;
         }
@@ -168,7 +168,7 @@ impl HeadCodec for ArrowCodec {
             let (stream, rest) = next_stream(bytes)?;
             bytes = rest;
             let reader = StreamReader::try_new(Cursor::new(stream), None)?;
-            let mut schema = reader.schema().as_ref().clone();
+            let mut schema = Schema::clone(&reader.schema());
             if first {
                 doc.properties = schema.metadata.into_iter().collect();
                 first = false;

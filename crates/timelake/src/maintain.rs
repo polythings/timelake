@@ -10,7 +10,7 @@ use std::time::Instant;
 use arrow::array::RecordBatch;
 use arrow::compute::concat_batches;
 use arrow::datatypes::SchemaRef;
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use iceberg::spec::{DataFile, ManifestStatus, SnapshotRef, TableMetadata};
 use parquet::arrow::ParquetRecordBatchStreamBuilder;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
@@ -102,8 +102,9 @@ impl Table {
         mut report: MaintainReport,
     ) -> Result<(Table, MaintainReport)> {
         let (mut table, mut behind) = (self.clone(), Behind::default());
-        // Boxed, or the future of every caller has their size.
-        let rows = Box::pin(maintain_rows(&mut table, &opts, &mut report, &mut behind)).await;
+        // Boxed, or the future of every caller has their size. And without its type: it holds plans, which are nested so
+        // deeply that a program that runs an append in a task of its own would exceed the compiler's recursion limit.
+        let rows = maintain_rows(&mut table, &opts, &mut report, &mut behind).boxed().await;
         // Also after an error, such as a key that can't be told: the snapshots would pile up until
         // it is solved.
         let expired = if opts.expire { Box::pin(expire(&table, &mut report)).await } else { Ok(table) };
@@ -1860,11 +1861,13 @@ mod tests {
 
     /// Each request to delete metadata files goes out only while the table is there: one that was dropped
     /// without a marker and created again during the first keeps the files the second would name. On S3 a
-    /// request deletes 250, and where each file takes its own, they go one after the other. So it is on a
+    /// request deletes 250, on Google Cloud 100, and where each file takes its own, they go one after the other. So it is on a
     /// store that gives no `ETag`s.
     #[tokio::test]
     async fn a_drop_between_two_deletes_ends_the_pruning() {
-        for (base, at_once, e_tags) in [("s3://test", 250, true), ("s3://test", 250, false), ("gs://test", 1, true)] {
+        for (base, at_once, e_tags) in
+            [("s3://test", 250, true), ("s3://test", 250, false), ("gs://test", 100, true), ("http://test", 1, true)]
+        {
             let store = Arc::new(crate::testing::FaultyStore::default());
             if !e_tags {
                 store.forget_e_tags();

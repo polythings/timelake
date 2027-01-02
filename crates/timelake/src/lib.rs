@@ -30,6 +30,8 @@ mod block_cache;
 mod cache;
 mod changes;
 mod commit;
+#[doc(hidden)]
+pub mod connector;
 mod error;
 mod external;
 mod flights;
