@@ -5,6 +5,7 @@
 //! The processes run the files of positions, the reading, and what holds them together as they are. Only
 //! the stream, the store, the table, and the clock are made up, and the hours pass at once.
 
+use std::cmp;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::pin::Pin;
@@ -298,15 +299,15 @@ struct Row {
 /// What a batch came with.
 #[derive(Debug)]
 struct Sent {
-    /// The shard, the sequence number, the time of arrival (ms), and the insertion time of each record.
-    records: BTreeSet<(String, String, i64, i64)>,
+    /// The insertion time of each record, by its shard, its sequence number, and its time of arrival (ms).
+    records: BTreeMap<(String, String, i64), i64>,
     gaps: Vec<Gap>,
 }
 
 impl Sent {
     fn new(taken: &Taken) -> Self {
         let one = |Arrived { shard, record, inserted }: &Arrived| {
-            (shard.id.clone(), record.sequence_number.clone(), record.arrived_at, *inserted)
+            ((shard.id.clone(), record.sequence_number.clone(), record.arrived_at), *inserted)
         };
         Self { records: taken.records.iter().map(one).collect(), gaps: taken.gaps.clone() }
     }
@@ -315,7 +316,7 @@ impl Sent {
     fn is_lost_by<'a>(&self, mut others: impl Iterator<Item = &'a Self>) -> bool {
         others.any(|other| {
             other.gaps.iter().filter(|gap| gap.shard.is_none()).any(|whole| {
-                let records = self.records.iter().all(|(_, _, arrived_at, _)| covers(whole, *arrived_at));
+                let records = self.records.keys().all(|(.., arrived_at)| covers(whole, *arrived_at));
                 let is_there =
                     |gap| other.gaps.contains(gap) || [gap.times.0, gap.times.1].iter().all(|at| covers(whole, *at));
                 records && self.gaps.iter().all(is_there)
@@ -325,8 +326,21 @@ impl Sent {
 
     /// Whether it says of all it lacks that it can be missing.
     fn accounts_for(&self, other: &Self) -> bool {
-        other.records.difference(&self.records).all(|(shard, _, arrived_at, _)| {
+        other.records.keys().filter(|record| !self.records.contains_key(*record)).all(|(shard, _, arrived_at)| {
             self.gaps.iter().any(|gap| gap.shard.as_ref() == Some(shard) && covers(gap, *arrived_at))
+        })
+    }
+
+    /// Whether the records of both have the same insertion times. One can be earlier behind a gap: it is later than that
+    /// of the record before, which is missing there.
+    fn has_the_times_of(&self, other: &Self) -> bool {
+        let is_behind_a_gap = |of: &Self, (shard, _, arrived_at): &(String, String, i64)| {
+            of.gaps.iter().any(|gap| gap.shard.as_ref() == Some(shard) && gap.times.0 <= arrived_at + 50)
+        };
+        self.records.iter().all(|(record, mine)| match other.records.get(record).map(|theirs| mine.cmp(theirs)) {
+            None | Some(cmp::Ordering::Equal) => true,
+            Some(cmp::Ordering::Less) => is_behind_a_gap(self, record),
+            Some(cmp::Ordering::Greater) => is_behind_a_gap(other, record),
         })
     }
 }
@@ -379,7 +393,7 @@ impl Table {
         let now = Sent::new(taken);
         let mut sent = self.sent.lock().unwrap();
         if let Some(before) = sent.get(id) {
-            let same = now.accounts_for(before) && before.accounts_for(&now);
+            let same = now.accounts_for(before) && before.accounts_for(&now) && now.has_the_times_of(before);
             assert!(same, "batch {id} came as {before:?} before, and now as {now:?}");
         } else {
             let last = sent.keys().map(|id| number(id)).max().unwrap_or(0);

@@ -198,7 +198,9 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
     were split or merged and with records that were packed together. The table looks only at the id, so it depends on
     this. Records of shards that were found later stay out, and a shard is only read once its range of hash keys is
     known, since packed records of other shards couldn't be told apart otherwise. What the stream has deleted in the
-    meantime is missing the second time, and is reported as a gap.
+    meantime is missing the second time, and is reported as a gap. A record behind it can then get an earlier insertion time,
+    since that follows the time of the record before. It is still later than those of all records before it, and earlier
+    than those of all after it. The table takes only one of the two batches, so nothing is lost or there twice.
   - **Two processes** (a rolling update, or a standby) don't stop each other in turns: one that waits takes over when
     the other gives up, or when it has seen no new file for `takeover_after`. It measures that itself, so clocks aren't
     compared. Before each attempt to commit, a process that hasn't written a file for that long looks whether it still
@@ -1020,3 +1022,7 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
   their batch is read again ([#701](https://github.com/polythings/timelake/issues/701))
 - 2027-01-02: the MQTT input, behind a feature that is off by default
 - 2027-01-02: the Kafka input, behind a feature that is off by default
+- 2027-01-02: how many files of positions can be left after a stop, and for how long
+  ([#827](https://github.com/polythings/timelake/issues/827))
+- 2027-01-02: a record behind deleted ones can get an earlier insertion time when its batch is read again
+  ([#832](https://github.com/polythings/timelake/issues/832))

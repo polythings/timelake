@@ -1088,6 +1088,33 @@ mod tests {
         assert_eq!((again.gaps, again.records.len()), (taken.gaps, taken.records.len()));
     }
 
+    /// An insertion time follows that of the record before it. If the stream has deleted that one, the time is an earlier
+    /// one when the batch is read again. It is still before those of all later records, so a correction counts.
+    #[tokio::test(start_paused = true)]
+    async fn a_record_behind_deleted_ones_can_get_an_earlier_time_but_none_after_later_records() {
+        let (stream, clock) = stream(1, 240 * SECOND);
+        let began = clock.now();
+        for (value, arrived_at) in [("1", began + 10), ("2", began), ("3", began + 10)] {
+            stream.put_at("a", value, arrived_at);
+        }
+        let mut first = reading(&stream, &clock, &Shards::new());
+        until(&mut first, |reading| reading.taken.records.len() == 3).await;
+        let (before, taken) = (first.found(), first.take());
+        let batch = Pending { id: "b".into(), number: 1, shards: taken.shards.clone(), gaps: vec![] };
+        // The first two are deleted together by then, and the third one isn't.
+        let passed = Duration::from_millis(u64::try_from(clock.now() - began).unwrap());
+        tokio::time::sleep(240 * SECOND + Duration::from_millis(5) - passed).await;
+        let again = reading(&stream, &clock, &before).again("s".into(), batch, None).await.unwrap();
+        assert_eq!((data(&again), again.gaps.len()), (vec![&b"3"[..]], 1), "{:?}", again.gaps);
+        let of_the_third = [&again.records[0], &taken.records[2]].map(|arrived| arrived.inserted);
+        assert_eq!(of_the_third, [(began + 10) * 1_000, (began + 10) * 1_000 + 2]);
+
+        stream.put_at("a", "4", began + 10);
+        let mut next = reading(&stream, &clock, &again.shards);
+        until(&mut next, |reading| !reading.taken.records.is_empty()).await;
+        assert!(next.taken.records[0].inserted > of_the_third[1], "{:?}", next.taken.records);
+    }
+
     /// A stream whose answers take 30 seconds.
     struct Slow(Arc<FakeStream>);
 
