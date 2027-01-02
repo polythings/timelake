@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use arrow_arith::boolean::{is_null, or_kleene};
 use arrow_array::{Int64Array, RecordBatch, RecordBatchOptions};
 use arrow_cast::cast;
 use arrow_ord::cmp::gt_eq;
@@ -80,10 +81,10 @@ fn is_column(written: &Field, now: &Field, by_id: bool) -> bool {
 }
 
 /// The rows of `index` whose `time_column` is at or after `cutoff` (µs since the epoch): what
-/// retention leaves of it.
+/// retention leaves of it. A row without a time is in no time partition, so it stays.
 pub fn retain_since(index: &RecordBatch, time_column: &str, cutoff: i64) -> WriteResult<RecordBatch> {
     let times = cast(index.column(index.schema().index_of(time_column)?), &DataType::Int64)?;
-    let keep = gt_eq(&times, &Int64Array::new_scalar(cutoff))?;
+    let keep = or_kleene(&gt_eq(&times, &Int64Array::new_scalar(cutoff))?, &is_null(&times)?)?;
     Ok(filter_record_batch(index, &keep)?)
 }
 
@@ -140,10 +141,10 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new(
             "t",
             DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None),
-            false,
+            true,
         )]));
-        let times = TimestampMicrosecondArray::from(vec![1, 5, 9]);
+        let times = TimestampMicrosecondArray::from(vec![Some(1), Some(5), Some(9), None]);
         let index = RecordBatch::try_new(schema, vec![Arc::new(times)]).unwrap();
-        assert_eq!(retain_since(&index, "t", 5).unwrap().num_rows(), 2);
+        assert_eq!(retain_since(&index, "t", 5).unwrap().num_rows(), 3);
     }
 }

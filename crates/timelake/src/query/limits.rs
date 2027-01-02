@@ -422,7 +422,7 @@ impl Bucketed {
         let Some(scan) = scan else { return Ok(None) };
         let Some(provider) = TimelakeProvider::of_scan(scan) else { return Ok(None) };
         match provider.kind() {
-            Kind::Latest => return Ok(None),
+            Kind::Latest | Kind::NewestOfEach => return Ok(None),
             // The scan stops after the newest k buckets.
             Kind::Newest(n) if u64::try_from(n.k).is_ok_and(|k| k <= max) => return Ok(None),
             Kind::Newest(_) | Kind::Data => {}

@@ -40,10 +40,10 @@ class Client:
             raise RuntimeError(msg)
         return self.table
 
-    def create(self, table: str, **properties: str) -> int:
-        """Creates a table without dedup, which would hide rows written twice."""
+    def create(self, table: str, *, dedup: bool = False, **properties: str) -> int:
+        """Creates a table, mostly without dedup, which would hide rows written twice."""
         self.table = self.lake.create_table(
-            table, SCHEMA, time_column="time", series_key=["name"], dedup=False, properties=properties
+            table, SCHEMA, time_column="time", series_key=["name"], dedup=dedup, properties=properties
         )
         return self.table.version
 
@@ -83,15 +83,32 @@ class Client:
         rows = lake.sql(f"SELECT name, count(*) AS n FROM {table} GROUP BY name").to_pylist()
         return {row["name"]: row["n"] for row in rows}
 
+    def load(self, table: str, name: str, first: int) -> None:
+        """Loads one row as a part of history, and publishes it, as a new process."""
+        self.open(table)
+        row = {"time": [START + dt.timedelta(seconds=first)], "name": [name], "value": [float(first)]}
+        load = self.held.load(f"{name} {first}")
+        load.add("0", pa.table(row, schema=SCHEMA))
+        load.publish()
+
     def compact(self, table: str) -> None:
         """Compacts the table, as a new process."""
         self.open(table)
-        self.held.maintain(retention=False, expire=False, rollups=False)
+        self.held.maintain(retention=False, expire=False, rollups=False, index=False)
+
+    def index(self, table: str) -> None:
+        """Builds the last-value index if there is none, as a new process."""
+        self.open(table)
+        self.held.maintain(retention=False, compact=False, expire=False, rollups=False)
+
+    def configure(self, table: str, **properties: str) -> None:
+        """Changes settings of a table."""
+        self.new_lake().table(table).set_properties(properties)
 
     def retain(self, table: str) -> None:
         """Drops the partitions past the retention, as a new process."""
         self.open(table)
-        self.held.maintain(compact=False, expire=False, rollups=False)
+        self.held.maintain(compact=False, expire=False, rollups=False, index=False)
 
     def rollup(self, table: str, name: str) -> None:
         """Creates a rollup with a row for each day and name."""
