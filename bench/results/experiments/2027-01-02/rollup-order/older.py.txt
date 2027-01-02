@@ -1,0 +1,20 @@
+import os, subprocess, sys, glob, json, re, datetime as dt
+import pyarrow as pa, pyarrow.parquet as pq, timelake
+new, d = sys.argv[1], sys.argv[2]
+def cli(*a, ok=True):
+    p = subprocess.run([new, "-w", d + "/lake", *a], capture_output=True, text=True); print(a[:2], p.returncode, (p.stdout + p.stderr).strip()[-300:])
+    assert (p.returncode == 0) == ok
+t0 = dt.datetime(2026, 12, 20, tzinfo=dt.timezone.utc)
+def rows(k): return pa.table({"time": pa.array([t0 + dt.timedelta(hours=k)] * 50000, pa.timestamp("us", "UTC")), "fan": pa.array(range(50000), pa.int32()), "speed": pa.array([float(k)] * 50000)})
+pq.write_table(rows(1), d + "/a.parquet")
+cli("import", "iot.r", d + "/a.parquet", "--time-column", "time", "--series-key", "fan", "--chunk", "day")
+for n, w in (("h", "1 hour"), ("d", "1 day")): cli("sql", f"CREATE MATERIALIZED ROLLUP iot.r_{n} AS SELECT fan, time_bucket(INTERVAL '{w}', time) AS bucket, count(*) AS n, sum(speed) AS total FROM iot.r GROUP BY fan, bucket WITH (refresh_interval='off')")
+pq.write_table(rows(2), d + "/b.parquet"); cli("append", "iot.r", d + "/b.parquet", "--no-maintain")
+cli("-o", "timelake_refresh_memory_bytes=65536", "maintain", "iot.r", ok=False)
+def tried(): return ["timelake.rollup-tried-at" in json.load(open(max(glob.glob(f"{d}/lake/iot/r_{n}/metadata/*.metadata.json"), key=lambda p: int(re.match(r"v(\d+)\.", os.path.basename(p))[1]))))["properties"] for n in "hd"]
+print("tried", tried(), "timelake", timelake.__version__)
+lake = timelake.Lake(d + "/lake") if hasattr(timelake, "Lake") else timelake.connect(d + "/lake")
+t = lake.table("iot.r"); t.append(rows(3)); print(t.maintain())
+print(lake.sql("SELECT 'h', sum(n), sum(total) FROM iot.r_h UNION ALL SELECT 'd', sum(n), sum(total) FROM iot.r_d"))
+print("tried", tried()); cli("maintain", "iot.r")
+cli("sql", "SELECT 'h', sum(n), sum(total) FROM iot.r_h UNION ALL SELECT 'd', sum(n), sum(total) FROM iot.r_d UNION ALL SELECT 'r', count(*), sum(speed) FROM iot.r")

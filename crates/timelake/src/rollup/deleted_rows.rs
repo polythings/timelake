@@ -169,7 +169,7 @@ pub(super) async fn created_now(store: &Arc<FaultyStore>, name: &str) -> String 
 }
 
 /// The same if its buckets are of `width`.
-async fn buckets_now(store: &Arc<FaultyStore>, width: &str) -> String {
+pub(super) async fn buckets_now(store: &Arc<FaultyStore>, width: &str) -> String {
     let s = Session::new(reopen(store));
     s.sql("SET timelake.rollup_routing = false").await.unwrap();
     let sql = format!(

@@ -3,7 +3,7 @@
     python small_reads.py OUT.jsonl SCALE READS [machines=50 ...] latest=30,hour=30,...
 
 It loads the industrial workload into root.models, one aligned device per tag, and flushes. Then it sends the stream of
-reads over one session, after one read that isn't counted. With CHECK=1, it compares how many rows the last read of every
+reads over one session, after 300 others that aren't counted. With CHECK=1, it compares how many rows the last read of every
 kind has with the reference's SQL over the same rows, in DuckDB.
 """
 
@@ -65,7 +65,8 @@ def main(out: str, scale: str, reads: str, *more: str) -> None:
     now = workload.stages()[-1].now
     shares = {k: float(v) for k, v in (m.split("=") for m in mix.split(","))}
     drawn = Stream(reads=int(reads), mix=shares).draw(workload.series())
-    tree.rows(sql(*drawn[0], now))
+    for read in Stream(reads=300, mix=shares, seed=2).draw(workload.series()):  # the server's code gets warm
+        tree.query(sql(*read, now))
     took: dict[str, list[float]] = {}
     answers: dict[str, tuple[str, int]] = {}
     for kind, tag in drawn:
@@ -105,6 +106,8 @@ def check(answers: dict[str, tuple[str, int]], workload: Iiot, now: float) -> No
         text = suite(workload)[kind].sql_for("duckdb", Tuning.DEFAULT, now)
         text = text.replace("@SERIES", tag).replace("@MACHINE", tag.split(".")[0])
         expected = con.sql(text).to_arrow_table().num_rows
+        if kind == "latest":
+            expected *= 2  # LAST answers with a row for each measurement: the value and its quality
         print(f"{kind}: {rows} rows, {expected} in the reference{'' if rows == expected else '  DIFFERENT'}")
 
 

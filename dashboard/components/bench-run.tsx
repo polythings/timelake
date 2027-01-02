@@ -35,12 +35,16 @@ export function RunTabs({ views }: { views: RunView[] }) {
   if (!first) return null
   return (
     <Tabs defaultValue={runKey(first.run)} className="gap-4">
-      <TabsList variant="line" className="flex-wrap group-data-horizontal/tabs:h-auto" aria-label="Storage">
+      <TabsList
+        variant="line"
+        className="flex-wrap justify-start gap-y-2 group-data-horizontal/tabs:h-auto"
+        aria-label="Storage"
+      >
         {views.map((v) => (
           <TabsTrigger
             key={runKey(v.run)}
             value={runKey(v.run)}
-            className="min-h-8 font-mono text-xs tracking-[0.06em] uppercase"
+            className="h-8 flex-none font-mono text-xs tracking-[0.06em] uppercase"
           >
             {runLabel(v.run)}
           </TabsTrigger>

@@ -711,6 +711,42 @@
     "default": {
       "unset": "none"
     },
+    "description": "On a rollup: when maintenance last began a long step of its refresh, or failed.",
+    "kind": "milliseconds since the epoch",
+    "levels": [],
+    "name": "rollup-tried-at",
+    "property": "timelake.rollup-tried-at",
+    "since": "unreleased",
+    "sql": "timelake.rollup_tried_at"
+  },
+  {
+    "default": {
+      "unset": "none"
+    },
+    "description": "On a rollup: how many refreshes in a row began a long step, or failed, without new buckets since. After two, maintenance refreshes the table's other rollups first.",
+    "kind": "count",
+    "levels": [],
+    "name": "rollup-tries",
+    "property": "timelake.rollup-tries",
+    "since": "unreleased",
+    "sql": "timelake.rollup_tries"
+  },
+  {
+    "default": {
+      "unset": "none"
+    },
+    "description": "On a rollup: which version of its table it reflected when `rollup-tries` was written, and how far its refresh had come. `rollup-tries` counts only while that is so.",
+    "kind": "text",
+    "levels": [],
+    "name": "rollup-tried-with",
+    "property": "timelake.rollup-tried-with",
+    "since": "unreleased",
+    "sql": "timelake.rollup_tried_with"
+  },
+  {
+    "default": {
+      "unset": "none"
+    },
     "description": "On a rollup: the UUID of the raw table it was made from. If that is dropped, a new table with its name isn't taken for it.",
     "kind": "UUID",
     "levels": [],

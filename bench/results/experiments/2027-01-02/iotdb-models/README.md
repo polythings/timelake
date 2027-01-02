@@ -17,3 +17,6 @@ differences of a third mean little.
 
 **To repeat it,** on Linux: `IOTDB_MEMORY=8G bench/infra/servers.sh up iotdb`, a copy of `models.py.txt` as `models.py`, and
 `uv run python models.py runs.jsonl`.
+
+`small_reads.py.txt` sends the reads of `timebench reads` to the tree model, to compare them with those that the table model
+and the other systems answer. Its first lines say how to run it.
