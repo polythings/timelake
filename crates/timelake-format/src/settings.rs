@@ -1063,6 +1063,7 @@ mod tests {
             property::ROLLUP_CREATE_TIMEOUT,
             property::ROLLUP_CREATING,
             property::ROLLUP_TRIED_AT,
+            property::ROLLUP_TRIES,
             property::VERSION_CHECK_INTERVAL,
             property::COMMIT_TIMEOUT,
             property::DATA_PAGE_ROWS,
@@ -1076,7 +1077,7 @@ mod tests {
         ] {
             assert_eq!(find(key).map(Setting::property).as_deref(), Some(key));
         }
-        assert_eq!(SETTINGS.len(), 63, "a new setting needs a property constant and an entry above");
+        assert_eq!(SETTINGS.len(), 64, "a new setting needs a property constant and an entry above");
     }
 
     /// A stated default is what the contract uses when the property is unset.
