@@ -223,7 +223,10 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
   its turn, so there is one at most in an append. A rollup whose refresh failed twice in a row comes after all others
   until it has newer buckets, also in a run without a limit. After one failure, which can be an error of the store, it keeps
   its place, since wider ones would read raw rows without it. A failure counts as its turn. Its time and how many there were in
-  a row are in `timelake.rollup-tried-at` and `timelake.rollup-tries`, for other processes. A process that is killed can't write that. So a run over several rollups writes it before the first
+  a row are in `timelake.rollup-tried-at` and `timelake.rollup-tries`, for other processes. They count as long as the rollup's
+  snapshot says what it said then about the rows that it reflects, and about how far a refresh has come
+  (`timelake.rollup-tried-with`). So a merge of the rollup's files, which makes a newer snapshot, doesn't clear them. How
+  long a rollup has waited goes by its last refresh, too, and not by a merge since. A process that is killed can't write that it failed. So a run over several rollups writes it before the first
   step of each one, if that step has at least a 50th of the rows of a usual step (1 million). Of several that failed,
   the one that was tried last comes last. A step that fails doesn't count towards the limit, so that a rollup that fails each time
   doesn't take the turns of the others: that costs at most the reading of one step for each failing rollup in an append.

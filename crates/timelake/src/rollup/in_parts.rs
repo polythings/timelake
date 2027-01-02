@@ -13,11 +13,12 @@ use super::meanwhile::change_newest;
 use super::taken::tests::replace_as;
 use super::tests::{DAY, WIDTHS, check_answers, create_rollup, days, days_ago, maintain_with, stored};
 use super::*;
+use crate::commit::{Change, commit};
 use crate::query::Session;
-use crate::storage::Storage;
+use crate::storage::{Storage, Uploads};
 use crate::testing::{
-    AnotherToday, FaultyStore, Held, Op, answer, append_without_index, batch, faulty_lake, no_maintenance, opts,
-    reopen, schema,
+    AnotherToday, FaultyStore, Held, Op, answer, append_without_index, batch, faulty_lake, new_files, no_maintenance,
+    opts, reopen, schema,
 };
 use crate::{AppendOptions, MaintainOptions, MaintainReport, TableOptions};
 
@@ -173,6 +174,80 @@ async fn a_rollup_that_kills_its_run_holds_up_no_other() {
     }
 }
 
+/// Merges the files of `iot.<name>`, as maintenance of that table does.
+async fn merge_files(store: &Arc<FaultyStore>, name: &str) {
+    let rollup = table(store, name).await;
+    let mut rows = crate::query::rows_in(&rollup, -FAR..FAR).await.unwrap();
+    let mut batches = vec![];
+    while let Some(rows) = rows.next().await {
+        batches.push(rows.unwrap());
+    }
+    let (removed, uploads) = (rollup.files().await.unwrap().to_vec(), Uploads::default());
+    let added = new_files(&rollup, &batches, 0, &uploads).await;
+    let newest = removed.iter().map(|f| f.sequence_number).max().unwrap();
+    let sequence_numbers = vec![newest; added.len()];
+    let change = Change::Replace { removed, added, sequence_numbers };
+    commit(&rollup, change, HashMap::new(), uploads).await.unwrap();
+    crate::flush().await;
+}
+
+/// The same while another run merges the files of each rollup after every kill. That makes newer snapshots, but no newer
+/// buckets, so the rollup that kills still comes last.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollup_that_kills_its_run_comes_last_although_its_files_are_merged() {
+    for limit in [None, Some(Duration::from_secs(600))] {
+        let store = loaded().await;
+        for age in [30, 31, 32] {
+            table(&store, "r").await.append(&[days(&[age], 5, &[1, 2])], no_maintenance()).await.unwrap();
+            crate::flush().await;
+            let mut held = store.hold(Op::Put, "iot/r_day/data/");
+            let killed = tokio::spawn(maintain_in_short_steps(Arc::clone(&store), limit));
+            held.arrived().await;
+            killed.abort();
+            assert!(killed.await.unwrap_err().is_cancelled());
+            std::mem::drop(held);
+            crate::flush().await;
+            for (name, _) in WIDTHS {
+                merge_files(&store, name).await;
+            }
+            check_answers(&store, "killed, and merged").await;
+        }
+        let newest = table(&store, "r").await.current_snapshot().unwrap().sequence_number();
+        for name in ["r_hour", "r_week"] {
+            assert_eq!(reflected(&table(&store, name).await), newest, "{name}, {limit:?}");
+        }
+        assert_eq!(order::Tried::of(&table(&store, "r_day").await).times, 3);
+        maintain_in_short_steps(Arc::clone(&store), limit).await.unwrap();
+        crate::flush().await;
+        assert_eq!(order::Tried::of(&table(&store, "r_day").await).times, 0);
+        check_buckets(&store, "not killed").await;
+    }
+}
+
+/// Weeks have waited longest. That their files were merged since doesn't change that, so the next append with a limit
+/// computes some of them, and doesn't spend all on the hours.
+#[tokio::test(flavor = "multi_thread")]
+async fn merging_files_takes_no_turn() {
+    let store = loaded().await;
+    for name in ["r_hour", "r_day"] {
+        let lake = reopen(&store);
+        let name = format!("iot.{name}").parse().unwrap();
+        refresh(&lake, &name, None, RollupRefresh::Always, None, Limits::default()).await.unwrap();
+        crate::flush().await;
+    }
+    let before = refreshed_at(&table(&store, "r_week").await);
+    merge_files(&store, "r_week").await;
+    assert_eq!(refreshed_at(&table(&store, "r_week").await), before);
+    let more: Vec<i64> = (30..40).collect();
+    table(&store, "r").await.append(&[days(&more, 5, &[1, 2, 3])], no_maintenance()).await.unwrap();
+    crate::flush().await;
+    let report = maintain_with(&store, part(4 * OF_A_DAY)).await.unwrap();
+    assert!(report.more_to_refresh, "{report:?}");
+    assert!(back_to(&store, "r_week").await.is_some(), "weeks had their turn");
+    finish(&store, 4 * OF_A_DAY, "merged").await;
+    check_buckets(&store, "merged").await;
+}
+
 /// Two rollups kill each run that computes them. From its second time on, neither keeps the other from being tried.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_rollups_that_kill_their_runs_take_turns() {
@@ -209,13 +284,11 @@ async fn a_failure_beside_another_refresh_changes_nothing() {
     store.fail(Op::Put, "iot/r_day/data/");
     assert!(maintain_with(&store, MaintainOptions::default()).await.is_err());
     store.heal();
-    let tried = |rollup: &Table| order::tried(rollup).0;
-    assert!(tried(&table(&store, "r_day").await) > 0);
+    assert_eq!(order::Tried::of(&table(&store, "r_day").await).times, 1);
     commit.release();
     other.await.unwrap().unwrap();
     crate::flush().await;
-    let rollup = table(&store, "r_day").await;
-    assert!(rollup.current_snapshot().unwrap().timestamp_ms() >= tried(&rollup));
+    assert_eq!(order::Tried::of(&table(&store, "r_day").await).times, 0);
     refresh_only(&store).await;
     check_buckets(&store, "two at once").await;
 }

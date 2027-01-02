@@ -64,7 +64,9 @@ buckets, so it doesn't take their time.
   a killed process can't say it.
 - **The failure is written into the rollup** (`timelake.rollup-tried-at`, and how many there were in a row in
   `timelake.rollup-tries`), since the next run can be another process. That is one
-  commit to its properties. A failure only because another process came first isn't written.
+  commit to its properties. It holds while the rollup reflects what it did then (`timelake.rollup-tried-with`). By the time
+  of the rollup's snapshot, a merge of its files would clear it, and a run that merges all tables before it refreshes is
+  common. A failure only because another process came first isn't written.
 - **So is the beginning of a long step,** since a process that is killed, for its memory or its time, can't write anything after
   that. It is a commit to the properties before the first step of a rollup, if the step has at least a 50th of the rows of a usual
   step, which are 1 million. Shorter ones, as after most appends, cost no commit more. Newer buckets make the note void, so nothing has

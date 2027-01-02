@@ -294,6 +294,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - A rollup whose refresh had been stopped went on to rows that came during the run, which the narrower rollups didn't
   have yet, so it read the table's rows. All rollups of a run now keep to the version that the run began with
   ([#808](https://github.com/polythings/timelake/issues/808)).
+- Merging a rollup's own files counted as a refresh. It put off the next one by up to `rollup-refresh-interval`, and the
+  rollup lost its turn in a run with a limit ([#808](https://github.com/polythings/timelake/issues/808)).
 - A `CREATE MATERIALIZED ROLLUP` that was stopped left a rollup that no query used, that maintenance never finished, and
   that nothing named ([#777](https://github.com/polythings/timelake/issues/777)). The raw table now lists a rollup before
   its first bucket is computed, so maintenance goes on where it stopped, and queries use the part that is there.

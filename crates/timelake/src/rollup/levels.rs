@@ -155,7 +155,7 @@ async fn a_narrow_rollup_that_failed_once_keeps_its_place() {
         assert!(failed.unwrap_err().to_string().contains("r_1m"));
         store.heal();
         crate::flush().await;
-        assert_eq!(order::tried(&reopen(&store).table("iot.r_1m").await.unwrap()).1, 1);
+        assert_eq!(order::Tried::of(&reopen(&store).table("iot.r_1m").await.unwrap()).times, 1);
 
         append(&store, through_the_days(2)).await;
         let (done, read) = maintain_while_rows_come(&store, 20, limit).await;

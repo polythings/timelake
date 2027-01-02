@@ -5,8 +5,9 @@ use std::time::{Duration, Instant};
 use timelake_format::maintain::MaintainOptions;
 
 use super::{
-    Creation, Definition, Limits, ROWS_AT_ONCE, Refresh, RefreshOf, Refreshed, RollupRefresh, Share, Table, TableName,
-    begin_record, due, lacks_from, listed, names, property, search_for, tried_now, unsure, update_properties,
+    Creation, Definition, Limits, ROWS_AT_ONCE, Reflects, Refresh, RefreshOf, Refreshed, RollupRefresh, Share, Table,
+    TableName, begin_record, due, lacks_from, listed, names, property, refreshed_at, search_for, unsure,
+    update_properties,
 };
 use crate::changes::Search;
 use crate::error::Error;
@@ -47,7 +48,7 @@ pub(crate) async fn refresh_all(raw: &Table, opts: &MaintainOptions, expired: &[
 struct Outdated {
     /// `None` if it can't be read.
     def: Option<Definition>,
-    /// When this process last saw a commit of buckets to it, or a refresh that didn't get that far (ms since the epoch).
+    /// When this process last saw a refresh of it that wrote buckets, or one that didn't get that far (ms since the epoch).
     last: i64,
     /// It has no buckets since two refreshes of it in a row failed, were killed, or are at it.
     failed: bool,
@@ -76,10 +77,9 @@ async fn to_refresh(raw: &Table, opts: &MaintainOptions, expired: &[LiveEntry]) 
         let mode = if last_chance { RollupRefresh::Always } else { opts.rollups };
         let now = mode != RollupRefresh::Due || due(raw, &name, opts.turns.as_ref());
         let known = raw.lake().known(&name).map(|(_, rollup)| rollup);
-        let refreshed = known.as_ref().and_then(|rollup| Some(rollup.current_snapshot()?.timestamp_ms())).unwrap_or(0);
-        let (tried, times) = known.as_ref().map_or((0, 0), tried);
-        let last = refreshed.max(tried);
-        now.then_some(Outdated { def, last, failed: tried > refreshed && times > 1, name, mode, unsure })
+        let tried = known.as_ref().map(Tried::of).unwrap_or_default();
+        let last = known.as_ref().map_or(0, refreshed_at).max(tried.at);
+        now.then_some(Outdated { def, last, failed: tried.times > 1, name, mode, unsure })
     });
     let mut rollups: Vec<_> = futures::future::join_all(rollups).await.into_iter().flatten().collect();
     let width = |r: &Outdated| r.def.as_ref().map_or(i64::MAX, |def| def.width);
@@ -88,11 +88,40 @@ async fn to_refresh(raw: &Table, opts: &MaintainOptions, expired: &[LiveEntry]) 
     rollups
 }
 
-/// When a refresh of `rollup` last began a long step, or failed, and how many did in a row, without buckets in between. 0
-/// if none is known to have.
-pub(super) fn tried(rollup: &Table) -> (i64, i64) {
-    let noted = |key| rollup.metadata().properties().get(key).and_then(|noted| noted.parse().ok()).unwrap_or(0);
-    (noted(property::ROLLUP_TRIED_AT), noted(property::ROLLUP_TRIES))
+/// What a rollup says about refreshes that began a long step, or failed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Tried {
+    /// When the last one did (ms since the epoch), or 0.
+    pub(super) at: i64,
+    /// How many did in a row, without buckets in between.
+    pub(super) times: u32,
+}
+
+impl Tried {
+    pub(super) fn of(rollup: &Table) -> Self {
+        let noted = |key| rollup.metadata().properties().get(key);
+        let at = noted(property::ROLLUP_TRIED_AT).and_then(|at| at.parse().ok()).unwrap_or(0);
+        // Not by the time of its snapshot: merging its files makes a newer one without newer buckets.
+        let counts = noted(property::ROLLUP_TRIED_WITH).is_some_and(|with| *with == reflects(rollup));
+        let times = noted(property::ROLLUP_TRIES).filter(|_| counts).and_then(|times| times.parse().ok());
+        Self { at, times: times.unwrap_or(0) }
+    }
+}
+
+/// What the snapshot of `rollup` says about its last refresh.
+fn reflects(rollup: &Table) -> String {
+    Reflects::KEYS.map(|key| rollup.summary_value(key).unwrap_or("none")).join(" ")
+}
+
+/// The properties of `rollup` that say that a refresh of it begins now, or failed, and how many did in a row. Any buckets
+/// that come later make them void.
+pub(super) fn tried_now(rollup: &Table) -> Vec<(String, String)> {
+    let times = Tried::of(rollup).times.saturating_add(1);
+    vec![
+        (property::ROLLUP_TRIED_AT.into(), chrono::Utc::now().timestamp_millis().to_string()),
+        (property::ROLLUP_TRIES.into(), times.to_string()),
+        (property::ROLLUP_TRIED_WITH.into(), reflects(rollup)),
+    ]
 }
 
 /// A run of [`refresh_all`].
@@ -212,7 +241,7 @@ impl Run {
             return;
         }
         if let Ok(newest) = self.raw.lake().load(&rollup.name).await
-            && tried(&newest).0 < self.begun_at
+            && Tried::of(&newest).at < self.begun_at
         {
             let _ = update_properties(&newest, |newest| Ok((tried_now(newest), vec![]))).await;
         }

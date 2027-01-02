@@ -1,4 +1,4 @@
-import subprocess, sys, glob, json, re, datetime as dt
+import os, subprocess, sys, glob, json, re, datetime as dt
 import pyarrow as pa, pyarrow.parquet as pq, timelake
 new, d = sys.argv[1], sys.argv[2]
 def cli(*a, ok=True):
@@ -11,7 +11,7 @@ cli("import", "iot.r", d + "/a.parquet", "--time-column", "time", "--series-key"
 for n, w in (("h", "1 hour"), ("d", "1 day")): cli("sql", f"CREATE MATERIALIZED ROLLUP iot.r_{n} AS SELECT fan, time_bucket(INTERVAL '{w}', time) AS bucket, count(*) AS n, sum(speed) AS total FROM iot.r GROUP BY fan, bucket WITH (refresh_interval='off')")
 pq.write_table(rows(2), d + "/b.parquet"); cli("append", "iot.r", d + "/b.parquet", "--no-maintain")
 cli("-o", "timelake_refresh_memory_bytes=65536", "maintain", "iot.r", ok=False)
-def tried(): return ["timelake.rollup-tried-at" in json.load(open(max(glob.glob(f"{d}/lake/iot/r_{n}/metadata/*.metadata.json"), key=lambda p: int(re.search(r"v(\d+)\.", p)[1]))))["properties"] for n in "hd"]
+def tried(): return ["timelake.rollup-tried-at" in json.load(open(max(glob.glob(f"{d}/lake/iot/r_{n}/metadata/*.metadata.json"), key=lambda p: int(re.match(r"v(\d+)\.", os.path.basename(p))[1]))))["properties"] for n in "hd"]
 print("tried", tried(), "timelake", timelake.__version__)
 lake = timelake.Lake(d + "/lake") if hasattr(timelake, "Lake") else timelake.connect(d + "/lake")
 t = lake.table("iot.r"); t.append(rows(3)); print(t.maintain())

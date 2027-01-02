@@ -68,7 +68,7 @@ use timelake_format::{Chunk, Contract, RefreshBy, duration_micros};
 use crate::TableName;
 use crate::alter::{update_properties, with_properties};
 use crate::changes::{Changes, Finder, Rewrite, Search};
-use crate::commit::{back_off, gave_up, publish_retrying, rebase};
+use crate::commit::{back_off, gave_up, history, publish_retrying, rebase};
 use crate::error::{Error, Result};
 use crate::info::RollupInfo;
 use crate::lake::Lake;
@@ -274,6 +274,11 @@ impl Reflects {
     /// How the summary records [`Reflects::Nothing`]: what every Timelake version reads as a
     /// snapshot older than any raw file.
     const NOTHING: (&str, &str) = ("none", "-1");
+
+    /// The entries of the summary that say what a rollup reflects, and how far its refresh has come. Each refresh that
+    /// writes buckets changes one of them, and compaction keeps them.
+    const KEYS: [&str; 3] =
+        [summary::ROLLUP_SOURCE_SNAPSHOT, summary::ROLLUP_SOURCE_SEQUENCE, summary::ROLLUP_PROGRESS];
 
     /// What `rollup` reflects; `None` if it was never refreshed.
     pub(crate) fn of(rollup: &Table) -> Option<Self> {
@@ -773,9 +778,19 @@ fn due(raw: &Table, name: &TableName, turns: Option<&Turns>) -> bool {
     turns.is_none_or(|turns| turns.refresh(since, reflects))
 }
 
-/// Whether `rollup`'s last commit is older than its refresh interval.
+/// Whether `rollup`'s last refresh is older than its refresh interval.
 fn is_due(rollup: &Table) -> bool {
     due_at_ms(rollup).is_some_and(|due| chrono::Utc::now().timestamp_millis() >= due)
+}
+
+/// When the last refresh of `rollup` committed (ms since the epoch), or 0. Later snapshots that say the same about what it
+/// reflects only merged its files. If the refresh's own has expired, it is the oldest of those.
+fn refreshed_at(rollup: &Table) -> i64 {
+    let says =
+        |snapshot: &SnapshotRef| Reflects::KEYS.map(|key| snapshot.summary().additional_properties.get(key).cloned());
+    let now = rollup.current_snapshot().map(says);
+    let same = history(rollup).take_while(|snapshot| Some(says(snapshot)) == now);
+    same.last().map_or(0, |snapshot| snapshot.timestamp_ms())
 }
 
 /// When `rollup` is due for a refresh (ms since the epoch), if maintenance after appends refreshes it. At once if the
@@ -783,8 +798,7 @@ fn is_due(rollup: &Table) -> bool {
 fn due_at_ms(rollup: &Table) -> Option<i64> {
     let interval = i64::try_from(rollup.contract().rollup_refresh_interval?.as_millis()).unwrap_or(i64::MAX);
     let interval = if is_unfinished(rollup) { 0 } else { interval };
-    let last = rollup.current_snapshot().map_or(0, |s| s.timestamp_ms());
-    Some(last.saturating_add(interval))
+    Some(refreshed_at(rollup).saturating_add(interval))
 }
 
 /// Brings rollup `name` up to date with its raw table (`raw`, if the caller has it, and has looked for what an earlier
@@ -1141,7 +1155,7 @@ impl Pace {
 /// If it will have rows of a later version than the one it reflects (`later`), it has to say so for good: a program that commits without
 /// the note about them loses that. If it goes on with the first computation in place of the statement that began it, it
 /// says that, too: others needn't wait for that one any more. So it does if the rollup will reflect nothing (`next`) after a
-/// rollback, or a statement that ended long ago would seem to be at it. `tried` is whether it writes down [`tried_now`].
+/// rollback, or a statement that ended long ago would seem to be at it. `tried` is whether it writes down [`order::tried_now`].
 async fn with_source(
     rollup: &Table,
     raw: &Table,
@@ -1164,25 +1178,13 @@ async fn with_source(
             .into_iter()
             .chain(of_table)
             .chain(in_parts)
-            .chain(tried.then(|| tried_now(rollup)).into_iter().flatten())
+            .chain(tried.then(|| order::tried_now(rollup)).into_iter().flatten())
             .collect::<Vec<_>>()
     };
     if changes(rollup).is_empty() && ended(rollup).is_empty() {
         return Ok(rollup.clone());
     }
     update_properties(rollup, |rollup| Ok((changes(rollup), ended(rollup)))).await
-}
-
-/// The properties of `rollup` that say that a refresh of it begins now, or failed, and how many did in a row. Any buckets
-/// that come later make them void.
-fn tried_now(rollup: &Table) -> Vec<(String, String)> {
-    let (at, tries) = order::tried(rollup);
-    let refreshed = rollup.current_snapshot().map_or(0, |s| s.timestamp_ms());
-    let tries = if at > refreshed { tries.saturating_add(1) } else { 1 };
-    vec![
-        (property::ROLLUP_TRIED_AT.into(), chrono::Utc::now().timestamp_millis().to_string()),
-        (property::ROLLUP_TRIES.into(), tries.to_string()),
-    ]
 }
 
 /// The property of a rollup that has rows of `raw`, which can be dropped and created again under its name.
