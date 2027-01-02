@@ -10,7 +10,7 @@ The library is in the repository and not on crates.io yet:
 cargo add timelake-ingest --git https://github.com/polythings/timelake --no-default-features --features http,kinesis
 ```
 
-It takes batches from the program it runs in, by [HTTP](#http), from an [Amazon Kinesis data stream](/docs/ingestion/kinesis), and, with the feature `mqtt`, from an [MQTT broker](/docs/ingestion/mqtt). It can also run [as a service](#as-a-service) of its own. An input that reads from Kafka is [planned](/spec/0036-ingest-and-rules).
+It takes batches from the program it runs in, by [HTTP](#http), from an [Amazon Kinesis data stream](/docs/ingestion/kinesis), and, with the features `mqtt` and `kafka`, from an [MQTT broker](/docs/ingestion/mqtt) or a [Kafka cluster](/docs/ingestion/kafka). It can also run [as a service](#as-a-service) of its own.
 
 ## A pipeline
 
@@ -247,7 +247,7 @@ This differs from InfluxDB:
 
 ## As a service
 
-The program `timelake-ingest` runs one pipeline with its inputs, HTTP, [Kinesis](/docs/ingestion/kinesis), and [MQTT](/docs/ingestion/mqtt):
+The program `timelake-ingest` runs one pipeline. Its inputs read from HTTP, [Kinesis](/docs/ingestion/kinesis), and [MQTT](/docs/ingestion/mqtt), and with the feature `kafka` also from [Kafka](/docs/ingestion/kafka):
 
 ```bash
 cargo install --git https://github.com/polythings/timelake timelake-ingest
@@ -295,7 +295,7 @@ Another program can change the table while the pipeline runs. The pipeline sees 
 A batch that was read before may not fit the new schema, because it has a value for a column that was dropped or renamed, or for one that got another type. A new column, or a wider type such as `long` instead of `int`, is no reason. None of the rows of such a batch are stored, and the other batches of the same commit are. It has to be read again, so that its records are judged by the new schema:
 
 - **[A Kinesis input](/docs/ingestion/kinesis)** still has the records, and does that by itself.
-- **[An MQTT input](/docs/ingestion/mqtt)** keeps the messages until they are stored, and does that by itself too.
+- **An input for [MQTT](/docs/ingestion/mqtt) or [Kafka](/docs/ingestion/kafka)** keeps the messages until they are stored, and does that by itself too. With `ack: received` there is one exception: if that happens in the last commit of a stop, they are lost, and the log has an error with their number.
 - **A client of the [HTTP input](#http)** gets the answer 503, and sends the batch again.
 - **In a library**, `Receipt::committed` returns `WaitError::SchemaChanged`. Push the batch again, with the same id if it has one. The pipeline goes on, but has no copy of the batch, only the rows that it made of it.
 

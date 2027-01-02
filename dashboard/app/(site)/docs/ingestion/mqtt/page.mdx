@@ -69,7 +69,7 @@ A message without records, a message of a topic that isn’t in the configuratio
 The broker sends a message again if it wasn’t acknowledged when the connection ended:
 
 - **With `ack: committed`**, a crash loses nothing that was published with QoS 1 or 2. Messages that were committed just before, and whose acknowledgement didn’t arrive, are written again. They have no id that could tell, so only a table with `dedup` on returns them once ([Where the guarantee ends](/docs/ingestion#where-the-guarantee-ends)). Messages are acknowledged in the order in which they came, so a correction that came after a repeated reading is repeated too, and still counts.
-- **With `ack: received`**, a crash loses what isn’t committed yet, up to `buffer.max_age`.
+- **With `ack: received`**, a crash loses what isn’t committed yet, up to `buffer.max_age`. A stop loses nothing, with one exception: if another program changes the table’s columns while the pipeline commits for the last time, messages that don’t fit any more can’t be read again. The log has an error then, with their number.
 - **When another program changes the table’s columns**, messages that don’t fit any more are read again by the new schema ([When the table changes](/docs/ingestion#when-the-table-changes)). The input keeps them until they are stored, also with `ack: received`.
 - **Messages that were published with QoS 0** are sent once and never acknowledged, whatever `ack` says. Those that are on their way when a connection ends are lost, and so is what the pipeline has of them when it crashes. While the input isn’t connected, brokers keep none of them, or only if they are told to. Publish with QoS 1 what must arrive.
 
@@ -98,6 +98,16 @@ A connection that fails is tried again until it works, with waits from 0.2 to 30
 
 A broker sends a number of messages and then waits for acknowledgements: 20 in Mosquitto. The input has to commit before the broker goes on, so it reads at most that many messages per commit. When `in_flight` messages wait and no more arrive, it commits at once instead of after `buffer.max_age`.
 
-For more than a few messages per second, raise the broker’s limit (`max_inflight_messages` in Mosquitto) and `in_flight` with it, or use `ack: received`. As a rule, both should be the number of messages that arrive within `buffer.max_age`. Also raise the number of messages that the broker keeps for a client (`max_queued_messages`), at least to what comes while the input is away or a commit is tried again.
+So a broker with its default limit makes many small commits. Measured with Mosquitto and a table on S3 in the same region, while a publisher sent as fast as it could:
+
+| Messages in flight | Messages per second | Commits per second | Messages per commit |
+|---|---|---|---|
+| 20 (the default) | 86 | 4.3 | 20 |
+| 200 | 862 | 4.3 | 200 |
+| 2,000 | 8,654 | 4.3 | 2,000 |
+
+Each commit writes a file and is paid for in requests. The pipeline merges the small files afterwards: of 100 commits with 20 messages each, 2 files were left.
+
+For more than a few messages per second, raise the broker’s limit (`max_inflight_messages` in Mosquitto) and `in_flight` with it. **A good value for both is the number of messages that arrive within `buffer.max_age`:** 5,000 for 500 messages per second and the default of 10 seconds. Then there is one commit per `buffer.max_age`. With `ack: received` the limit doesn’t matter, but a crash can lose messages. Also raise the number of messages that the broker keeps for a client (`max_queued_messages`), at least to what comes while the input is away or a commit is tried again.
 
 **Several instances** need a `client_id` each. With `$share/<group>/plants/{site}/{device}/telemetry` they share the messages of a topic, if the broker has shared subscriptions. The messages of one device can go to different instances then, so their order isn’t kept.
