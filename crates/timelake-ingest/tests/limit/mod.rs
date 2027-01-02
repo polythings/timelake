@@ -7,9 +7,9 @@ use std::{process, thread};
 
 const LIMIT: Duration = Duration::from_secs(60);
 
-/// Holds the limit off while it isn't dropped.
+/// Ends the limit when it is dropped, unless the test has failed.
 pub(crate) struct Limit {
-    _done: Sender<()>,
+    done: Option<Sender<()>>,
 }
 
 /// Ends the program with this test's name if the test isn't done in a minute. Another thread watches, since a call
@@ -24,5 +24,15 @@ pub(crate) fn limit() -> Limit {
             process::exit(101);
         }
     });
-    Limit { _done: done }
+    Limit { done: Some(done) }
+}
+
+impl Drop for Limit {
+    fn drop(&mut self) {
+        // The runtime of a test that has failed can still hang when it ends. What the test printed is only shown with
+        // `--nocapture` then.
+        if thread::panicking() {
+            std::mem::forget(self.done.take());
+        }
+    }
 }

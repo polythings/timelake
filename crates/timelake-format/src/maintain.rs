@@ -23,7 +23,9 @@ use crate::append::PartitionFiles;
 use crate::batch_ids::{Committed, IdFiles, Leaving, Limits, Lost, NextRecord, Sources};
 use crate::bounds::{self, Bound};
 use crate::changed_rows::{ChangedRows, OldRows, changed_times};
-use crate::commit::{Attempts, Change, MAX_ATTEMPTS, Published, commit, find, publish, reload, still_there};
+use crate::commit::{
+    Attempts, Change, MAX_ATTEMPTS, OUTDATED_RETENTION, Published, commit, find, publish, reload, still_there,
+};
 use crate::error::{WriteError, WriteResult};
 use crate::footer;
 use crate::iceberg::{
@@ -125,6 +127,7 @@ async fn retention<H: Host>(
     }
     // By the newest version's retention: `table` may be from before a longer one was set.
     let (mut newest, mut plans) = (reload(host, &table).await?, 1);
+    let mut attempts = Attempts::new(host, &newest);
     if let Err(e) = looked
         && newest.version == table.version
     {
@@ -150,9 +153,16 @@ async fn retention<H: Host>(
                 report.rollup_rows_skipped += rows_rollups_lack(host, &table, change.removed()).await;
                 return Ok(table);
             }
-            Err(e) => newest = after_lost_race(host, &newest, Some(change.removed()), plans, e).await?,
+            // Others committed first, with rows that are as old. That is an attempt like any other, which the time
+            // limits and not the number of plans, or writers that send old rows all the time could end every run.
+            Err(WriteError::Conflict(why)) if why == OUTDATED_RETENTION => {
+                newest = attempts.lost(host, &newest).await?;
+            }
+            Err(e) => {
+                newest = after_lost_race(host, &newest, Some(change.removed()), plans, e).await?;
+                plans += 1;
+            }
         }
-        plans += 1;
     }
 }
 
@@ -373,7 +383,7 @@ async fn merge_groups<H: Host>(
 }
 
 /// The time column's field id in the table's schema.
-fn time_field_id(table: &TableState) -> Option<i32> {
+pub(crate) fn time_field_id(table: &TableState) -> Option<i32> {
     let time = table.contract.time_column.as_ref()?;
     let field = table.schema.field_with_name(time).ok()?;
     field.metadata().get(crate::metadata::FIELD_ID_KEY)?.parse().ok()
@@ -441,7 +451,7 @@ fn time_bounds(file: &DataFile, time_id: Option<i32>) -> (Option<i64>, Option<i6
 
 /// A live file as planning sees it, before anything looked at its columns and its order; `time_id` is the time column's
 /// field id.
-fn plan_file(e: &Entry, time_id: Option<i32>) -> PlanFile<'_> {
+pub(crate) fn plan_file(e: &Entry, time_id: Option<i32>) -> PlanFile<'_> {
     let (oldest_time, newest_time) = time_bounds(&e.file, time_id);
     PlanFile {
         path: &e.file.path,

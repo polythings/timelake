@@ -75,6 +75,11 @@ jobs:
           cargo clippy -p timelake-ingest --features mqtt --all-targets -- -D warnings
           cargo test -p timelake-ingest --features mqtt --config "$OPTIMIZE_DEPENDENCIES" --lib of_a_broker
           cargo test -p timelake-ingest --features mqtt --config "$OPTIMIZE_DEPENDENCIES" --test mqtt
+      - name: The Kafka input, which isn't in the default features
+        run: |
+          cargo clippy -p timelake-ingest --features kafka --all-targets -- -D warnings
+          cargo test -p timelake-ingest --features kafka --config "$OPTIMIZE_DEPENDENCIES" --lib kafka
+          cargo test -p timelake-ingest --features kafka --config "$OPTIMIZE_DEPENDENCIES" --test kafka
       - name: Commits on an S3-compatible server
         env:
           AWS_ACCESS_KEY_ID: testkey

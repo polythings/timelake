@@ -148,7 +148,7 @@ async fn without_device(store: &Arc<FaultyStore>, device: f64) {
     let is_old = |f: &&LiveEntry| file_partition(&f.data_file) == Some(day_number(12));
     let removed: Vec<_> = t.files().await.unwrap().iter().filter(is_old).cloned().collect();
     for f in &removed {
-        let of = t.clone().without_check().with_files(Arc::new(vec![f.clone()]));
+        let of = t.clone().without_check().with_only(Arc::new(vec![f.clone()]));
         for rows in crate::query::all_rows(&of).await.unwrap() {
             let devices = rows.column_by_name("device").unwrap().as_primitive::<Float64Type>();
             let stays = devices.values().iter().map(|d| Some(d.to_bits() != device.to_bits())).collect();
@@ -212,7 +212,7 @@ async fn write_again(store: &Arc<FaultyStore>, reversed: bool) {
         removed.reverse();
     }
     for f in &removed {
-        let of = t.clone().without_check().with_files(Arc::new(vec![f.clone()]));
+        let of = t.clone().without_check().with_only(Arc::new(vec![f.clone()]));
         let rows = crate::query::all_rows(&of).await.unwrap();
         added.extend(t.write_files(&rows, &uploads).await.unwrap().0);
     }

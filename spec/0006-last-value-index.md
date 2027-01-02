@@ -3,7 +3,7 @@ number: 6
 title: Last-value index
 area: Tables and storage
 status: in-progress
-updated: 2026-12-26
+updated: 2027-01-02
 versions: [0.1.0, 0.5.0, unreleased]
 related: [4, 7, 12, 19, 21]
 issues: [19, 57, 119, 120, 288, 290, 361, 366, 481, 555, 618]
@@ -11,9 +11,9 @@ issues: [19, 57, 119, 120, 288, 290, 361, 366, 481, 555, 618]
 
 # 6. Last-value index
 
-**In progress** · updated 2026-12-26 · versions 0.1.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Millions of series](milestones/millions-of-series.md)
+**In progress** · updated 2027-01-02 · versions 0.1.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Millions of series](milestones/millions-of-series.md)
 · related: [spec 4](0004-table-contract.md), [spec 7](0007-table-head.md), [spec 12](0012-late-data-and-dedup.md), [spec 19](0019-compaction.md), [spec 21](0021-reader.md)
-· decision records: [The last-value index is one Parquet file, written anew by every append](decisions/0003-last-value-index-per-append.md), [The newest row of some series comes from the last-value index](decisions/0063-newest-row-from-the-index.md)
+· decision records: [The last-value index is one Parquet file, written anew by every append](decisions/0003-last-value-index-per-append.md), [The newest row of some series comes from the last-value index](decisions/0063-newest-row-from-the-index.md), [Whether anything has arrived is answered from the last-value index](decisions/0087-what-needs-no-older-rows.md)
 
 ## Summary
 
@@ -100,9 +100,25 @@ hundreds of thousands of series; making its cost per commit independent of the s
   than once, the window stays above it, to pick one. Before, any filter in the subquery led to a scan that grows with the
   table: for 100 of 1,000 series in 17 million rows, 100 ms instead of 1.8
   ([measured](../bench/results/PERFORMANCE.md#the-newest-row-of-some-series-from-the-index-2026-12-26-618)).
-  Aggregates with the same meaning (`last_value`, `last`, or `max(time)` per series, `DISTINCT ON`) still scan. They read
-  the data files so far, and must not lose the series that an older Timelake left out of an index, so they wait for the mark that says that it is complete (#57,
-  #290). An upper bound for the time needs older rows (#72).
+  Aggregates of other columns with the same meaning (`last_value` or `last` per series, `DISTINCT ON`) still scan. An
+  upper bound for the time needs older rows (#72).
+- **Whether anything has arrived, and for which series** (#57). Some results stay the same if older rows of a series are
+  left out: which series there are, how many, `max(time)` of all or for groups of series, whether there is any row
+  (`LIMIT 1`), and the side of a semi, anti, or mark join in which it only looks for a row (`EXISTS`, `IN`, `NOT IN`).
+  These queries read the index too, with the same conditions as above
+  ([decision 87](decisions/0087-what-needs-no-older-rows.md)).
+  - **Only an index that has every series counts.** Before, these queries read the data files, and they must not lose the
+    series that Timelake 0.7.0 or older left out (#281, #366). `timelake.by-field-id-after` in the snapshot's summary says
+    since which commit no such version has done more than append. If it is 0, the index has always been right. Otherwise
+    these queries scan.
+  - **No commit may leave a gap either.** If others have appended rows that are as old as those a retention drops, it is planned
+    again, or the index would lack a series that has no others. A load gives the index its newest row of each series, also if the
+    table has a newer one: a rollback or a retention can take that away before the load is published.
+  - **An upper bound for the time** may be there. When the scan is planned, the index shows whether that leaves out the
+    newest row of a series that meets the other conditions. If it does, that series can have an older row in time, and the
+    scan reads the data files.
+  - **The setting `last-value-index-queries`** (table and session, on by default) turns this off, and the rewrites
+    above.
 - **Scale** (measured 2026-10-18, [the milestone "Millions of series"](milestones/millions-of-series.md)): 1.8 MB and
   0.15 s of a 4.5 s commit at 400k series, 3.4 s at 10M in memory. After the merge, what remains (~80 ms at 1M series)
   is encoding the whole index, about 1.5 s a commit at 10M series. Options: index deltas per commit, merged by readers
@@ -143,3 +159,7 @@ hundreds of thousands of series; making its cost per commit independent of the s
 - 2026-12-25: appends and queries go on without an index that another program deleted (#555), and `maintain` builds one
   that is missing (#481).
 - 2026-12-26: queries for the newest rows of some series, or of those with rows since some time, read it too (#618).
+- 2027-01-02: so do queries for the newest time, the series, their number, and whether there is any row; setting
+  `last-value-index-queries` (#57, decision 87).
+- 2027-01-02: a retention is planned again if others have appended rows as old as those it drops, and a published load adds
+  its newest rows even if the table has newer ones (decision 87). Before, a series could be missing until its next row.

@@ -47,6 +47,22 @@ ROLLUP, ROLLUP_FILES = "iot.r_daily", "lake/iot/r_daily/"
 START = 1_767_225_600
 """2026-01-01 00:00 UTC: the processes count the times of their rows from here, in seconds."""
 DAY = 24 * 3600
+TODAY = int(time.time()) // DAY * DAY - START
+INDEX_STEPS: tuple[tuple[str, tuple[str | int, ...]], ...] = (
+    ("append", ("late", TODAY - 69 * DAY)),
+    ("append", ("since", TODAY - 2 * DAY)),
+    ("load", (TABLE, "since", TODAY - 75 * DAY)),
+    ("load", (TABLE, "taken", TODAY - 5 * DAY)),
+    ("load", (TABLE, "taken", TODAY - DAY)),
+    ("retain", (TABLE,)),
+    ("compact", (TABLE,)),
+    ("index", (TABLE,)),
+    ("recompute", (ROLLUP,)),
+    ("retain", (ROLLUP,)),
+)
+"""What changes the rows or the last-value index, with the arguments of ``orders_process.py``."""
+INDEX_STEPS_JS = ("append", "retain", "compact")
+"""Those that the JavaScript writer has."""
 ROOT = f"s3://{BUCKET}/lake"
 FILES = "lake/iot/r/"
 MUTABLE = ("version-hint.text", "timelake-head", "timelake-tables.json")
@@ -95,6 +111,7 @@ SCENARIOS = {
     "numbered": "a batch with a number is sent again under another id, after many commits by others",
     "takeback": "a writer deletes the version it wrote after the drop, and goes on when others have written more",
     "retention": "a process that drops old partitions is held, while others append a reading of a new series as old",
+    "index": "a process that changes the last-value index or the rows is held at its commit, while others do the same",
     "restart": "a rollup is refreshed after a rollback of its table, beside a refresh that began before the rollback",
     "staged": "another engine that creates a table with its first rows is held, while others create, use, and drop it",
     "purger": "the process that drops the table is held, while another engine creates one with its first rows",
@@ -105,6 +122,7 @@ LEAST = {
     "creator": 20,
     "compactor": 20,
     "numbered": 6,
+    "index": 4,
     "cold": 4,
     "unclear": 4,
     "below": 4,
@@ -269,9 +287,7 @@ class Bug:
         )
 
 
-BUGS: tuple[Bug, ...] = (
-    Bug("the index loses a series that others append", 290, "retention", "PUT v.*", frozenset({INDEX})),
-)
+BUGS: tuple[Bug, ...] = ()
 """Take an entry out when its bug is fixed: the test of the quick set fails until then."""
 
 
@@ -1467,6 +1483,58 @@ class Orders:
             result.compare(self.rows(), want, "after another one")
             self.compare_index(result, TABLE, "after another one")
             yield result
+
+    def index(self) -> Iterator[Result]:
+        """Two processes change what the last-value index is about. Afterwards it has the newest row of each series.
+
+        A series can be missing if its only row is past the retention, or if its newest row goes and an older one stays
+        or comes back. One can be left without rows, too.
+        """
+        states, snapshot = self.before_index()
+        for (held, args), (other, others) in product(INDEX_STEPS, (*INDEX_STEPS, ("rollback", (snapshot,)))):
+            if self.js and held not in INDEX_STEPS_JS:
+                continue
+            steps = [" ".join(map(str, step)) for step in ((other, *others), (held, *args))]
+            result = Result("index", " while ".join(steps))
+            self.end_writer()
+            self.bucket.restore(states["index" in (held, other)])
+            process, folder = self.writer(), ROLLUP_FILES if ROLLUP in args else FILES
+            for appends in [p for p, step in ((process, held), (self.holder, other)) if step in ("append", "rollback")]:
+                appends.do("open", TABLE)
+            self.gate.reset(lambda r, folder=folder: at_version(r) if r.key.startswith(folder) else Fate.SERVE)
+            process.send(held, *args)
+            self.require(self.gate.reached.wait(PATIENCE), f"no version to hold: {held}")
+            result.request = str(self.gate.met)
+            result.expect(self.holder.call(other, *others), BLOCKED, other)
+            self.direct.gate.settle()
+            self.gate.open()
+            result.expect(process.answer(), STUCK, held)
+            self.gate.settle()
+            for table in (TABLE, ROLLUP):
+                self.compare_index(result, table, f"{table} after both")
+                result.expect(self.late.call("retain", table), BLOCKED, "another retention")
+                self.compare_index(result, table, f"{table} after another retention")
+            yield result
+
+    def before_index(self) -> tuple[dict[bool, dict[str, bytes]], int]:
+        """A table and a rollup with rows past their retention: what is in the bucket, and that without an index (true).
+
+        And a snapshot without the newest rows of the series ``taken``.
+        """
+        self.empty()
+        life = {"timelake.auto-maintain": "false", "timelake.head-format": "none"}
+        self.holder.do("create", TABLE, dedup=True, **life)
+        for name, day in (("old", -70), ("new", 0), ("both", -70), ("both", 0), ("taken", -4)):
+            self.holder.do("append", name, TODAY + day * DAY)
+        snapshot = self.snapshot()
+        self.holder.do("append", "taken", TODAY - DAY)
+        self.holder.do("rollup", TABLE, ROLLUP)
+        for table in (TABLE, ROLLUP):
+            self.holder.do("configure", table, **{"timelake.retention": "7d"})
+        self.holder.do("append", "since", TODAY - 69 * DAY)
+        self.direct.gate.settle()
+        objects = self.objects()
+        return {False: objects, True: {key: o for key, o in objects.items() if "/lvi-" not in key}}, snapshot
 
     def restart(self) -> Iterator[Result]:
         """A process refreshes a rollup whose table was rolled back: it removes all buckets and computes them again.

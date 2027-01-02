@@ -1,0 +1,90 @@
+{"table": "c", "query": "any", "cores": 2, "build": "before", "cold": 64.3, "warm": 2.4, "rows": 1, "colds": [58, 65, 74, 64, 60], "misses": 1}
+{"table": "c", "query": "any", "cores": 2, "build": "after", "cold": 42.1, "warm": 0.98, "rows": 1, "colds": [90, 41, 46, 39, 42], "misses": 0}
+{"table": "c", "query": "any", "cores": 2, "build": "off", "cold": 69.0, "warm": 2.36, "rows": 1, "colds": [77, 70, 67, 68, 69], "misses": 1}
+{"table": "c", "query": "any of 20", "cores": 2, "build": "before", "cold": 69.8, "warm": 8.13, "rows": 1, "colds": [69, 70, 74, 108, 67], "misses": 1}
+{"table": "c", "query": "any of 20", "cores": 2, "build": "after", "cold": 42.6, "warm": 0.99, "rows": 1, "colds": [35, 37, 43, 44, 43], "misses": 0}
+{"table": "c", "query": "any of 20", "cores": 2, "build": "off", "cold": 70.6, "warm": 7.18, "rows": 1, "colds": [72, 71, 67, 80, 70], "misses": 1}
+{"table": "c", "query": "any of 20 stopped", "cores": 2, "build": "before", "cold": 42.8, "warm": 1.42, "rows": 0, "colds": [42, 45, 42, 43, 46], "misses": 0}
+{"table": "c", "query": "any of 20 stopped", "cores": 2, "build": "after", "cold": 44.5, "warm": 1.04, "rows": 0, "colds": [47, 42, 46, 45, 39], "misses": 0}
+{"table": "c", "query": "any of 20 stopped", "cores": 2, "build": "off", "cold": 45.1, "warm": 1.47, "rows": 0, "colds": [50, 45, 47, 40, 43], "misses": 0}
+{"table": "c", "query": "exists", "cores": 2, "build": "before", "cold": 83.2, "warm": 3.72, "rows": 1, "colds": [83, 80, 88, 109, 82], "misses": 10}
+{"table": "c", "query": "exists", "cores": 2, "build": "after", "cold": 39.9, "warm": 1.84, "rows": 1, "colds": [45, 44, 40, 38, 39], "misses": 0}
+{"table": "c", "query": "exists", "cores": 2, "build": "off", "cold": 78.3, "warm": 3.78, "rows": 1, "colds": [76, 76, 94, 78, 82], "misses": 10}
+{"table": "c", "query": "newest time", "cores": 2, "build": "before", "cold": 145.8, "warm": 10.09, "rows": 1, "colds": [173, 133, 146, 150, 141], "misses": 41}
+{"table": "c", "query": "newest time", "cores": 2, "build": "after", "cold": 39.8, "warm": 1.1, "rows": 1, "colds": [40, 42, 36, 37, 40], "misses": 0}
+{"table": "c", "query": "newest time", "cores": 2, "build": "off", "cold": 129.5, "warm": 10.54, "rows": 1, "colds": [128, 146, 129, 127, 174], "misses": 49}
+{"table": "c", "query": "newest time, recent", "cores": 2, "build": "before", "cold": 88.4, "warm": 3.24, "rows": 1, "colds": [86, 105, 89, 88, 86], "misses": 10}
+{"table": "c", "query": "newest time, recent", "cores": 2, "build": "after", "cold": 41.1, "warm": 1.43, "rows": 1, "colds": [41, 41, 39, 42, 45], "misses": 0}
+{"table": "c", "query": "newest time, recent", "cores": 2, "build": "off", "cold": 87.5, "warm": 3.68, "rows": 1, "colds": [84, 95, 88, 90, 84], "misses": 10}
+{"table": "c", "query": "newest time of 1", "cores": 2, "build": "before", "cold": 177.4, "warm": 41.23, "rows": 1, "colds": [174, 181, 177, 185, 164], "misses": 123}
+{"table": "c", "query": "newest time of 1", "cores": 2, "build": "after", "cold": 40.2, "warm": 1.47, "rows": 1, "colds": [40, 46, 40, 39, 42], "misses": 0}
+{"table": "c", "query": "newest time of 1", "cores": 2, "build": "off", "cold": 173.5, "warm": 41.53, "rows": 1, "colds": [174, 184, 172, 175, 171], "misses": 123}
+{"table": "c", "query": "how many", "cores": 2, "build": "before", "cold": 106.3, "warm": 11.58, "rows": 1, "colds": [110, 106, 110, 91, 103], "misses": 10}
+{"table": "c", "query": "how many", "cores": 2, "build": "after", "cold": 47.5, "warm": 4.29, "rows": 1, "colds": [41, 51, 41, 48, 68], "misses": 0}
+{"table": "c", "query": "how many", "cores": 2, "build": "off", "cold": 97.0, "warm": 11.22, "rows": 1, "colds": [104, 97, 110, 90, 86], "misses": 10}
+{"table": "c", "query": "which", "cores": 2, "build": "before", "cold": 88.7, "warm": 12.29, "rows": 9900, "colds": [86, 95, 89, 89, 98], "misses": 10}
+{"table": "c", "query": "which", "cores": 2, "build": "after", "cold": 45.6, "warm": 5.49, "rows": 9900, "colds": [46, 45, 47, 42, 53], "misses": 0}
+{"table": "c", "query": "which", "cores": 2, "build": "off", "cold": 90.5, "warm": 12.25, "rows": 9900, "colds": [92, 89, 118, 85, 90], "misses": 10}
+{"table": "c", "query": "newest of each", "cores": 2, "build": "before", "cold": 770.4, "warm": 608.14, "rows": 10000, "colds": [789, 767, 770, 773, 768], "misses": 187}
+{"table": "c", "query": "newest of each", "cores": 2, "build": "after", "cold": 44.5, "warm": 5.55, "rows": 10000, "colds": [46, 45, 51, 39, 44], "misses": 0}
+{"table": "c", "query": "newest of each", "cores": 2, "build": "off", "cold": 763.6, "warm": 603.69, "rows": 10000, "colds": [755, 777, 752, 764, 764], "misses": 187}
+{"table": "c", "query": "how many, between", "cores": 2, "build": "before", "cold": 112.0, "warm": 11.97, "rows": 1, "colds": [133, 112, 129, 90, 88], "misses": 10}
+{"table": "c", "query": "how many, between", "cores": 2, "build": "after", "cold": 45.3, "warm": 4.42, "rows": 1, "colds": [45, 52, 45, 49, 43], "misses": 0}
+{"table": "c", "query": "how many, between", "cores": 2, "build": "off", "cold": 91.1, "warm": 12.08, "rows": 1, "colds": [86, 91, 87, 119, 98], "misses": 10}
+{"table": "c", "query": "any, between", "cores": 2, "build": "before", "cold": 63.3, "warm": 2.76, "rows": 1, "colds": [74, 63, 65, 61, 63], "misses": 1}
+{"table": "c", "query": "any, between", "cores": 2, "build": "after", "cold": 40.8, "warm": 1.13, "rows": 1, "colds": [43, 41, 37, 42, 41], "misses": 0}
+{"table": "c", "query": "any, between", "cores": 2, "build": "off", "cold": 64.6, "warm": 2.76, "rows": 1, "colds": [63, 65, 66, 61, 106], "misses": 1}
+{"table": "c", "query": "any, by value", "cores": 2, "build": "before", "cold": 64.2, "warm": 3.24, "rows": 1, "colds": [58, 64, 69, 65, 62], "misses": 1}
+{"table": "c", "query": "any, by value", "cores": 2, "build": "after", "cold": 64.6, "warm": 3.19, "rows": 1, "colds": [59, 65, 63, 66, 66], "misses": 1}
+{"table": "c", "query": "any, by value", "cores": 2, "build": "off", "cold": 67.0, "warm": 3.56, "rows": 1, "colds": [122, 56, 67, 56, 74], "misses": 1}
+{"table": "c", "query": "any, no such value", "cores": 2, "build": "before", "cold": 40.2, "warm": 0.85, "rows": 0, "colds": [50, 39, 40, 40, 41], "misses": 0}
+{"table": "c", "query": "any, no such value", "cores": 2, "build": "after", "cold": 42.4, "warm": 0.85, "rows": 0, "colds": [39, 42, 40, 42, 47], "misses": 0}
+{"table": "c", "query": "any, no such value", "cores": 2, "build": "off", "cold": 37.1, "warm": 0.88, "rows": 0, "colds": [37, 33, 39, 42, 36], "misses": 0}
+{"table": "c", "query": "how many rows", "cores": 2, "build": "before", "cold": 80.0, "warm": 3.51, "rows": 1, "colds": [89, 79, 75, 80, 82], "misses": 10}
+{"table": "c", "query": "how many rows", "cores": 2, "build": "after", "cold": 82.7, "warm": 3.19, "rows": 1, "colds": [81, 70, 83, 83, 84], "misses": 10}
+{"table": "c", "query": "how many rows", "cores": 2, "build": "off", "cold": 80.1, "warm": 3.48, "rows": 1, "colds": [80, 79, 85, 78, 84], "misses": 10}
+{"table": "l", "query": "any", "cores": 2, "build": "before", "cold": 112.8, "warm": 19.39, "rows": 1, "colds": [84, 120, 123, 113, 86], "misses": 11}
+{"table": "l", "query": "any", "cores": 2, "build": "after", "cold": 41.5, "warm": 1.05, "rows": 1, "colds": [42, 39, 39, 42, 42], "misses": 0}
+{"table": "l", "query": "any", "cores": 2, "build": "off", "cold": 117.4, "warm": 18.35, "rows": 1, "colds": [108, 124, 111, 120, 117], "misses": 11}
+{"table": "l", "query": "any of 20", "cores": 2, "build": "before", "cold": 102.2, "warm": 24.31, "rows": 1, "colds": [98, 115, 102, 143, 95], "misses": 11}
+{"table": "l", "query": "any of 20", "cores": 2, "build": "after", "cold": 44.0, "warm": 0.96, "rows": 1, "colds": [45, 41, 44, 45, 33], "misses": 0}
+{"table": "l", "query": "any of 20", "cores": 2, "build": "off", "cold": 104.3, "warm": 24.19, "rows": 1, "colds": [119, 91, 183, 104, 86], "misses": 11}
+{"table": "l", "query": "any of 20 stopped", "cores": 2, "build": "before", "cold": 42.5, "warm": 1.35, "rows": 0, "colds": [39, 44, 43, 43, 34], "misses": 0}
+{"table": "l", "query": "any of 20 stopped", "cores": 2, "build": "after", "cold": 43.1, "warm": 1.01, "rows": 0, "colds": [43, 46, 43, 39, 43], "misses": 0}
+{"table": "l", "query": "any of 20 stopped", "cores": 2, "build": "off", "cold": 43.1, "warm": 1.31, "rows": 0, "colds": [38, 40, 43, 45, 79], "misses": 0}
+{"table": "l", "query": "exists", "cores": 2, "build": "before", "cold": 102.5, "warm": 24.16, "rows": 1, "colds": [94, 103, 101, 102, 105], "misses": 11}
+{"table": "l", "query": "exists", "cores": 2, "build": "after", "cold": 45.3, "warm": 1.79, "rows": 1, "colds": [46, 42, 45, 45, 46], "misses": 0}
+{"table": "l", "query": "exists", "cores": 2, "build": "off", "cold": 106.3, "warm": 24.11, "rows": 1, "colds": [114, 103, 109, 106, 101], "misses": 11}
+{"table": "l", "query": "newest time", "cores": 2, "build": "before", "cold": 636.8, "warm": 397.31, "rows": 1, "colds": [630, 637, 625, 644, 653], "misses": 166}
+{"table": "l", "query": "newest time", "cores": 2, "build": "after", "cold": 43.4, "warm": 1.28, "rows": 1, "colds": [43, 40, 43, 43, 47], "misses": 0}
+{"table": "l", "query": "newest time", "cores": 2, "build": "off", "cold": 624.9, "warm": 389.11, "rows": 1, "colds": [691, 625, 623, 667, 624], "misses": 166}
+{"table": "l", "query": "newest time, recent", "cores": 2, "build": "before", "cold": 103.3, "warm": 25.34, "rows": 1, "colds": [96, 126, 129, 97, 103], "misses": 11}
+{"table": "l", "query": "newest time, recent", "cores": 2, "build": "after", "cold": 44.2, "warm": 1.74, "rows": 1, "colds": [47, 42, 42, 45, 44], "misses": 0}
+{"table": "l", "query": "newest time, recent", "cores": 2, "build": "off", "cold": 102.6, "warm": 25.55, "rows": 1, "colds": [103, 98, 95, 115, 120], "misses": 11}
+{"table": "l", "query": "newest time of 1", "cores": 2, "build": "before", "cold": 241.0, "warm": 75.27, "rows": 1, "colds": [286, 237, 233, 241, 270], "misses": 136}
+{"table": "l", "query": "newest time of 1", "cores": 2, "build": "after", "cold": 41.7, "warm": 1.44, "rows": 1, "colds": [28, 68, 42, 43, 34], "misses": 0}
+{"table": "l", "query": "newest time of 1", "cores": 2, "build": "off", "cold": 243.0, "warm": 76.55, "rows": 1, "colds": [282, 217, 243, 246, 216], "misses": 136}
+{"table": "l", "query": "how many", "cores": 2, "build": "before", "cold": 107.0, "warm": 25.87, "rows": 1, "colds": [110, 107, 95, 104, 131], "misses": 11}
+{"table": "l", "query": "how many", "cores": 2, "build": "after", "cold": 46.9, "warm": 4.15, "rows": 1, "colds": [89, 48, 47, 45, 42], "misses": 0}
+{"table": "l", "query": "how many", "cores": 2, "build": "off", "cold": 120.5, "warm": 25.56, "rows": 1, "colds": [107, 120, 138, 139, 96], "misses": 11}
+{"table": "l", "query": "which", "cores": 2, "build": "before", "cold": 102.3, "warm": 27.31, "rows": 9900, "colds": [106, 102, 97, 125, 97], "misses": 11}
+{"table": "l", "query": "which", "cores": 2, "build": "after", "cold": 46.0, "warm": 5.56, "rows": 9900, "colds": [44, 52, 51, 46, 45], "misses": 0}
+{"table": "l", "query": "which", "cores": 2, "build": "off", "cold": 105.8, "warm": 27.38, "rows": 9900, "colds": [106, 106, 96, 103, 112], "misses": 11}
+{"table": "l", "query": "newest of each", "cores": 2, "build": "before", "cold": 2071.6, "warm": 1639.98, "rows": 10000, "colds": [2087, 2037, 2086, 2011, 2072], "misses": 200}
+{"table": "l", "query": "newest of each", "cores": 2, "build": "after", "cold": 46.8, "warm": 5.49, "rows": 10000, "colds": [49, 47, 47, 44, 36], "misses": 0}
+{"table": "l", "query": "newest of each", "cores": 2, "build": "off", "cold": 2060.4, "warm": 1645.57, "rows": 10000, "colds": [2154, 2034, 2114, 2060, 2001], "misses": 200}
+{"table": "l", "query": "how many, between", "cores": 2, "build": "before", "cold": 129.9, "warm": 27.32, "rows": 1, "colds": [99, 133, 115, 139, 130], "misses": 11}
+{"table": "l", "query": "how many, between", "cores": 2, "build": "after", "cold": 45.7, "warm": 4.24, "rows": 1, "colds": [47, 46, 49, 46, 37], "misses": 0}
+{"table": "l", "query": "how many, between", "cores": 2, "build": "off", "cold": 114.4, "warm": 27.25, "rows": 1, "colds": [119, 100, 114, 96, 142], "misses": 11}
+{"table": "l", "query": "any, between", "cores": 2, "build": "before", "cold": 92.2, "warm": 20.42, "rows": 1, "colds": [92, 139, 92, 89, 138], "misses": 11}
+{"table": "l", "query": "any, between", "cores": 2, "build": "after", "cold": 36.9, "warm": 1.1, "rows": 1, "colds": [32, 36, 41, 37, 43], "misses": 0}
+{"table": "l", "query": "any, between", "cores": 2, "build": "off", "cold": 90.5, "warm": 20.35, "rows": 1, "colds": [90, 91, 93, 108, 90], "misses": 11}
+{"table": "l", "query": "any, by value", "cores": 2, "build": "before", "cold": 99.9, "warm": 21.09, "rows": 1, "colds": [114, 89, 95, 100, 127], "misses": 11}
+{"table": "l", "query": "any, by value", "cores": 2, "build": "after", "cold": 96.2, "warm": 21.51, "rows": 1, "colds": [105, 91, 115, 96, 87], "misses": 11}
+{"table": "l", "query": "any, by value", "cores": 2, "build": "off", "cold": 93.3, "warm": 20.64, "rows": 1, "colds": [96, 93, 95, 92, 92], "misses": 11}
+{"table": "l", "query": "any, no such value", "cores": 2, "build": "before", "cold": 43.4, "warm": 0.89, "rows": 0, "colds": [33, 43, 37, 44, 44], "misses": 0}
+{"table": "l", "query": "any, no such value", "cores": 2, "build": "after", "cold": 42.5, "warm": 0.88, "rows": 0, "colds": [42, 44, 36, 44, 42], "misses": 0}
+{"table": "l", "query": "any, no such value", "cores": 2, "build": "off", "cold": 38.8, "warm": 0.86, "rows": 0, "colds": [39, 38, 45, 38, 43], "misses": 0}
+{"table": "l", "query": "how many rows", "cores": 2, "build": "before", "cold": 109.6, "warm": 23.15, "rows": 1, "colds": [110, 102, 137, 130, 87], "misses": 11}
+{"table": "l", "query": "how many rows", "cores": 2, "build": "after", "cold": 95.9, "warm": 23.01, "rows": 1, "colds": [102, 88, 96, 95, 103], "misses": 11}
+{"table": "l", "query": "how many rows", "cores": 2, "build": "off", "cold": 108.8, "warm": 23.32, "rows": 1, "colds": [140, 141, 106, 109, 105], "misses": 11}

@@ -349,6 +349,14 @@ pub struct PlanFile<'a> {
 }
 
 impl PlanFile<'_> {
+    /// Whether it has rows from before `kept_from`, which a retention plan says that no file has that stays
+    /// ([`RetentionPlan::kept_from`]): then it isn't one of the files that the plan was made for.
+    fn is_past(&self, contract: &Contract, kept_from: i64) -> bool {
+        let end = contract.chunk.zip(self.partition).and_then(|(chunk, p)| chunk.end_micros(p).ok());
+        let expired = end.is_some_and(|end| end <= kept_from) && self.newest_time.is_none_or(|t| t < kept_from);
+        expired || self.oldest_time.is_some_and(|t| t < kept_from)
+    }
+
     /// The file once its `footer` was read: `None` if its columns don't match the table's.
     #[must_use]
     pub fn with_footer(
@@ -712,6 +720,19 @@ pub fn retention_plan(
         partitions: partitions(&dropped).difference(&partitions(&kept)).count(),
         files: dropped,
     })
+}
+
+/// Whether others have added rows to the table that a retention which keeps rows from `kept_from` on, and drops the files
+/// `removed`, would leave there, since it was planned without them. `files` are those of the table now. The last-value
+/// index would lack a series that has no other rows, so the retention has to be planned again.
+pub fn retention_is_outdated<'a>(
+    contract: &Contract,
+    kept_from: i64,
+    removed: impl IntoIterator<Item = &'a str>,
+    files: impl IntoIterator<Item = PlanFile<'a>>,
+) -> bool {
+    let removed: HashSet<&str> = removed.into_iter().collect();
+    files.into_iter().any(|file| file.is_past(contract, kept_from) && !removed.contains(file.path))
 }
 
 /// A snapshot, as expiry sees it.
