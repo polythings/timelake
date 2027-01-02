@@ -1,0 +1,614 @@
+diff --git a/crates/timelake/src/query/rollup.rs b/crates/timelake/src/query/rollup.rs
+index f56133658..132298492 100644
+--- a/crates/timelake/src/query/rollup.rs
++++ b/crates/timelake/src/query/rollup.rs
+@@ -230,27 +230,28 @@ pub(crate) async fn refresh_session(raw: &Table, rollup: &crate::TableName, memo
+     Ok(session)
+ }
+ 
+-/// A rollup of `raw` that a refresh of `def` in `times` reads instead of it, by the routes of its `session`, and in
++/// The rollups of `raw` that a refresh of `def` in `times` reads instead of it, by the routes of its `session`, and in
+ /// which times it does. In the others it reads `raw`.
+ pub(crate) fn read_instead(
+     session: &Session,
+     raw: &Table,
+     def: &Definition,
+     times: &Range<i64>,
+-) -> Result<Option<(Table, Ranges)>> {
++) -> Result<Vec<(Table, Ranges)>> {
+     let plan = rollup_frame(session.context(), raw, def, &Part::whole(Some(times.clone())))?.into_optimized_plan()?;
+-    let mut read = None;
++    let (mut read, mut is_mixed) = (vec![], false);
+     plan.apply_with_subqueries(|node| {
+-        if let LogicalPlan::TableScan(scan) = node {
+-            let table = TimelakeProvider::of_scan(scan).map(TimelakeProvider::table);
+-            read = read.take().or_else(|| table.filter(|table| table.name() != raw.name()).cloned());
++        match node {
++            LogicalPlan::TableScan(scan) => {
++                let table = TimelakeProvider::of_scan(scan).map(|p| p.table().name().clone());
++                read.extend(table.filter(|name| name != raw.name()));
++            }
++            LogicalPlan::Aggregate(a) => is_mixed |= super::route::is_of_parts(a),
++            _ => {}
+         }
+         Ok(TreeNodeRecursion::Continue)
+     })?;
+-    Ok(read.and_then(|rollup| {
+-        let times = super::route::right_of(&session.routes, raw.name(), rollup.name(), def.width)?;
+-        Some((rollup, times))
+-    }))
++    Ok(super::route::read_by(&session.routes, raw.name(), &read, (def.width, is_mixed)))
+ }
+ 
+ /// The buckets of rollup `def` computed from `raw`, for the rows in `ranges` (all rows for `None`):
+diff --git a/crates/timelake/src/query/route.rs b/crates/timelake/src/query/route.rs
+index e68c130b2..0c876d8ab 100644
+--- a/crates/timelake/src/query/route.rs
++++ b/crates/timelake/src/query/route.rs
+@@ -15,7 +15,7 @@ use std::time::Duration;
+ use arrow::datatypes::{DataType, TimeUnit};
+ use datafusion::common::config::ConfigOptions;
+ use datafusion::common::tree_node::{Transformed, TreeNode};
+-use datafusion::common::{Column, DFSchema, ScalarValue, TableReference};
++use datafusion::common::{Column, DFSchema, DFSchemaRef, ScalarValue, TableReference};
+ use datafusion::datasource::provider_as_source;
+ use datafusion::error::Result as DfResult;
+ use datafusion::functions::datetime::date_bin;
+@@ -66,6 +66,8 @@ struct Candidate {
+     clean: Ranges,
+     /// Buckets it may have that the raw table has no rows of any more: not part of any answer.
+     gone: Ranges,
++    /// Where its files have buckets, by their bounds.
++    has: Ranges,
+     /// How many raw rows each rollup row stands for, on average.
+     raw_rows_per_row: u64,
+ }
+@@ -80,6 +82,13 @@ const SIGNAL_STATE_ROWS: u64 = 32;
+ const STATE_ROWS: u64 = 4;
+ /// The same for distributions.
+ const DISTRIBUTION_ROWS: u64 = 64;
++/// A wide bucket takes at most this many ranges of time from one narrower rollup, the longest ones. Each of them is a
++/// condition on every row that is read.
++const MAX_MIXED_RANGES: usize = 64;
++/// The names of an aggregate's parts, before their number (see [`partial`]).
++const PART: &str = "__part";
++/// The name of a narrower bucket that a query is computed in first.
++const BUCKET: &str = "__bucket";
+ 
+ /// Routes by raw table, shared by a session and its optimizer rule.
+ pub(super) type RouteMap = Arc<RwLock<HashMap<TableName, Arc<Routes>>>>;
+@@ -114,11 +123,37 @@ fn keep(name: &TableName, prepared: Option<Routes>, routes: &RouteMap) {
+     };
+ }
+ 
+-/// The times that rollup `name` of `raw` has right by its `routes`, in whole buckets of `width`.
+-pub(super) fn right_of(routes: &RouteMap, raw: &TableName, name: &TableName, width: i64) -> Option<Ranges> {
+-    let routes = routes.read().unwrap_or_else(PoisonError::into_inner).get(raw).cloned()?;
+-    let clean = &routes.rollups.iter().find(|c| c.rollup.name() == name)?.clean;
+-    Some(clean.iter().map(|r| ceil(r.start, width)..floor(r.end, width)).filter(|r| !r.is_empty()).collect())
++/// The rollups `names` of `raw` that a query in buckets of `width` reads instead of it, and when, by its `routes`.
++/// `is_mixed` is whether its plan puts buckets together from several sources.
++pub(super) fn read_by(
++    routes: &RouteMap,
++    raw: &TableName,
++    names: &[TableName],
++    (width, is_mixed): (i64, bool),
++) -> Vec<(Table, Ranges)> {
++    let routes = routes.read().unwrap_or_else(PoisonError::into_inner).get(raw).cloned();
++    let mut read: Vec<(Table, Ranges)> = vec![];
++    let mut taken: Ranges = vec![];
++    let candidates = || routes.iter().flat_map(|r| &r.rollups).filter(|c| names.contains(c.rollup.name()));
++    let all = -FAR..FAR;
++    if let Some((c, whole)) = candidates().map(|c| (c, c.whole(width, &all))).find(|(_, whole)| !whole.is_empty()) {
++        taken.clone_from(&whole);
++        read.push((c.rollup.clone(), whole));
++    }
++    for c in candidates().filter(|c| is_mixed && c.def.width < width) {
++        let more = c.parts(&taken, &all);
++        taken = merge([taken, more.clone()].concat());
++        match read.iter_mut().find(|(rollup, _)| rollup.name() == c.rollup.name()) {
++            Some((_, times)) => *times = merge([std::mem::take(times), more].concat()),
++            None => read.push((c.rollup.clone(), more)),
++        }
++    }
++    read
++}
++
++/// Whether `a` computes parts of aggregates, for a bucket that comes from several sources.
++pub(super) fn is_of_parts(a: &Aggregate) -> bool {
++    a.schema.fields().iter().any(|f| f.name().starts_with(PART))
+ }
+ 
+ fn has_routes(raw: &Table, options: &ConfigOptions) -> bool {
+@@ -187,7 +222,7 @@ async fn candidate(
+         });
+     }
+     let rollup_files = rollup.files().await.ok()?;
+-    let (gone, missing) = differences(raw, files, &rollup, &rollup_files, def.width)?;
++    let (has, gone, missing) = differences(raw, files, &rollup, &rollup_files, def.width)?;
+     dirty.extend(missing);
+     // Buckets from where retention has dropped nothing are complete in a table (and were when the rollup computed
+     // them).
+@@ -196,11 +231,11 @@ async fn candidate(
+     let from = from.map_or(-FAR, |t| ceil(t, def.width));
+     let clean = complement(&merge(dirty), from, FAR);
+     let raw_rows_per_row = rows(files) / rows(&rollup_files).max(1);
+-    Some(Ok(Candidate { def, rollup: rollup.without_check(), clean, gone, raw_rows_per_row }))
++    Some(Ok(Candidate { def, rollup: rollup.without_check(), clean, gone, has, raw_rows_per_row }))
+ }
+ 
+ /// Where `raw` and `rollup` don't cover the same time, judged by their files, since an earlier release kept no record
+-/// of what retention dropped. The buckets only the rollup can have, whose raw rows are gone, and those for the raw
++/// of what retention dropped. Where the rollup has buckets, the ones only the rollup can have, whose raw rows are gone, and those for the raw
+ /// table to answer: the rollup doesn't have them, or the raw table dropped their first partitions. `None` if it can't
+ /// be told.
+ fn differences(
+@@ -209,7 +244,7 @@ fn differences(
+     rollup: &Table,
+     rollup_files: &[LiveEntry],
+     width: i64,
+-) -> Option<(Ranges, Ranges)> {
++) -> Option<(Ranges, Ranges, Ranges)> {
+     let in_raw = changed(raw, files, None, width).or_else(|| {
+         let whole = partitions(raw, files)?.into_iter().map(|p| floor(p.start, width)..ceil(p.end, width));
+         Some(merge(whole.collect()))
+@@ -218,7 +253,7 @@ fn differences(
+     let gone = subtract(&in_rollup, &in_raw);
+     let mut missing = subtract(&in_raw, &in_rollup);
+     missing.extend(cut_buckets(raw, files, width));
+-    Some((gone, missing))
++    Some((in_rollup, gone, missing))
+ }
+ 
+ /// The rows of `files`.
+@@ -291,22 +326,18 @@ impl RollupRewrite {
+         }
+         let Some(width) = q.width else { return self.route_range(a, &q, options) };
+         let Some(routes) = self.routes_of(&q.table) else { return Ok(None) };
+-        for candidate in &routes.rollups {
+-            let Some(answer) = candidate.answers(&q) else { continue };
+-            let Some(full) = full_buckets(q.from, q.to, width) else { return Ok(None) };
+-            // A query bucket comes from the rollup only if all of the rollup's buckets in it do.
+-            let from_rollup: Ranges = candidate
+-                .clean
+-                .iter()
+-                .map(|r| ceil(r.start, width).max(full.start)..floor(r.end, width).min(full.end))
+-                .filter(|r| !r.is_empty())
+-                .collect();
+-            if from_rollup.is_empty() {
+-                continue;
+-            }
+-            return rewrite(a, &q, candidate, &answer, &from_rollup);
+-        }
+-        Ok(None)
++        // Buckets that one rollup has all of come from it as they are. The widest one that has any does that.
++        let whole = full_buckets(q.from, q.to, width).and_then(|full| {
++            let all = routes.rollups.iter().filter_map(|c| Some((c, c.answers(&q)?, c.whole(width, &full))));
++            all.into_iter().find(|(.., ranges)| !ranges.is_empty())
++        });
++        let ranges = whole.as_ref().map_or(&[][..], |(.., ranges)| ranges);
++        let rest = mixed(a, &q, width, (&routes.rollups, ranges))?;
++        let Some((candidate, answer, ranges)) = &whole else { return Ok(rest) };
++        let Some((raw, tz)) = raw_side(a, &q, ranges)? else { return Ok(None) };
++        let builder = rollup_rows(&q, candidate, ranges, tz.as_ref())?;
++        let from_rollup = rollup_side(a, &q, candidate, answer, builder)?;
++        union(vec![rest.unwrap_or(raw), from_rollup], &a.schema).map(Some)
+     }
+ 
+     /// A query over a time range without a bucket: its aggregates in mergeable form (states,
+@@ -321,40 +352,128 @@ impl RollupRewrite {
+         widths.sort_unstable_by(|x, y| y.cmp(x));
+         widths.dedup();
+         let input = Arc::new(with_column(a.input.as_ref().clone(), &q.time)?);
+-        let (qualifier, _) = input.schema().qualified_field_with_unqualified_name(&q.time)?;
++        let (qualifier, field) = input.schema().qualified_field_with_unqualified_name(&q.time)?;
+         let time = Expr::Column(Column::new(qualifier.cloned(), &q.time));
++        // As in a query that has been planned: `date_bin` says that it gives nanoseconds, and gives what it gets.
++        let time = match field.data_type() {
++            DataType::Timestamp(_, tz) => cast(time, DataType::Timestamp(TimeUnit::Nanosecond, tz.clone())),
++            _ => time,
++        };
+         let inputs: Vec<Expr> = parts
+             .iter()
+             .flat_map(|(exprs, _)| exprs.iter().cloned())
+             .enumerate()
+-            .map(|(i, e)| e.alias(format!("__part{i}")))
++            .map(|(i, e)| e.alias(format!("{PART}{i}")))
+             .collect();
+         for width in widths {
+             let stride = lit(time::micros_interval(width));
+-            let bucket = date_bin().call(vec![stride, time.clone()]).alias("__bucket");
++            let bucket = date_bin().call(vec![stride, time.clone()]).alias(BUCKET);
+             let groups = a.group_expr.iter().cloned().chain([bucket]).collect();
+             let inner = Aggregate::try_new(input.clone(), groups, inputs.clone())?;
+             let Some(routed) = self.route(&inner, options)? else { continue };
+-            // Merged by the query's keys: the inner query's grouping columns, then the merges.
+-            let schema = routed.schema().clone();
+-            let keys = (0..a.group_expr.len()).map(|i| Expr::Column(Column::from(schema.qualified_field(i))));
+-            let mut next = 0;
+-            let merges = parts.iter().map(|(exprs, merge)| {
+-                let columns: Vec<Expr> = (next..next + exprs.len()).map(|i| ident(format!("__part{i}"))).collect();
+-                next += exprs.len();
+-                merge.finish(&columns)
+-            });
+-            let merged = LogicalPlanBuilder::from(routed).aggregate(keys, merges)?.build()?;
+-            let merged_schema = merged.schema().clone();
+-            let columns = merged_schema.columns().into_iter().map(Expr::Column);
+-            let exprs = as_schema(columns, &merged_schema, &a.schema)?;
+-            let plan = Projection::try_new_with_schema(exprs, Arc::new(merged), a.schema.clone())?;
+-            return Ok(Some(LogicalPlan::Projection(plan)));
++            return merged(a, (keys_of(a, routed.schema()), &parts), routed).map(Some);
+         }
+         Ok(None)
+     }
+ }
+ 
++/// The grouping columns of `a` in an input with this `schema`, where they come first.
++fn keys_of(a: &Aggregate, schema: &DFSchema) -> Vec<Expr> {
++    (0..a.group_expr.len()).map(|i| Expr::Column(Column::from(schema.qualified_field(i)))).collect()
++}
++
++/// The query `a` from `input`, which has the `parts` of its aggregates: grouped by `keys`, they are merged.
++fn merged(
++    a: &Aggregate,
++    (keys, parts): (Vec<Expr>, &[(Vec<Expr>, Merge)]),
++    input: LogicalPlan,
++) -> DfResult<LogicalPlan> {
++    let mut next = 0;
++    let merges = parts.iter().map(|(exprs, merge)| {
++        let columns: Vec<Expr> = (next..next + exprs.len()).map(|i| ident(format!("{PART}{i}"))).collect();
++        next += exprs.len();
++        merge.finish(&columns)
++    });
++    let merged = LogicalPlanBuilder::from(input).aggregate(keys, merges)?.build()?;
++    let merged_schema = merged.schema().clone();
++    let columns = merged_schema.columns().into_iter().map(Expr::Column);
++    let exprs = as_schema(columns, &merged_schema, &a.schema)?;
++    let plan = Projection::try_new_with_schema(exprs, Arc::new(merged), a.schema.clone())?;
++    Ok(LogicalPlan::Projection(plan))
++}
++
++/// The query `a` in buckets of `width` over all rows outside the times `whole`, if a bucket can take anything from a
++/// narrower rollup: each of `rollups` gives the times that no wider one has right, the raw table gives the rest, and what they
++/// have of a bucket is merged. So rows that came late, or only now, don't make the whole bucket come from raw rows.
++fn mixed(
++    a: &Aggregate,
++    q: &Query<'_>,
++    width: i64,
++    (rollups, whole): (&[Candidate], &[Range<i64>]),
++) -> DfResult<Option<LogicalPlan>> {
++    let Some(parts) = a.aggr_expr.iter().map(|e| partial(e, &q.time)).collect::<Option<Vec<_>>>() else {
++        return Ok(None);
++    };
++    // A mean is merged as a float, which has fewer digits than a decimal.
++    let results = a.schema.fields().iter().skip(a.group_expr.len());
++    if parts.iter().zip(results).any(|((_, merge), f)| matches!(merge, Merge::Avg) && !f.data_type().is_floating()) {
++        return Ok(None);
++    }
++    let exprs = parts.iter().flat_map(|(exprs, _)| exprs.iter().cloned()).enumerate();
++    let exprs: Vec<Expr> = exprs.map(|(i, e)| e.alias(format!("{PART}{i}"))).collect();
++    let in_runs = parts.iter().any(|(_, merge)| matches!(merge, Merge::Runs(_)));
++    let narrower = rollups.iter().filter(|c| c.def.width < width);
++    let of = |candidate: &Candidate, taken: &[Range<i64>]| {
++        let full = full_buckets(q.from, q.to, candidate.def.width);
++        full.map_or_else(Vec::new, |full| candidate.parts(taken, &full))
++    };
++    let mut groups = a.group_expr.clone();
++    let mut bucket = None;
++    if in_runs {
++        // What one source has of a bucket can have a hole that another one fills, and a run must not go over that. So
++        // there is only one rollup, the one that has most, and its buckets are merged.
++        let length = |ranges: &Ranges| ranges.iter().map(|r| r.end - r.start).fold(0, i64::saturating_add);
++        let most = narrower.clone().filter(|c| width % c.def.width == 0).rev().max_by_key(|c| length(&of(c, whole)));
++        let (Some(most), Some(i)) = (most, groups.iter().position(|g| bucket_width(g, &q.time).is_some())) else {
++            return Ok(None);
++        };
++        // The time stays as it is there, with its cast.
++        let Expr::ScalarFunction(mut narrow) = unalias(&groups[i]).clone() else { return Ok(None) };
++        narrow.args[0] = lit(time::micros_interval(most.def.width));
++        groups[i] = Expr::ScalarFunction(narrow).alias(BUCKET);
++        bucket = Some((i, most.def.width));
++    }
++    let inner = Aggregate::try_new(a.input.clone(), groups, exprs)?;
++    let Some(q) = read_query(&inner) else { return Ok(None) };
++    let (mut taken, mut from) = (whole.to_vec(), vec![]);
++    for candidate in narrower.filter(|c| bucket.is_none_or(|(_, width)| c.def.width == width)) {
++        let ranges = of(candidate, &taken);
++        if let Some(answer) = candidate.answers(&q).filter(|_| !ranges.is_empty()) {
++            taken = merge([taken, ranges.clone()].concat());
++            from.push((candidate, answer, ranges));
++        }
++    }
++    if from.is_empty() {
++        return Ok(None);
++    }
++    let Some((raw, tz)) = raw_side(&inner, &q, &taken)? else { return Ok(None) };
++    let mut sides = vec![raw];
++    for (candidate, answer, ranges) in &from {
++        let builder = rollup_rows(&q, candidate, ranges, tz.as_ref())?;
++        sides.push(rollup_side(&inner, &q, candidate, answer, builder)?);
++    }
++    let mut keys = keys_of(a, &inner.schema);
++    if let Some((i, _)) = bucket {
++        keys[i] = unqualified(unalias(&a.group_expr[i]).clone())?
++            .transform(|e| match e {
++                Expr::Column(c) if c.name == q.time => Ok(Transformed::yes(ident(BUCKET))),
++                other => Ok(Transformed::no(other)),
++            })?
++            .data;
++    }
++    merged(a, (keys, &parts), union(sides, &inner.schema)?).map(Some)
++}
++
+ /// `plan` rewritten bottom-up by `f`, as `transform_up` does, but for the right side of semi-joins:
+ /// that subquery only filters the query's rows, its scans and columns aren't the query's.
+ fn transform_rows(
+@@ -416,8 +535,10 @@ enum Merge {
+     Max,
+     /// From each bucket's sum and count: exact, where averages times counts would round.
+     Avg,
+-    /// Points, or a signal's or the gaps' runs, merged by the aggregate.
++    /// Points, or how many rows have each value, merged by the aggregate.
+     State(Box<dyn Fn(Expr) -> Expr>),
++    /// The same for runs: a signal's, or the gaps'. Each is of a time that no other run is in.
++    Runs(Box<dyn Fn(Expr) -> Expr>),
+ }
+ 
+ impl Merge {
+@@ -432,7 +553,7 @@ impl Merge {
+                 let sum = |p: &Expr| cast(agg::sum(p.clone()), DataType::Float64);
+                 sum(&parts[0]) / sum(&parts[1])
+             }
+-            Self::State(merge) => merge(part()),
++            Self::State(merge) | Self::Runs(merge) => merge(part()),
+         }
+     }
+ }
+@@ -463,7 +584,7 @@ fn partial(e: &Expr, time: &str) -> Option<(Vec<Expr>, Merge)> {
+             if !matches!(params.args.first(), Some(Expr::Column(c)) if c.name == time) {
+                 return None;
+             }
+-            if let Some(output) = Output::of(name).filter(|o| *o != Output::State) {
++            if let Some(output) = Output::of(name) {
+                 let method = match params.args.get(2) {
+                     Some(Expr::Literal(ScalarValue::Utf8(Some(m)), _)) => Some(lit(m.clone())),
+                     Some(_) => return None,
+@@ -471,13 +592,13 @@ fn partial(e: &Expr, time: &str) -> Option<(Vec<Expr>, Merge)> {
+                 };
+                 let state = udaf(Output::State).call(params.args.clone());
+                 let merge = move |p| udaf(output).call([p].into_iter().chain(method.clone()).collect());
+-                (vec![state], Merge::State(Box::new(merge)))
++                (vec![state], Merge::Runs(Box::new(merge)))
+             } else {
+-                let output = gaps::Output::of(name).filter(|o| *o != gaps::Output::State)?;
++                let output = gaps::Output::of(name)?;
+                 let threshold = params.args.get(1)?.clone();
+                 let state = gaps::udaf(gaps::Output::State).call(params.args.clone());
+                 let merge = move |p| gaps::udaf(output).call(vec![p, threshold.clone()]);
+-                (vec![state], Merge::State(Box::new(merge)))
++                (vec![state], Merge::Runs(Box::new(merge)))
+             }
+         }
+     })
+@@ -485,7 +606,8 @@ fn partial(e: &Expr, time: &str) -> Option<(Vec<Expr>, Merge)> {
+ 
+ /// Merges states of distributions.
+ fn of_distributions(by: Weight) -> Merge {
+-    Merge::State(Box::new(move |state| distribution::udaf(by).call(vec![state])))
++    let merge = Box::new(move |state| distribution::udaf(by).call(vec![state]));
++    if by == Weight::Time { Merge::Runs(merge) } else { Merge::State(merge) }
+ }
+ 
+ /// How a rollup answers a query.
+@@ -499,6 +621,24 @@ enum Answer {
+ }
+ 
+ impl Candidate {
++    /// The buckets of `width` within `full` that it has all of its own buckets in right.
++    fn whole(&self, width: i64, full: &Range<i64>) -> Ranges {
++        let within = |r: &Range<i64>| ceil(r.start, width).max(full.start)..floor(r.end, width).min(full.end);
++        self.clean.iter().map(within).filter(|r| !r.is_empty()).collect()
++    }
++
++    /// Its own buckets within `full` that it has right and that aren't `taken`, in the longest ranges. Only where it has
++    /// any: elsewhere, the raw table has no rows either.
++    fn parts(&self, taken: &[Range<i64>], full: &Range<i64>) -> Ranges {
++        let width = self.def.width;
++        let free = subtract(&both(&self.clean, &self.has), taken);
++        let within = |r: Range<i64>| ceil(r.start, width).max(full.start)..floor(r.end, width).min(full.end);
++        let mut ranges: Ranges = free.into_iter().map(within).filter(|r| !r.is_empty()).collect();
++        ranges.sort_unstable_by_key(|r| std::cmp::Reverse(r.end - r.start));
++        ranges.truncate(MAX_MIXED_RANGES);
++        merge(ranges)
++    }
++
+     /// How this rollup answers the query, if it can: its buckets must divide the query's, and its
+     /// keys include the query's.
+     fn answers(&self, q: &Query<'_>) -> Option<Answer> {
+@@ -732,8 +872,9 @@ fn split_filters<'a>(
+     for f in filters {
+         let columns = f.column_refs();
+         let of_key = |name: &str| keys.contains(name);
+-        // What changed in whole buckets of the query is in whole rows of a rollup, too.
+-        let of_changes = changes_of(f).is_some_and(|c| width == Some(c.width()) && c.keys().all(of_key));
++        // What changed in whole buckets of the query, or wider ones, is in whole rows of a rollup, too.
++        let of_changes =
++            changes_of(f).is_some_and(|c| width.is_some_and(|width| c.width() % width == 0) && c.keys().all(of_key));
+         if of_changes || !columns.is_empty() && columns.iter().all(|c| of_key(&c.name)) {
+             if !key_filters.contains(&f) {
+                 key_filters.push(f);
+@@ -792,30 +933,20 @@ fn full_buckets(from: i64, to: i64, width: i64) -> Option<Range<i64>> {
+     (first < last).then_some(first..last)
+ }
+ 
+-/// `UNION ALL` of the aggregate over the raw rows outside `from_rollup` and the rollup's rows in
+-/// it, under the aggregate's own schema; `None` if the time column isn't in microseconds.
+-fn rewrite(
+-    a: &Aggregate,
+-    q: &Query<'_>,
+-    candidate: &Candidate,
+-    answer: &Answer,
+-    from_rollup: &[Range<i64>],
+-) -> DfResult<Option<LogicalPlan>> {
+-    let Some((raw, tz)) = raw_side(a, q, from_rollup)? else { return Ok(None) };
+-    let builder = rollup_rows(q, candidate, from_rollup, tz.as_ref())?;
+-    let from_rollup = rollup_side(a, q, candidate, answer, builder)?;
+-    let union = LogicalPlan::Union(Union::try_new_with_loose_types(vec![Arc::new(raw), Arc::new(from_rollup)])?);
++/// `UNION ALL` of the `sides`, under the `schema` of the aggregate that each of them computes a part of.
++fn union(sides: Vec<LogicalPlan>, schema: &DFSchemaRef) -> DfResult<LogicalPlan> {
++    let union = LogicalPlan::Union(Union::try_new_with_loose_types(sides.into_iter().map(Arc::new).collect())?);
+     // A union's columns have no qualifier: give them the aggregate's back for the plan above.
+     let names: Vec<Expr> = union
+         .schema()
+         .fields()
+         .iter()
+-        .zip(a.schema.iter())
++        .zip(schema.iter())
+         .map(|(f, (qualifier, original))| {
+             Expr::Column(Column::new_unqualified(f.name())).alias_qualified(qualifier.cloned(), original.name())
+         })
+         .collect();
+-    Ok(Some(LogicalPlan::Projection(Projection::try_new_with_schema(names, Arc::new(union), a.schema.clone())?)))
++    Ok(LogicalPlan::Projection(Projection::try_new_with_schema(names, Arc::new(union), schema.clone())?))
+ }
+ 
+ /// The aggregate over the raw rows outside `from_rollup`, and the time column's time zone; `None`
+diff --git a/crates/timelake/src/rollup.rs b/crates/timelake/src/rollup.rs
+index fb07a6771..a9824a4fc 100644
+--- a/crates/timelake/src/rollup.rs
++++ b/crates/timelake/src/rollup.rs
+@@ -1044,7 +1044,7 @@ async fn costs_of(
+     let Some((times, _)) = steps.left(&costs).filter(|(_, values)| *values > of_one) else {
+         return Ok((costs, Queries::without_series(groups)));
+     };
+-    if let Some((source, times)) = crate::query::read_instead(session, raw, def, &times)? {
++    for (source, times) in crate::query::read_instead(session, raw, def, &times)? {
+         // It has far fewer rows.
+         costs.instead(&source, &source.files().await?, times);
+     }
+diff --git a/crates/timelake/src/rollup/limit.rs b/crates/timelake/src/rollup/limit.rs
+index 909abe1c9..5c9023838 100644
+--- a/crates/timelake/src/rollup/limit.rs
++++ b/crates/timelake/src/rollup/limit.rs
+@@ -147,8 +147,8 @@ pub(super) struct Costs {
+     raw: Source,
+     /// The files on both sides of a free cut have fewer rows than this.
+     few: u64,
+-    /// A narrower rollup, and the times that are read from it instead.
+-    instead: Option<(Source, Ranges)>,
++    /// Narrower rollups, and the times that are read from each of them instead.
++    instead: Vec<(Source, Ranges)>,
+     /// Where a cut is free in what is read.
+     free: Ranges,
+ }
+@@ -161,7 +161,7 @@ impl Costs {
+     }
+ 
+     fn new(raw: Source, few: u64) -> Self {
+-        Self { free: raw.free.clone(), raw, few, instead: None }
++        Self { free: raw.free.clone(), raw, few, instead: vec![] }
+     }
+ 
+     /// How many values a row of the raw table has.
+@@ -174,9 +174,9 @@ impl Costs {
+         let rollup = Source::of(rollup, files, self.few);
+         // Where one ends and the other begins, each is read up to there anyway.
+         let between = times.iter().flat_map(|t| [t.start..t.start + 1, t.end..t.end + 1]);
+-        let of_raw = both(&self.raw.free, &complement(&times, -FAR, FAR));
+-        self.free = merge(both(&rollup.free, &times).into_iter().chain(of_raw).chain(between).collect());
+-        self.instead = Some((rollup, times));
++        let of_others = both(&self.free, &complement(&times, -FAR, FAR));
++        self.free = merge(both(&rollup.free, &times).into_iter().chain(of_others).chain(between).collect());
++        self.instead.push((rollup, times));
+     }
+ 
+     /// About how many values it reads for this `part` of the work that `times` are.
+@@ -202,13 +202,16 @@ impl Costs {
+ 
+     /// What `of` counts in the source of each of the `times`.
+     fn sum(&self, times: &Range<i64>, of: impl Fn(&Source, &Range<i64>) -> u64) -> u64 {
+-        let Some((rollup, from_rollup)) = &self.instead else { return of(&self.raw, times) };
+-        let first = from_rollup.partition_point(|r| r.end <= times.start);
+-        let there = from_rollup[first..].iter().take_while(|r| r.start < times.end);
+-        let there: Ranges = there.map(|r| r.start.max(times.start)..r.end.min(times.end)).collect();
+-        let rest = subtract(std::slice::from_ref(times), &there);
+         let all = |source: &Source, times: &Ranges| times.iter().map(|t| of(source, t)).fold(0, u64::saturating_add);
+-        all(rollup, &there).saturating_add(all(&self.raw, &rest))
++        let (mut rest, mut sum) = (vec![times.clone()], 0_u64);
++        for (rollup, from_rollup) in &self.instead {
++            let first = from_rollup.partition_point(|r| r.end <= times.start);
++            let there = from_rollup[first..].iter().take_while(|r| r.start < times.end);
++            let there: Ranges = there.map(|r| r.start.max(times.start)..r.end.min(times.end)).collect();
++            rest = subtract(&rest, &there);
++            sum = sum.saturating_add(all(rollup, &there));
++        }
++        sum.saturating_add(all(&self.raw, &rest))
+     }
+ 
+     /// How many buckets of `width` at the start of `times`, or at the end if they are taken from the newest on, have at
+@@ -384,7 +387,7 @@ mod tests {
+     #[test]
+     fn what_a_narrower_rollup_has_counts_by_its_rows() {
+         let of_rollup = Source::of_rows([(0..1000, 100)].into_iter(), 2);
+-        let costs = Costs { instead: Some((of_rollup, vec![0..400, 500..1000])), ..Costs::new(table(1), 1) };
++        let costs = Costs { instead: vec![(of_rollup, vec![0..400, 500..1000])], ..Costs::new(table(1), 1) };
+         assert_eq!(costs.whole(&(0..400)), 80);
+         assert_eq!(costs.whole(&(300..600)), 20 + 1000 + 20);
+         assert_eq!(costs.buckets(&(0..1000), 1.0, (1, false), 180), 410);
+diff --git a/crates/timelake/tests/rollups.rs b/crates/timelake/tests/rollups.rs
+index 7d68b04c0..cf9fbfd4d 100644
+--- a/crates/timelake/tests/rollups.rs
++++ b/crates/timelake/tests/rollups.rs
+@@ -984,3 +984,52 @@ async fn distributions_of_whole_numbers_and_floats() {
+         }
+     }
+ }
++
++/// Queries in wide buckets that lack rows in the rollups: late ones on the first day, and new ones on the last. They take
++/// from the narrower rollups what these have right, and give what the raw table gives.
++#[tokio::test(flavor = "multi_thread")]
++async fn a_wide_bucket_is_put_together_from_rollups_and_new_rows() {
++    let (_dir, lake) = lake_with_rollup().await;
++    let routed = session(lake.clone());
++    rows(
++        &routed,
++        "CREATE MATERIALIZED ROLLUP iot.r_6h AS SELECT device, time_bucket(INTERVAL '6 hours', time) AS bucket,
++         avg(value) AS mean, sum(value) AS total, max(value) AS high, count(value) AS n FROM iot.r
++         GROUP BY device, bucket WITH (refresh_interval = 'off')",
++    )
++    .await;
++    let t = lake.table("iot.r").await.unwrap();
++    let late = batch(T0 + 7 * HOUR + 1, 3, MINUTE, 2, |_, i| 50_000.0 + i as f64);
++    let newer = batch(T0 + DAY + 23 * HOUR + 30 * MINUTE, 200, MINUTE, 5, |d, i| f64::from(d) - i as f64);
++    let (t, _) = t.append(&[late], no_maintenance()).await.unwrap();
++    t.append(&[newer], no_maintenance()).await.unwrap();
++
++    let unrouted = session(lake.clone());
++    unrouted.sql("SET timelake.rollup_routing = false").await.unwrap();
++    // The bucket, the aggregates, a filter, and the rollups that its buckets take something from.
++    let cases = [
++        ("1 day", "avg(value), sum(value), max(value), count(value)", "", &["r_1h", "r_6h"][..]),
++        ("12 hours", "min(value), count(*), m4(time, value)", "", &["r_1h"]),
++        ("1 day", "time_weighted_mean(time, value), counter_diff(time, value)", "", &["r_1h"]),
++        ("1 day", "gap_count(time, INTERVAL '90 seconds')", "", &["r_1h"]),
++        (
++            "1 day",
++            "max(value), sum(value)",
++            "WHERE time >= TIMESTAMP '2026-01-01 03:20:00' AND device < 3",
++            &["r_1h", "r_6h"],
++        ),
++        ("1 day", "max(value), count(value)", "WHERE device IN (SELECT device FROM iot.devices)", &["r_1h", "r_6h"]),
++        ("1 day", "first_value(value ORDER BY time), last_value(value ORDER BY time)", "", &[]),
++    ];
++    for (width, aggregates, filter, from) in cases {
++        let sql = format!(
++            "SELECT device, time_bucket(INTERVAL '{width}', time) AS b, {aggregates} FROM iot.r {filter} GROUP BY 1, 2"
++        );
++        let plan = routed.sql(&sql).await.unwrap().into_optimized_plan().unwrap().display_indent().to_string();
++        assert_eq!(plan.contains("__part"), !from.is_empty(), "{sql}\n{plan}");
++        for name in ["r_1h", "r_6h"].into_iter().filter(|_| !from.is_empty()) {
++            assert_eq!(plan.contains(name), from.contains(&name), "{name}: {sql}\n{plan}");
++        }
++        assert_eq!(answer(&routed, &sql).await, answer(&unrouted, &sql).await, "{sql}");
++    }
++}

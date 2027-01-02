@@ -13,7 +13,7 @@ issues: [103, 121]
 
 **Done** · updated 2027-01-02 · versions 0.7.0, unreleased · milestones: [Fast first queries on object storage](milestones/fast-first-queries.md), [Millions of series](milestones/millions-of-series.md)
 · related: [spec 4](0004-table-contract.md), [spec 21](0021-reader.md)
-· decision records: [No hidden column with an id of the series](decisions/0004-no-hidden-series-id.md), [Long lists of series skip pages, and those from joins do so only on object storage](decisions/0025-long-in-lists.md), [Queries of many series find the rows of these series first](decisions/0081-rows-of-series-first.md)
+· decision records: [No hidden column with an id of the series](decisions/0004-no-hidden-series-id.md), [Long lists of series skip pages, and those from joins do so only on object storage](decisions/0025-long-in-lists.md), [Queries of many series find the rows of these series first](decisions/0081-rows-of-series-first.md), [Files that are merged to remove copies are read in parts](decisions/0088-large-files-merged-in-parts.md)
 
 ## Summary
 

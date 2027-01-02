@@ -147,8 +147,10 @@ export const DECISION_PAGES: Record<string, () => Promise<{ default: MDXContent 
   "0085-iotdb-table-model": () => import("@spec/decisions/0085-iotdb-table-model.md"),
   "0086-cassandra-layouts": () => import("@spec/decisions/0086-cassandra-layouts.md"),
   "0087-what-needs-no-older-rows": () => import("@spec/decisions/0087-what-needs-no-older-rows.md"),
+  "0088-large-files-merged-in-parts": () => import("@spec/decisions/0088-large-files-merged-in-parts.md"),
   "0089-narrower-rollups-first": () => import("@spec/decisions/0089-narrower-rollups-first.md"),
   "0090-joins-without-a-wait": () => import("@spec/decisions/0090-joins-without-a-wait.md"),
   "0091-one-order-after-a-join": () => import("@spec/decisions/0091-one-order-after-a-join.md"),
   "0092-constants-below-outer-joins": () => import("@spec/decisions/0092-constants-below-outer-joins.md"),
+  "0093-no-mixed-buckets": () => import("@spec/decisions/0093-no-mixed-buckets.md"),
 }

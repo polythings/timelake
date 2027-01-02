@@ -1,0 +1,44 @@
+2 rows, day, 100 least limit MiB whole 27 parts 27
+2 five, day, 100 least limit MiB whole 27 parts 27
+2 each, day, 100 least limit MiB whole 27 parts 27
+2 p95, day, 100 least limit MiB whole 27 parts 27
+2 rows, day, 1000 least limit MiB whole 51 parts 27
+2 five, day, 1000 least limit MiB whole 27 parts 27
+2 each, day, 1000 least limit MiB whole 27 parts 27
+2 p95, day, 1000 least limit MiB whole 87 parts 75
+2 each, day, all least limit MiB whole 27 parts 27
+2 hours, day, all least limit MiB whole 27 parts 27
+2 rows, last 6 h, 100 least limit MiB whole 27 parts 27
+2 five, last 6 h, 100 least limit MiB whole 27 parts 27
+2 each, last 6 h, 100 least limit MiB whole 27 parts 27
+2 p95, last 6 h, 100 least limit MiB whole 27 parts 27
+2 rows, last 6 h, 1000 least limit MiB whole 752 parts 574
+2 five, last 6 h, 1000 least limit MiB whole 657 parts 479
+2 each, last 6 h, 1000 least limit MiB whole 645 parts 538
+2 p95, last 6 h, 1000 least limit MiB whole 645 parts 502
+2 each, last 6 h, all least limit MiB whole 1536 parts 1441
+2 hours, last 6 h, all least limit MiB whole 324 parts 348
+2 rows, last 24 h, 100 least limit MiB whole 27 parts 27
+2 five, last 24 h, 100 least limit MiB whole 27 parts 27
+2 each, last 24 h, 100 least limit MiB whole 27 parts 27
+2 p95, last 24 h, 100 least limit MiB whole 27 parts 27
+2 rows, last 24 h, 1000 least limit MiB whole 954 parts 1025
+2 five, last 24 h, 1000 least limit MiB whole 63 parts 63
+2 each, last 24 h, 1000 least limit MiB whole 63 parts 63
+2 p95, last 24 h, 1000 least limit MiB whole 87 parts 111
+2 each, last 24 h, all least limit MiB whole 301 parts 348
+2 hours, last 24 h, all least limit MiB whole 289 parts 324
+8 rows, day, 100 least limit MiB whole 27 parts 27
+8 five, day, 100 least limit MiB whole 27 parts 27
+8 each, day, 100 least limit MiB whole 27 parts 27
+8 p95, day, 100 least limit MiB whole 27 parts 27
+8 rows, day, 1000 least limit MiB whole 27 parts 27
+8 five, day, 1000 least limit MiB whole 27 parts 27
+8 each, day, 1000 least limit MiB whole 27 parts 27
+8 p95, day, 1000 least limit MiB whole 75 parts 87
+8 each, day, all least limit MiB whole 27 parts 27
+8 hours, day, all least limit MiB whole 27 parts 27
+8 rows, last 6 h, 100 least limit MiB whole 27 parts 27
+8 five, last 6 h, 100 least limit MiB whole 27 parts 27
+8 each, last 6 h, 100 least limit MiB whole 27 parts 27
+8 p95, last 6 h, 100 least limit MiB whole 27 parts 27
