@@ -778,5 +778,18 @@
     "summary": "The table model. All queries of both workloads can be written in it, and the server answers all of each. The tree model loads a quarter faster here, answers small reads 5 to 16 ms sooner, and takes the same space, but it can't express most of the queries. We say so beside the results. The loader sends the rows of a device beside each other, 10,000 in a request.",
     "specs": [44],
     "issues": [770]
+  },
+  {
+    "number": 90,
+    "slug": "0090-joins-without-a-wait",
+    "title": "Joins whose partitions can be skipped give no filter to scans",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2027-01-02",
+    "confidence": "high",
+    "rawData": "some",
+    "summary": "Joins with one build side for all partitions give no filter to scans if a step above can leave out single partitions of them (`query/join_waits.rs`). These queries read more, here 2.3 times as long, but they end. All other joins keep their filters.",
+    "specs": [23],
+    "issues": [796]
   }
 ]

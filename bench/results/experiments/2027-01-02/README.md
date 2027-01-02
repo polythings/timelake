@@ -3,3 +3,4 @@
 - [Charts of many series over a day from a 1-minute rollup](charts/README.md) ([decision 81](../../../../spec/decisions/0081-rows-of-series-first.md))
 - [What it costs to forget keys and constants that aren't true](true-keys/README.md) ([decision 83](../../../../spec/decisions/0083-only-true-keys.md))
 - [IoTDB's table model and its tree model with the same rows](iotdb-models/README.md) ([decision 85](../../../../spec/decisions/0085-iotdb-table-model.md))
+- [What it costs to take the filter from joins that could wait for ever](join-waits/README.md) ([decision 90](../../../../spec/decisions/0090-joins-without-a-wait.md))

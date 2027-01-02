@@ -126,6 +126,7 @@ missing.
 | 82 | [A temporary file is open only for one block, and a process reads 64 at once](0082-open-files-of-the-process.md) | Accepted | 2027-01-02 | High | In the repository |
 | 83 | [Only keys and constants that are true reach the rules that rely on them](0083-only-true-keys.md) | Accepted | 2027-01-02 | High | Partly |
 | 85 | [The benchmarks use IoTDB's table model](0085-iotdb-table-model.md) | Accepted | 2027-01-02 | High | Partly |
+| 90 | [Joins whose partitions can be skipped give no filter to scans](0090-joins-without-a-wait.md) | Accepted | 2027-01-02 | High | Partly |
 
 <!-- decisions:end -->
 
