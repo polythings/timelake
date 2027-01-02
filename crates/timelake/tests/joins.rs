@@ -4,12 +4,14 @@
 pub mod common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use arrow::array::{Array, Int64Array, RecordBatch};
 use arrow::compute::cast;
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::util::display::array_value_to_string;
 use common::{no_maintenance, session, temp_lake};
+use futures::StreamExt;
 use timelake::{Session, TableOptions};
 
 const TABLES: usize = 5;
@@ -381,4 +383,154 @@ async fn a_key_is_still_one() {
     // And a query may name a column that follows from what it is grouped by.
     let sql = format!("SELECT id, v, count(*) FROM {machines} GROUP BY id ORDER BY id");
     assert_eq!(in_order(&ctx, &sql).await, "161 271");
+}
+
+/// A column with one value only, which an outer join or grouping sets fill with NULL, is still sorted by (#764, #795).
+#[tokio::test]
+async fn a_constant_with_null_among_it_is_sorted() {
+    let (_dir, lake) = temp_lake();
+    let ctx = session(lake);
+    let a = "(VALUES (1), (3), (2), (4), (1)) a(id)";
+    let found = "(SELECT v AS id, 2 AS k FROM (VALUES (1), (2)) t(v)) b";
+    let filtered = "(SELECT id, k FROM (VALUES (1, 2), (2, 2), (3, 5)) t(id, k) WHERE k = 2) b";
+    let computed = "(SELECT id, coalesce(k, 2) AS k FROM (VALUES (1, 2), (2, 2)) t(id, k) WHERE coalesce(k, 2) = 2) b";
+    for b in [found, filtered, computed] {
+        for from in [format!("{a} LEFT JOIN {b} ON a.id = b.id"), format!("{b} RIGHT JOIN {a} ON a.id = b.id")] {
+            for (sql, right) in [
+                (format!("SELECT b.k FROM {from} ORDER BY b.k"), "2 2 2 - -"),
+                (format!("SELECT b.k FROM {from} ORDER BY b.k NULLS FIRST"), "- - 2 2 2"),
+                (format!("SELECT b.k, a.id FROM {from} ORDER BY b.k NULLS FIRST, a.id LIMIT 3"), "-3 -4 21"),
+                (format!("SELECT b.k, count(*) OVER (ORDER BY b.k) AS n FROM {from} ORDER BY n"), "23 23 23 -5 -5"),
+                (format!("SELECT b.k, rank() OVER (ORDER BY b.k) AS n FROM {from} ORDER BY n"), "21 21 21 -4 -4"),
+                (format!("SELECT b.k, count(*) AS n FROM {from} GROUP BY b.k ORDER BY n"), "-2 23"),
+            ] {
+                assert_eq!(in_order(&ctx, &sql).await, right, "{sql}");
+            }
+        }
+        // Both sides have rows of their own.
+        let sql =
+            format!("SELECT b.k FROM (VALUES (1), (3)) a(id) FULL JOIN {b} ON a.id = b.id ORDER BY b.k NULLS FIRST");
+        assert_eq!(in_order(&ctx, &sql).await, "- 2 2", "{sql}");
+        // By no columns.
+        let sql = format!(
+            "SELECT b.k, count(*) OVER (ORDER BY b.k) AS n FROM {a} LEFT JOIN {b} ON a.id > b.id + 1 ORDER BY n"
+        );
+        assert_eq!(in_order(&ctx, &sql).await, "23 23 23 -6 -6 -6", "{sql}");
+    }
+    let constant = "(SELECT 2 AS k, v FROM (VALUES (1), (3)) t(v)) c";
+    for (sql, right) in [
+        (format!("SELECT k, v FROM {constant} GROUP BY ROLLUP (k, v) ORDER BY k NULLS FIRST, v"), "-- 21 23 2-"),
+        (
+            format!(
+                "SELECT k, v, count(*) OVER (ORDER BY k) AS n FROM (SELECT k, v FROM {constant} GROUP BY CUBE (k, v)) ORDER BY n, v"
+            ),
+            "213 233 2-3 -16 -36 --6",
+        ),
+        (format!("SELECT k, v FROM {constant} GROUP BY GROUPING SETS ((k), (v)) ORDER BY k, v"), "2- -1 -3"),
+        // Aggregates that need their input sorted.
+        (
+            format!("SELECT k, array_agg(v ORDER BY v DESC) AS l FROM {constant} GROUP BY ROLLUP (k) ORDER BY k"),
+            "2[3, 1] -[3, 1]",
+        ),
+        (
+            format!("SELECT k, array_agg(v ORDER BY k, v) AS l FROM {constant} GROUP BY CUBE (k) ORDER BY k"),
+            "2[1, 3] -[1, 3]",
+        ),
+    ] {
+        assert_eq!(in_order(&ctx, &sql).await, right, "{sql}");
+    }
+    // A join that needs both sides sorted by the key, which has one value only on one of them.
+    ctx.sql("SET datafusion.optimizer.prefer_hash_join = false").await.unwrap();
+    let sql = "SELECT a.k, b.v FROM (VALUES (1), (2), (3)) a(k) \
+               LEFT JOIN (SELECT * FROM (VALUES (2, 5), (1, 6), (2, 4)) t(k, v) WHERE k = 2) b ON a.k = b.k ORDER BY b.k, b.v, a.k";
+    assert_eq!(in_order(&ctx, sql).await, "24 25 1- 3-", "{sql}");
+}
+
+/// Rows that are equal in the order of one side of a join each get their matches from the start of the other side, so the
+/// rows aren't sorted by the columns of both (#809).
+#[tokio::test]
+async fn a_join_isnt_sorted_by_both_sides() {
+    let (_dir, lake) = temp_lake();
+    let ctx = session(lake);
+    both_sides(&ctx).await;
+    // Then it is a sort-merge join, which keeps the order of the other side.
+    ctx.sql("SET datafusion.optimizer.prefer_hash_join = false").await.unwrap();
+    both_sides(&ctx).await;
+}
+
+async fn both_sides(ctx: &Session) {
+    // The side with more rows is the one whose order a hash join keeps. Two of its rows have `a` = 1.
+    let p = "(SELECT * FROM (VALUES (1, 10), (1, 20), (2, 10), (3, 30), (3, 31)) v(a, id) ORDER BY a LIMIT 5) p";
+    let q = "(SELECT * FROM (VALUES (10, 1), (20, 1), (10, 2), (20, 2)) v(id, b) ORDER BY b LIMIT 4) q";
+    for (from, unmatched) in [
+        (format!("{p} JOIN {q} ON p.id = q.id"), ""),
+        (format!("{q} JOIN {p} ON p.id = q.id"), ""),
+        (format!("{p} LEFT JOIN {q} ON p.id = q.id"), " 3- 3-"),
+        (format!("{q} RIGHT JOIN {p} ON p.id = q.id"), " 3- 3-"),
+    ] {
+        for (sql, right) in [
+            (format!("SELECT p.a, q.b FROM {from} ORDER BY p.a, q.b"), format!("11 11 12 12 21 22{unmatched}")),
+            (format!("SELECT p.a, q.b FROM {from} ORDER BY p.a, q.b LIMIT 2"), "11 11".into()),
+            (format!("SELECT q.b, p.a FROM {from} WHERE q.b > 0 ORDER BY q.b, p.a"), "11 11 12 21 21 22".into()),
+            (
+                format!("SELECT a, b, rank() OVER (ORDER BY p.a, q.b) AS n FROM {from} WHERE q.b > 0 ORDER BY n"),
+                "111 111 123 123 215 226".into(),
+            ),
+            (
+                format!("SELECT a, b, sum(1) OVER (ORDER BY p.a, q.b) AS n FROM {from} WHERE q.b > 0 ORDER BY n"),
+                "112 112 124 124 215 226".into(),
+            ),
+        ] {
+            assert_eq!(in_order(ctx, &sql).await, right, "{sql}");
+        }
+    }
+    // Both sorted by the key first.
+    let p = "(SELECT * FROM (VALUES (1, 1), (1, 2), (2, 3)) v(id, a) ORDER BY id LIMIT 5) p";
+    let q = "(SELECT * FROM (VALUES (1, 1), (1, 2), (2, 1)) v(id, b) ORDER BY id, b LIMIT 4) q";
+    for join in ["JOIN", "LEFT JOIN", "RIGHT JOIN"] {
+        for from in [format!("{p} {join} {q} ON p.id = q.id"), format!("{q} {join} {p} ON p.id = q.id")] {
+            let sql = format!("SELECT p.id, q.b FROM {from} ORDER BY p.id, q.b");
+            assert_eq!(in_order(ctx, &sql).await, "11 11 12 12 21", "{sql}");
+        }
+    }
+}
+
+/// A join whose build side is empty in some partitions ends there without a look at its other side. A join below it that
+/// has one build side for all partitions must not wait for those (#796).
+#[tokio::test]
+async fn a_join_ends_if_a_partition_of_it_is_skipped() {
+    let (_dir, lake) = temp_lake();
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+    for (name, ids) in [("few", 1..4), ("many", 0..40)] {
+        let table = lake.create_table(&format!("x.{name}"), &schema, TableOptions::default()).await.unwrap();
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(ids))]).unwrap();
+        table.append(&[batch], no_maintenance()).await.unwrap();
+    }
+    let ctx = Session::with_config(lake, Session::config().with_target_partitions(4));
+    // The planner doesn't know how many rows a join on `<` gives, so it reads both sides of the join above in partitions.
+    // `a` has the ids 1, 1, and 2, so two or three of its four partitions are empty.
+    let a = "(SELECT l.id FROM x.few l JOIN x.few r ON l.id < r.id) a";
+    let more = "(SELECT l.id FROM x.many l JOIN x.few r ON l.id < r.id) o";
+    let counts = format!("(SELECT m.id, count(*) AS n FROM x.many m LEFT JOIN {more} ON m.id = o.id GROUP BY m.id) c");
+    let b = format!("(SELECT c.id, c.n FROM x.few f JOIN {counts} ON f.id = c.id) b");
+    let in_time = async |sql: &str| {
+        let answer =
+            tokio::time::timeout(Duration::from_secs(60), async { ctx.sql(sql).await.unwrap().collect().await });
+        answer.await.unwrap_or_else(|_| panic!("never ends: {sql}"))
+    };
+    for join in ["JOIN", "LEFT JOIN", "RIGHT JOIN"] {
+        let sql = format!("SELECT a.id, b.n FROM {a} {join} {b} ON a.id = b.id");
+        let all = if join == "RIGHT JOIN" { 4 } else { 3 };
+        for (end, expected) in [("", all), ("ORDER BY a.id", all), ("LIMIT 1", 1), ("LIMIT 50", all)] {
+            let rows = in_time(&format!("{sql} {end}")).await.unwrap();
+            assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), expected, "{join} {end}");
+        }
+        // An error in one partition ends the others, and so does a reader that leaves.
+        in_time(&format!("SELECT 1 / (n - 2) FROM ({sql}) d")).await.unwrap_err();
+        let mut rows = ctx.sql(&sql).await.unwrap().execute_stream().await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(60), rows.next()).await.expect("never ends");
+        assert!(first.is_some_and(|rows| rows.is_ok()), "{join}");
+        drop(rows);
+        assert!(in_time(&sql).await.is_ok(), "{join}");
+    }
 }

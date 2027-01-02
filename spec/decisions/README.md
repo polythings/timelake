@@ -127,6 +127,9 @@ missing.
 | 83 | [Only keys that are true reach the rules that rely on them](0083-only-true-keys.md) | Accepted | 2027-01-02 | High | Partly |
 | 85 | [The benchmarks use IoTDB's table model](0085-iotdb-table-model.md) | Accepted | 2027-01-02 | High | Partly |
 | 86 | [The benchmarks keep readings in Cassandra in two layouts](0086-cassandra-layouts.md) | Accepted | 2027-01-02 | Medium | In the repository |
+| 90 | [Joins whose partitions can be skipped give no filter to scans](0090-joins-without-a-wait.md) | Accepted | 2027-01-02 | High | Partly |
+| 91 | [A join is sorted by one side only](0091-one-order-after-a-join.md) | Accepted | 2027-01-02 | High | Partly |
+| 92 | [Columns that NULL is put into don't count as constants](0092-constants-below-outer-joins.md) | Accepted | 2027-01-02 | High | Partly |
 
 <!-- decisions:end -->
 

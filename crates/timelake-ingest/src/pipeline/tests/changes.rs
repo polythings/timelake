@@ -5,7 +5,11 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::*;
+#[cfg(feature = "_broker")]
+use crate::config::Ack;
 use crate::config::WhenReplaced;
+#[cfg(feature = "_broker")]
+use crate::relay::Relay;
 
 /// Permits for all commits that are left.
 const MANY: usize = 1_000;
@@ -172,6 +176,49 @@ async fn a_batch_with_a_value_for_a_dropped_column_is_read_again() {
         assert_eq!((done.rows, done.rejected, done.duplicate), (expected.0, expected.1, false), "{unknown_fields}");
         assert!(done.rejections.iter().all(|rejection| rejection.reason.contains("\"extra\"")), "{done:?}");
         assert_eq!((stored(&dir).await, pipeline.stats().returned), (1 + expected.0 as u64, 1));
+        pipeline.close(LONG).await.unwrap();
+    }
+}
+
+/// A broker sends a message again only to a new connection, and not at all once it is acknowledged. So its input hands
+/// those over again that don't fit the table any more, and it goes on. A correction that is in the table by then counts.
+#[cfg(feature = "_broker")]
+#[tokio::test]
+async fn messages_of_a_broker_are_read_again_when_a_column_is_dropped() {
+    for ack in [Ack::Committed, Ack::Received] {
+        let dir = TempDir::new().unwrap();
+        let permits = Arc::new(Semaphore::new(0));
+        let input = "inputs: [{type: push, name: push, decode: {unknown_fields: ignore}}]\n";
+        let columns = "time:timestamptz, device:string, value:double, extra:double";
+        let fault = Fault::HangUntilPermitted(permits.clone());
+        let (pipeline, table) = start_faulty(&dir, with_columns(&dir, input, columns, "device"), fault).await;
+        let mut relay = Relay::new(pipeline.input("push").unwrap(), ack);
+        let reading = |rest: &str| {
+            let text = format!(r#"{{"time": "2026-01-01T00:00:00Z", "device": "a", {rest}}}"#);
+            Some(Message::new(Payload::Json(text.into())))
+        };
+        for (message, number) in [(reading(r#""value": 1, "extra": 5"#), 1), (reading(r#""value": 2"#), 2)] {
+            relay.take(message, number).await.unwrap();
+            relay.push().await.unwrap();
+        }
+        let flush = flush(&pipeline);
+        table.attempted(1).await;
+        drop_column(&dir, "extra").await;
+        permits.add_permits(MANY);
+        tokio::time::timeout(SOON, flush).await.expect("the pipeline stalls").unwrap().unwrap();
+        // Nobody asks for another commit.
+        for number in [1, 2] {
+            let settled = tokio::time::timeout(SOON, relay.settled()).await.expect("a message isn't settled");
+            assert_eq!(settled, Some(Ok(vec![number])), "{ack:?}");
+        }
+        let both = async {
+            while pipeline.stats().rows < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(SOON, both).await.expect("the first message isn't stored");
+        assert_eq!((stored(&dir).await, pipeline.stats().returned, relay.waiting()), (2, 1, 0), "{ack:?}");
+        assert_eq!(count(&dir, "SELECT CAST(value AS BIGINT) FROM iot.r").await, 2, "{ack:?}");
         pipeline.close(LONG).await.unwrap();
     }
 }

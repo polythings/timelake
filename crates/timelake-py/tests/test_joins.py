@@ -43,6 +43,13 @@ AROUND = (
     "SELECT id, max(k) AS k FROM (SELECT DISTINCT id, k FROM d) e GROUP BY id",
     "SELECT count(*) AS n FROM (SELECT id FROM d UNION SELECT k FROM d) e",
     "SELECT * FROM d WHERE d.id IN (SELECT $column FROM $table)",
+    "SELECT id, k, sum(v) AS v FROM d GROUP BY $sets ORDER BY id, k, v",
+    "SELECT id, count(*) OVER (ORDER BY id) AS n FROM (SELECT id, k FROM d GROUP BY $sets) e",
+    "SELECT e.id, s.v FROM $ordered ORDER BY e.id, s.v",
+    "SELECT s.v, e.id FROM $ordered ORDER BY s.v, e.id",
+    "SELECT e.id, s.v, rank() OVER (ORDER BY e.id, s.v) AS n FROM $ordered",
+    "SELECT id, k, string_agg(CAST(v AS varchar), ',' ORDER BY v) AS l FROM d GROUP BY $sets",
+    "SELECT $key, string_agg(CAST(v AS varchar), ',' ORDER BY v DESC) AS l FROM d GROUP BY $key",
 )
 """What stands around a grouping `d`."""
 
@@ -175,9 +182,11 @@ class Grouped(Query):
     """A random query over rows that have a key of a table below them several times (#747)."""
 
     def by_key(self) -> str:
-        """A grouping by one column, which is a key of its rows."""
+        """A grouping by one column, which is a key of its rows, at times with constants beside it (#764)."""
         source, columns = self.source(1)
         key, other = self.rng.choice(columns), self.rng.choice(columns)
+        if self.rng.random() < 0.15:
+            return select(f"DISTINCT {key} AS id, 1 AS k, 2 AS v", source)
         return select(f"{key} AS id, max({other}) AS k, count(*) AS v", source, "GROUP BY", key)
 
     def several(self, depth: int = 0) -> str:
@@ -206,14 +215,29 @@ class Grouped(Query):
         return select(f"{by[0]} AS id, {by[1]} AS k, {total} AS v", source, where, "GROUP BY", groups)
 
     def sql(self) -> str:
+        table, column = f"x.t{self.rng.randrange(len(SIZES))}", self.rng.choice(COLUMNS)
+        # Two sides with an order of their own (#809). The limit keeps it, and is above the number of rows.
+        sides = [
+            f"({select('*', 'd', 'ORDER BY id LIMIT 99999')}) e",
+            f"({select('*', table, 'ORDER BY v LIMIT 99999')}) s",
+        ]
+        self.rng.shuffle(sides)
+        join = f" {self.rng.choice(['JOIN', 'LEFT JOIN', 'RIGHT JOIN'])} ".join(sides)
         around = Template(self.rng.choice(AROUND)).substitute(
-            table=f"x.t{self.rng.randrange(len(SIZES))}",
-            column=self.rng.choice(COLUMNS),
+            table=table,
+            column=column,
+            ordered=f"{join} ON e.{self.rng.choice(COLUMNS)} = s.{column}",
             kind=self.rng.choice(["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN", *ONLY_LEFT]),
             counted=self.rng.choice(["count(*)", "sum(t.v)", "min(t.id)"]),
             key=self.rng.choice(["id", "id", "id", "k", "id, k", "id, v"]),
+            sets=self.rng.choice(["ROLLUP (id, k)", "ROLLUP (k, id)", "CUBE (id, k)", "GROUPING SETS ((id), (k), ())"]),
         )
         return f"WITH d AS ({self.several()}) {around}"
+
+
+def is_sorted(sql: str) -> bool:
+    """Whether the whole query has an `ORDER BY`, and not only a part in parentheses."""
+    return " ORDER BY " in sql.rpartition(")")[2]
 
 
 def in_order(rows: list[tuple[int | None, ...]]) -> list[tuple[int | None, ...]]:
@@ -244,7 +268,7 @@ def test_joins_give_the_rows_that_duckdb_gives(tmp_path: Path, filters: str):
         expected = duck.execute(sql.replace("LEFT SEMI", "SEMI").replace("LEFT ANTI", "ANTI")).fetchall()
         rows = [tuple(row.values()) for row in pa.table(lake.sql(sql)).to_pylist()]
         # A query is sorted by all of its columns, or by none.
-        if " FROM d ORDER BY" not in sql:
+        if not is_sorted(sql):
             rows, expected = in_order(rows), in_order(expected)
         if rows != expected:
             wrong.append(f"{len(rows)} rows, not {len(expected)}: {sql}")
