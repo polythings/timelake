@@ -3,7 +3,7 @@ number: 36
 title: Ingestion and rules
 area: Services
 status: in-progress
-updated: 2026-12-26
+updated: 2027-01-02
 versions: [unreleased]
 related: [2, 11, 14, 37, 42]
 issues: [48, 109, 110, 113, 270, 426, 482, 483, 484, 485, 486, 488, 490, 492, 493, 704]
@@ -11,7 +11,7 @@ issues: [48, 109, 110, 113, 270, 426, 482, 483, 484, 485, 486, 488, 490, 492, 49
 
 # 36. Ingestion and rules
 
-**In progress** · updated 2026-12-26 · versions unreleased · milestones: [Seconds-fresh data and ingestion](milestones/fresh-data.md), [Technical preview](milestones/technical-preview.md)
+**In progress** · updated 2027-01-02 · versions unreleased · milestones: [Seconds-fresh data and ingestion](milestones/fresh-data.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 2](0002-commits.md), [spec 11](0011-appends.md), [spec 14](0014-hot-tier.md), [spec 37](0037-data-to-events.md), [spec 42](0042-edge-gateway.md)
 · decision records: [Within a process, one look at a time holds what the rules remember](decisions/0038-one-look-at-a-part.md), [A batch that doesn't fit a changed table is read again](decisions/0052-batches-read-again.md)
 
@@ -271,6 +271,27 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
     another shard is a dead letter: the library sends it again, but another program that packs records may not, and
     then it would be missing without a trace. A decoder of one's own gets the records of a key in order, which leaves
     room for formats with state.
+- **MQTT** (`mqtt.rs`, feature `mqtt`, off by default, version 3.1.1): messages have no id, since the protocol has none
+  that lasts. One is acknowledged (QoS 1) in the order of arrival, once it is committed or, with `ack: received`, once
+  the pipeline has it. The broker keeps the session, so it sends what wasn't acknowledged again, and `dedup` leaves one
+  copy. A broker waits after 20 or so messages, which would be one commit per `buffer.max_age`: when `in_flight`
+  messages wait and none come for 100 ms, the pipeline commits at once. While the pipeline is full nothing is read.
+  Parts of a topic become fields (`plants/{site}/{device}`). Every message is settled, also one that is too large, or
+  the broker would send it for ever. The client is `rumqttc-v4-next`, the maintained fork of `rumqttc`.
+  - A batch that a changed table gives back is handed over again by the input, which keeps the messages until they are
+    stored: the broker would send them only to a new connection, or never if they are acknowledged. They count as
+    inserted when they first were, so an earlier reading doesn't replace a correction that was stored in between.
+  - A broker that has forgotten the session says so when the input connects again. That is reported as a gap, as with a
+    stream. It says so only to the first connection after that: if one has reached the broker and its answer didn't
+    arrive, the report is that it may have, and the input subscribes again, or it would get nothing from the new
+    session. After a start it could also be the first time, so it is only in the log. Most other losses can't be
+    noticed: messages with QoS 0, and those that a broker drops since its queue is full. The page says that no reported
+    gap doesn't mean that nothing was lost.
+- **Messages of a broker** go to the pipeline in batches of what is there at the moment, up to 1,000 or 1 MiB
+  (`relay.rs`), since each batch is decoded by a task of its own and gets a receipt. They keep their places: a rejected
+  record is rejected alone with its message's source, and a message that can't be read doesn't touch the others. Lines
+  of one point are joined within a message only, since which messages come together is a matter of time. They are
+  acknowledged in the order they came, so none is acknowledged while an earlier one isn't committed.
 - **As a service** (`service.rs`, `main.rs`, feature `service`): the program `timelake-ingest FILE` opens the inputs
   and answers `/health`, `/ready`, and `/metrics` at an address of its own, whose connections have limits too
   (`timelake-service`). On SIGTERM it takes no more requests, commits, answers those that wait, and exits. A second signal, or
@@ -973,3 +994,4 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
   clock leave alone the states of a table that was replaced ([#704](https://github.com/polythings/timelake/issues/704))
 - 2026-12-26: rows that were read before a column was dropped, or changed its type, don't stop the pipeline any more:
   their batch is read again ([#701](https://github.com/polythings/timelake/issues/701))
+- 2027-01-02: the MQTT input, behind a feature that is off by default

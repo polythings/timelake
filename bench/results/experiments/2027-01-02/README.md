@@ -4,4 +4,8 @@
 - [What it costs to forget keys and constants that aren't true](true-keys/README.md) ([decision 83](../../../../spec/decisions/0083-only-true-keys.md))
 - [IoTDB's table model and its tree model with the same rows](iotdb-models/README.md) ([decision 85](../../../../spec/decisions/0085-iotdb-table-model.md))
 - [A row for each value and a row for each reading in Cassandra](cassandra-layouts/README.md) ([decision 86](../../../../spec/decisions/0086-cassandra-layouts.md))
+<<<<<<< HEAD
 - [Whether anything has arrived lately](recent/README.md) ([decision 87](../../../../spec/decisions/0087-what-needs-no-older-rows.md))
+=======
+- [What it costs to take the filter from joins that could wait for ever](join-waits/README.md) ([decision 90](../../../../spec/decisions/0090-joins-without-a-wait.md))
+>>>>>>> origin/main

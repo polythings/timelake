@@ -1,0 +1,29 @@
+"""What joins cost without their filter: times.py.txt NAME. Prints the median and the least of 15 runs, in ms."""
+import statistics as st
+import sys
+import tempfile
+import time
+
+import numpy as np
+import pyarrow as pa
+
+import timelake
+
+N = 5_000_000
+A="(SELECT l.id FROM x.ids l JOIN x.few r ON l.id < r.id) a"
+O="(SELECT l.id FROM x.few l JOIN x.few r ON l.id < r.id) o"
+C=lambda by,where="":f"(SELECT m.{by} AS id, count(*) AS n, avg(m.value) AS v FROM x.readings m LEFT JOIN {O} ON m.{by} = o.id {where} GROUP BY m.{by}) c"
+Q={
+"affected, sorted by id":f"SELECT a.id, b.n, b.v FROM {A} JOIN (SELECT c.id, c.n, c.v FROM x.few f JOIN {C('device')} ON f.id = c.id) b ON a.id = b.id",
+"affected, scattered":f"SELECT a.id, b.n, b.v FROM {A} JOIN (SELECT c.id, c.n, c.v FROM x.few f JOIN {C('scattered')} ON f.id = c.id) b ON a.id = b.id",
+"its lower join alone":f"SELECT c.id, c.n, c.v FROM x.few f JOIN {C('device')} ON f.id = c.id",
+}
+with tempfile.TemporaryDirectory() as d:
+    l=timelake.Lake(d,settings={"timelake.query_timeout":"20s"}); at=np.arange(N)
+    for name,t in {"readings":pa.table({"device":at//10,"scattered":np.random.default_rng(2).integers(0,N//10,N),"value":np.random.default_rng(1).random(N)}),"few":pa.table({"id":np.arange(20)*1000}),"ids":pa.table({"id":np.arange(400)*50})}.items(): l.create_table(f"x.{name}",t.schema).append(t)
+    for n,q in Q.items():
+        plan="\n".join(pa.table(l.sql("EXPLAIN "+q))["plan"].to_pylist()); ts=[]
+        for _ in range(15):
+            b=time.perf_counter(); rows=pa.table(l.sql(q)).num_rows; ts.append((time.perf_counter()-b)*1000)
+        print(f"{sys.argv[1]:5} {n:24} {st.median(ts):7.1f} {min(ts):7.1f} ms, {rows} rows, filters {plan.count('DynamicFilter')}, partitioned {plan.count('mode=Partitioned, join_type')}, collected {plan.count('mode=CollectLeft')}",flush=True)
+        if len(sys.argv)>2: print(plan[plan.index("Exec"):][:2500])
