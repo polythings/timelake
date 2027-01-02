@@ -804,5 +804,18 @@
     "summary": "In a run with a limit, the narrowest rollup comes first. Those that are narrower than the one that has waited longest get up to half of the limit. Then that one has its turn with all that is left, and a step at least. So it is computed from what the narrower ones just got, and no rollup waits forever. A rollup whose refresh failed comes after all others until it has newer buckets, so it doesn't take their time.",
     "specs": [27],
     "issues": [808]
+  },
+  {
+    "number": 92,
+    "slug": "0092-constants-below-outer-joins",
+    "title": "Columns that NULL is put into don't count as constants",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2027-01-02",
+    "confidence": "high",
+    "rawData": "some",
+    "summary": "A step that says less goes below each outer join and grouping set whose input has something to forget, right before the rule that leaves out sorts (`query/null_padding.rs`). At the start of the physical plan would be too early: the scan learns only later that `WHERE k = 2` leaves one value of `k`, and one of 20,000 queries stayed wrong.",
+    "specs": [23],
+    "issues": [764, 795]
   }
 ]

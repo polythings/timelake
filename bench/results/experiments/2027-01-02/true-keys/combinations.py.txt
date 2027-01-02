@@ -1,0 +1,41 @@
+"""shapes.py OUT: every query above padded joins and grouping sets, against DuckDB; one line each with ok, WRONG, or ERROR"""
+import sys,itertools,tempfile,collections,duckdb,pyarrow as pa,timelake
+duck=duckdb.connect(); out=open(sys.argv[1],"w"); n=collections.Counter(); seen=collections.Counter()
+T="(VALUES (1, 2, 5), (2, 2, 4), (2, 2, 7), (3, 1, 6), (1, 2, 1)) t(id, k, v)"
+SIDES={"const":f"(SELECT id, 2 AS k, v FROM {T})","filtered":f"(SELECT id, k, v FROM {T} WHERE k = 2)",
+ "const, by v":f"(SELECT id, 2 AS k, v FROM {T} ORDER BY v, id LIMIT 9)","filtered, by k, v":f"(SELECT id, k, v FROM {T} WHERE k = 2 ORDER BY k, v, id LIMIT 9)",
+ "filtered, by id":f"(SELECT id, k, v FROM {T} WHERE k = 2 ORDER BY id, v LIMIT 9)","computed":f"(SELECT id, coalesce(k, 2) AS k, v FROM {T} WHERE coalesce(k, 2) = 2 ORDER BY v, id LIMIT 9)",
+ "equal":f"(SELECT id, id AS k, v FROM {T} ORDER BY id, v LIMIT 9)","grouped":f"(SELECT id, 2 AS k, max(v) AS v FROM {T} GROUP BY id ORDER BY id LIMIT 9)"}
+A="(VALUES (1, 1), (3, 2), (2, 2), (4, 1), (1, 3)) a(id, k)"
+ONS=["a.id = b.id","a.k = b.k","a.id = b.id AND a.k = b.k","a.id = b.v","a.id > b.id + 1"]
+ABOVE=["SELECT b.k, b.v, a.id FROM {} ORDER BY b.k NULLS FIRST, b.v, a.id, a.k","SELECT b.k, a.id FROM {} ORDER BY b.k, b.v DESC, a.id LIMIT 3",
+ "SELECT b.k, b.v, count(*) OVER (ORDER BY b.k) AS n, a.id FROM {}","SELECT b.k, b.v, rank() OVER (PARTITION BY b.k ORDER BY b.v) AS n FROM {}","SELECT b.v, sum(a.id) OVER (ORDER BY b.k, b.v) AS n FROM {}",
+ "SELECT b.k, string_agg(CAST(b.v AS varchar), ',' ORDER BY b.v) AS l FROM {} GROUP BY b.k","SELECT string_agg(CAST(a.id AS varchar), ',' ORDER BY b.k, b.v, a.id, a.k) AS l FROM {}",
+ "SELECT b.k, a.k AS y, string_agg(CAST(b.v AS varchar), ',' ORDER BY b.k, b.v DESC) AS l FROM {} GROUP BY ROLLUP (b.k, a.k)","SELECT b.k, count(*) AS n FROM {} GROUP BY b.k ORDER BY b.k",
+ "SELECT b.k, c.v FROM {} LEFT JOIN (SELECT 2 AS k, v FROM (VALUES (3), (1)) u(v)) c ON c.k = b.k ORDER BY b.k, c.v, a.id"]
+SETS=["SELECT {g}, string_agg(CAST(v AS varchar), ',' ORDER BY {o}) AS l FROM {s} b GROUP BY {by}","SELECT {g}, count(*) AS n, count(DISTINCT v) AS m FROM {s} b GROUP BY {by} ORDER BY {g}",
+ "SELECT {g}, n, sum(n) OVER (ORDER BY {g}) AS m FROM (SELECT {g}, count(*) AS n FROM {s} b GROUP BY {by}) e"]
+Q=[]
+for (sn,s),j,on,ab in itertools.product(SIDES.items(),["LEFT","RIGHT","FULL","INNER","SWAPPED LEFT"],ONS,ABOVE):
+    if j=="FULL" and ">" in on: continue
+    f=f"{s} b LEFT JOIN {A} ON {on}" if j=="SWAPPED LEFT" else f"{A} {j} JOIN {s} b ON {on}"
+    Q.append(ab.format(f))
+for (sn,s),t,by,o in itertools.product(SIDES.items(),SETS,["ROLLUP (k, id)","CUBE (k, id)","GROUPING SETS ((k), (id), ())"],["v","k, v","v DESC"]):
+    if "{o}" in t or o=="v": Q.append(t.format(g="k, id",o=o,s=s,by=by))
+key=lambda r:[(x is None,x if x is not None else 0) for x in r]
+CONF=[(p,h) for p in ("1","4") for h in ("true","false")]
+d=tempfile.mkdtemp(); lakes=[timelake.Lake(d,settings={"datafusion.execution.target_partitions":p,"datafusion.optimizer.prefer_hash_join":h,"timelake.query_timeout":"20s"}) for p,h in CONF]
+for i,q in enumerate(Q):
+    w=duck.execute(q).fetchall(); ordered=" ORDER BY" in q.rsplit(")",1)[1]
+    for c,l in zip(CONF,lakes):
+        try:
+            t=pa.table(l.sql(q)); g=list(zip(*[x.to_pylist() for x in t.columns]))
+            if ordered and "LIMIT 3" not in q and "ORDER BY b.k, b.v DESC, a.id" not in q: st="ok" if g==w else "WRONG"
+            else: st="ok" if sorted(g,key=key)==sorted(w,key=key) else "WRONG"
+            e=""
+        except Exception as x: st,e="ERROR",str(x).replace("\n"," ")
+        n[st]+=1; print(i,*c,st,q,"|",e[:200],file=out)
+        if st!="ok":
+            seen[st,c]+=1
+            if seen[st,c]<=3: print("  ",st,c,q,e[:200], "" if e else (g[:6],w[:6]))
+print("===",len(Q),"queries, 4 settings:",dict(n),{f"{a} {b}":v for (a,b),v in seen.items()})

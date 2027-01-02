@@ -128,6 +128,7 @@ missing.
 | 85 | [The benchmarks use IoTDB's table model](0085-iotdb-table-model.md) | Accepted | 2027-01-02 | High | Partly |
 | 86 | [The benchmarks keep readings in Cassandra in two layouts](0086-cassandra-layouts.md) | Accepted | 2027-01-02 | Medium | In the repository |
 | 89 | [Narrower rollups come before the one that has waited longest](0089-narrower-rollups-first.md) | Accepted | 2027-01-02 | High | In the repository |
+| 92 | [Columns that NULL is put into don't count as constants](0092-constants-below-outer-joins.md) | Accepted | 2027-01-02 | High | Partly |
 
 <!-- decisions:end -->
 

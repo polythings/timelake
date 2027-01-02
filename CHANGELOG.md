@@ -318,6 +318,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   `SELECT DISTINCT id` over them could return an `id` twice, a join by `id` could find too few rows, `ORDER BY id, x`
   could leave `x` unsorted, `sum(DISTINCT x)` could be per `x`, and `sum(x) OVER (ORDER BY id)` could differ between rows
   of one `id`.
+- Sorting by a column with one value only, such as `2 AS k` or one with `WHERE k = 2`, did nothing above steps that put NULL
+  beside that value: an outer join ([#764](https://github.com/polythings/timelake/issues/764)), and `GROUP BY ROLLUP`,
+  `CUBE`, or `GROUPING SETS` ([#795](https://github.com/polythings/timelake/issues/795)). `ORDER BY k` gave the wrong
+  order, and `count(*) OVER (ORDER BY k)` wrong numbers, without an error. 0.7.0 is affected. This comes from DataFusion,
+  too.
 - A change without new rows, made on a machine whose clock is more than a minute behind, could make a table unreadable for
   Timelake, Spark, and other engines that use Iceberg for Java ([#744](https://github.com/polythings/timelake/issues/744)).
   With 0.7.0 and older, `alter`, `rollback`, `upgrade`, and a `maintain` that only expires snapshots, as with
