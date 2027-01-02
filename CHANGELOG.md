@@ -130,6 +130,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   long that takes, and a second process can take over. As long as the stream still has the records, nothing is lost, and
   rows are written twice only in [two cases](https://timelake.dev/docs/ingestion/kinesis#when-rows-are-written-twice).
   Records that the stream had deleted before they were read are reported.
+- `timelake-ingest` reads the topics of an MQTT broker, with the feature `mqtt`, which is off by default
+  ([docs](https://timelake.dev/docs/ingestion/mqtt)): parts of a topic can be columns
+  (`plants/{site}/{device}/telemetry`), and a message is acknowledged once its rows are committed. A broker that has
+  forgotten the input's session, and so the messages it kept for it, is reported.
 - `timelake-ingest` acknowledges a batch once it is committed, and merges small files after that. The next batches are
   committed meanwhile, until a table is `limits.max_commits_behind` (16) commits behind
   ([docs](https://timelake.dev/docs/ingestion#compaction-after-a-commit)).
@@ -327,6 +331,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   `CUBE`, or `GROUPING SETS` ([#795](https://github.com/polythings/timelake/issues/795)). `ORDER BY k` gave the wrong
   order, and `count(*) OVER (ORDER BY k)` wrong numbers, without an error. 0.7.0 is affected. This comes from DataFusion,
   too.
+- After a join of two sides with an order of their own, such as `(SELECT … ORDER BY ts DESC LIMIT 12) r JOIN (SELECT …
+  ORDER BY site LIMIT 6) d`, `ORDER BY r.ts DESC, d.site` left rows with the same `ts` unsorted by `site`
+  ([#809](https://github.com/polythings/timelake/issues/809)). With `LIMIT` they could be the wrong rows, and `rank()` or
+  a running sum over that order had wrong numbers, without an error. 0.7.0 is affected. This comes from DataFusion, too.
 - A change without new rows, made on a machine whose clock is more than a minute behind, could make a table unreadable for
   Timelake, Spark, and other engines that use Iceberg for Java ([#744](https://github.com/polythings/timelake/issues/744)).
   With 0.7.0 and older, `alter`, `rollback`, `upgrade`, and a `maintain` that only expires snapshots, as with

@@ -6,3 +6,4 @@
 - [A row for each value and a row for each reading in Cassandra](cassandra-layouts/README.md) ([decision 86](../../../../spec/decisions/0086-cassandra-layouts.md))
 - [A wide rollup that waited longest, in a run with a limit of time](rollup-order/README.md) (#808, [decision 89](../../../../spec/decisions/0089-narrower-rollups-first.md))
 - [What it costs to take the filter from joins that could wait for ever](join-waits/README.md) ([decision 90](../../../../spec/decisions/0090-joins-without-a-wait.md))
+- [What it costs to sort a join by both sides](join-order/README.md) ([decision 91](../../../../spec/decisions/0091-one-order-after-a-join.md))
