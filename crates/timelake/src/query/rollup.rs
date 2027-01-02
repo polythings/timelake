@@ -289,7 +289,33 @@ fn in_part(part: &Part, time: &str, tz: Option<&Arc<str>>) -> Result<Option<Expr
         }
         and(among(changes, time));
     }
+    if let Some(keys) = &part.keys {
+        let from = keys.from.iter().map(|from| is_beside(&keys.names, from, false));
+        for side in from.chain(keys.until.iter().map(|until| is_beside(&keys.names, until, true))) {
+            and(side);
+        }
+    }
     Ok(filter)
+}
+
+/// Whether the columns `names` come `before` the `values`, which have no null, or not. A null comes after all values. Written
+/// so that the bounds of a file's columns can answer it.
+fn is_beside(names: &[String], values: &[ScalarValue], before: bool) -> Expr {
+    let mut out: Option<Expr> = None;
+    for (i, (name, value)) in names.iter().zip(values).enumerate().rev() {
+        let value = || Expr::Literal(value.clone(), None);
+        let is_last = i + 1 == names.len();
+        let here = match (before, is_last) {
+            (true, _) => ident(name).lt(value()),
+            (false, true) => ident(name).gt_eq(value()).or(ident(name).is_null()),
+            (false, false) => ident(name).gt(value()).or(ident(name).is_null()),
+        };
+        out = Some(match out {
+            Some(next) => here.or(ident(name).eq(value()).and(next)),
+            None => here,
+        });
+    }
+    out.unwrap_or_else(|| lit(!before))
 }
 
 /// The `columns` of the rows of `rollup` that a refresh compares with those it computes for `part`.

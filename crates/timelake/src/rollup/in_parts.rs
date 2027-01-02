@@ -128,13 +128,16 @@ async fn parts_have_as_many_rows_as_the_whole() {
     assert_eq!(rows, whole);
 }
 
-/// Refreshes `iot.r_hour` in steps of about a day, by a process of its own.
-async fn in_steps(store: Arc<FaultyStore>) -> Result<Refresh> {
+/// Refreshes `iot.r_hour` in steps of about a day, by a process of its own, with queries that give about `rows_at_once`
+/// rows: with few, each is for some of the series.
+async fn in_steps(store: Arc<FaultyStore>, rows_at_once: usize) -> Result<Refresh> {
     let lake = Lake::with_storage(Storage::from_store(store, "memory://test").refresh_in(3), "memory://test/wh");
-    let name = "iot.r_hour".parse().unwrap();
-    let done = refresh(&lake, &name, None, RollupRefresh::Always, None, Limits::default()).await;
+    let (name, mut done) = ("iot.r_hour".parse().unwrap(), Refresh::default());
+    let (mode, limits, creation) = (RollupRefresh::Always, Limits::default(), Creation::TakenOver);
+    let of = RefreshOf { lake: &lake, name: &name, mode, search: None, limits, rows_at_once, creation };
+    let ended = of.run(None, &mut done).await;
     crate::flush().await;
-    done
+    ended.map(|()| done)
 }
 
 /// A refresh is killed at any of its requests. No answer is wrong then, also with late rows and deletes that come before
@@ -142,7 +145,7 @@ async fn in_steps(store: Arc<FaultyStore>) -> Result<Refresh> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refresh_that_is_killed_goes_on_after_its_last_step() {
     let store = loaded().await;
-    let whole = in_steps(store.fork()).await.unwrap().rows;
+    let whole = in_steps(store.fork(), 1).await.unwrap().rows;
     let mut went_on = HashSet::new();
     let cases = futures::stream::iter(1..).map(|request| tokio::spawn(killed_at(request, store.fork(), whole)));
     let mut cases = cases.buffered(crate::testing::half_of_the_cores());
@@ -156,7 +159,7 @@ async fn a_refresh_that_is_killed_goes_on_after_its_last_step() {
 /// if it was through before. A refresh in one go computes `whole` rows.
 async fn killed_at(request: usize, store: Arc<FaultyStore>, whole: u64) -> Option<Option<i64>> {
     let mut held = store.hold_request(request);
-    let run = tokio::spawn(in_steps(Arc::clone(&store)));
+    let run = tokio::spawn(in_steps(Arc::clone(&store), 1));
     let ended = async {
         while !run.is_finished() {
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -176,7 +179,7 @@ async fn killed_at(request: usize, store: Arc<FaultyStore>, whole: u64) -> Optio
     let came = back_to(&store, "r_hour").await;
 
     let changed = store.fork();
-    let rows = in_steps(Arc::clone(&store)).await.unwrap().rows;
+    let rows = in_steps(Arc::clone(&store), 1).await.unwrap().rows;
     assert!(rows <= whole && (came.is_none() || rows < whole), "{case}: {rows} of {whole} rows, from {came:?}");
     check_answers(&store, &case).await;
     assert_eq!(back_to(&store, "r_hour").await, None, "{case}");
@@ -189,7 +192,7 @@ async fn killed_at(request: usize, store: Arc<FaultyStore>, whole: u64) -> Optio
     super::deleted_rows::change_rows(&changed, gone, &[]).await;
     let case = format!("{case}, with changes");
     check_answers(&changed, &case).await;
-    in_steps(Arc::clone(&changed)).await.unwrap();
+    in_steps(Arc::clone(&changed), 1).await.unwrap();
     check_answers(&changed, &case).await;
     refresh_only(&changed).await;
     check_buckets(&changed, &case).await;
@@ -1040,9 +1043,9 @@ async fn step_in_parts(store: &Arc<FaultyStore>, step: usize, pick: &mut impl Fn
         _ => {
             if pick(2) == 0 {
                 // By a process with short steps, killed after some.
-                let request = 1 + pick(200);
+                let (request, rows_at_once) = (1 + pick(200), [1, 3, ROWS_AT_ONCE][pick(3)]);
                 let mut held = store.hold_request(request);
-                let run = tokio::spawn(in_steps(Arc::clone(store)));
+                let run = tokio::spawn(in_steps(Arc::clone(store), rows_at_once));
                 let ended = async {
                     while !run.is_finished() {
                         tokio::time::sleep(Duration::from_millis(2)).await;
@@ -1054,7 +1057,9 @@ async fn step_in_parts(store: &Arc<FaultyStore>, step: usize, pick: &mut impl Fn
                 std::mem::drop(held);
                 store.cut(None);
                 crate::flush().await;
-                return format!("a refresh in steps, killed at request {request}: {killed}");
+                return format!(
+                    "a refresh in steps, {rows_at_once} rows at once, killed at request {request}: {killed}"
+                );
             }
             let request = 1 + pick(120);
             let mut held = store.hold_request(request);

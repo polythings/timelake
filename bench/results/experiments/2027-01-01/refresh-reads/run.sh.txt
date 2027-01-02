@@ -1,0 +1,10 @@
+# Starts the proxy and runs reads.py: bash run.sh.txt [arguments of reads.py after the folder]
+set -eo pipefail
+here=$(cd "$(dirname "$0")" && pwd); work=${WORK:-/work/tmp/refresh-reads}; mkdir -p "$work/proxy"
+cp "$here/proxy.go.txt" "$work/proxy/main.go"
+(cd "$work/proxy" && { [ -f go.mod ] || go mod init proxy 2> /dev/null; } && go build -o proxy .)
+port=${PORT:-9100}
+"$work/proxy/proxy" -listen "127.0.0.1:$port" -delay "${DELAY:-15ms}" ${LOG:+-log} 2> "$work/proxy-$port.log" & proxy=$!
+trap 'kill $proxy; rm -rf "$work/files-$port"' EXIT
+sleep 1
+uv run --no-sync python "$here/reads.py.txt" "$work/files-$port" --proxy "http://127.0.0.1:$port" "$@"
