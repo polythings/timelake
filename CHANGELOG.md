@@ -130,6 +130,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   long that takes, and a second process can take over. As long as the stream still has the records, nothing is lost, and
   rows are written twice only in [two cases](https://timelake.dev/docs/ingestion/kinesis#when-rows-are-written-twice).
   Records that the stream had deleted before they were read are reported.
+- `timelake-ingest` reads the topics of an MQTT broker, with the feature `mqtt`, which is off by default
+  ([docs](https://timelake.dev/docs/ingestion/mqtt)): parts of a topic can be columns
+  (`plants/{site}/{device}/telemetry`), and a message is acknowledged once its rows are committed. A broker that has
+  forgotten the input's session, and so the messages it kept for it, is reported.
 - `timelake-ingest` acknowledges a batch once it is committed, and merges small files after that. The next batches are
   committed meanwhile, until a table is `limits.max_commits_behind` (16) commits behind
   ([docs](https://timelake.dev/docs/ingestion#compaction-after-a-commit)).
