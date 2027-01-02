@@ -1,0 +1,8 @@
+2 rows, last 24 h, 1000 parts=false peak MiB [658, 663, 666]
+2 rows, last 24 h, 1000 parts=true peak MiB [658, 695, 698]
+2 each, last 24 h, all parts=false peak MiB [822, 830, 849]
+2 each, last 24 h, all parts=true peak MiB [983, 1034, 1113]
+8 rows, last 24 h, 1000 parts=false peak MiB [673, 676, 677]
+8 rows, last 24 h, 1000 parts=true peak MiB [698, 703, 716]
+8 each, last 24 h, all parts=false peak MiB [719, 764, 788]
+8 each, last 24 h, all parts=true peak MiB [919, 937, 1049]

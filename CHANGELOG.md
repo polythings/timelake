@@ -1048,6 +1048,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   to 48 ms instead of 63 to 130, or of 2,070. `SELECT EXISTS (…)` works,
   too: before, only `WHERE EXISTS` did. The new setting `last-value-index-queries` turns off all that SQL reads from the
   index, also for the newest row of each series.
+- When files are merged to remove copies, several partitions read the row groups of a large file at the same time, and not one after
+  the other. In a table on S3 that gets a new file each minute and some rows late, the first query of raw rows of 1,000 out of
+  10,000 series over 6 hours takes 386 ms instead of 852 with 8 cores. Repeated ones take about as long as before. The new
+  setting `read-dedup-in-parts` is `auto`, which leaves files whole in a session with a `memory-limit`, since parts take more
+  memory. `false` turns it off.
 - Queries of many series, such as `tag IN (<100 tags>)` over a day, find the rows of these series first and decode only those
   of the other columns. A chart of 1,000 out of 20,000 series from a 1-minute rollup on S3 takes 362 ms instead of 578 with
   2 cores, and 169 instead of 346 when repeated. Queries of a few series stay as they were. The new setting
