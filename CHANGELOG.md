@@ -1045,7 +1045,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   ([#66](https://github.com/polythings/timelake/issues/66)). Their files are merged with each other, and go into the day's file when they have
   25 percent of its size, or when none has come for `compact-cold-after`. With 20 percent late rows, a load of 12 million rows takes 5.4 s
   instead of 27.5 and rewrites 93 MB instead of 908. While late rows wait, queries still count copies once, but one that
-  reads all of such a day takes longer: 260 ms instead of 29 in that load. The new setting `compact-late-percent` changes the share,
+  reads all of such a day takes longer: 4 times as long with one core, and 7 to 14 times with eight
+  ([#833](https://github.com/polythings/timelake/issues/833)). The new setting `compact-late-percent` changes the share,
   and `off` brings back the rewrite each time. `timelake maintain` merges them right away, as before.
 - Queries about what has arrived read the last-value index instead of data files: whether there is a row since some time
   (`LIMIT 1`, `EXISTS`), `max(time)`, of all or for each series, which series have rows, and how many (`count(DISTINCT tag)`)

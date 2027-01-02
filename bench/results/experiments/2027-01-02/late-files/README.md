@@ -18,6 +18,8 @@ every second series first, and then the others from the first day on.
   appends, and `maintain` after every 6th.
   The second part repeats `off` and 25% with the final code, in which another append merges the last late files when
   several write. Here only one does.
+- `reads.md`: reads with 1, 2, and 8 cores while late files wait, and after they were merged, with the ways to remove copies, and with 7
+  times the series. With main of #820. `cores 0-7` are all eight.
 - `late.rs.txt`: the program.
 - `variants.patch.txt`: the change at the time of the runs, with the options that weren't chosen: `LATE_COUNT` is a number of files,
   `LATE_WAIT` leaves out the tiers, and `LATE_MIN` is the number of files of a tier.
@@ -29,4 +31,5 @@ batches of `readings` that `timebench` appends (`harness.Writer.commit`) as Arro
 late DATA LAKE "tier, share 25" - compact-late-percent=25
 STOP=90 LATE_COUNT=8 late DATA LAKE "count 8" -
 late DATA LAKE "off" rollup compact-late-percent=off
+STOP=90 KEEP=1 COPIES=7 late DATA LAKE x - && taskset -c 0,1 late read LAKE "waiting, 2 cores"
 ```

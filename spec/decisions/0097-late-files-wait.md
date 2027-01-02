@@ -6,7 +6,7 @@ decided: 2027-01-02
 confidence: medium
 raw-data: all
 specs: [12, 19, 20]
-issues: [66]
+issues: [66, 833]
 ---
 
 # 97. Late rows wait beside the file of their day
@@ -63,6 +63,30 @@ differ by at most 9%.
 Reading such a day whole takes 9 times as long, because the query has to look for copies. At the end of the load, the day was one file again
 with the tiers (30 ms), but not with a number of files: fewer than that were left, and nothing merged them (268 ms).
 
+**The price in more detail,** with main of #820, which reads large files in parts, and the table as it is after 90 commits. An aggregate of each
+series over the whole day, in ms:
+
+| | 1 core | 2 cores | 8 cores |
+|---|---:|---:|---:|
+| 6 million rows, late files merged | 161 | 84 | 32 |
+| They wait, `read-dedup-in-parts` on | 623 | 411 | 223 |
+| They wait, off | 621 | 444 | 281 |
+| They wait, `keys-first` | 709 | 435 | 212 |
+| With 2% late rows, they wait, on | 596 | 405 | 200 |
+| 43 million rows (a file of 97 MB), merged | 1,100 | 562 | 172 |
+| They wait, `read-dedup-in-parts` on | 4,701 | 3,579 | 2,482 |
+| They wait, off | 4,706 | 3,491 | 2,673 |
+| They wait, `keys-first` | 5,488 | 3,059 | 1,567 |
+
+So it is 4 times as long with one core, and 7 to 14 times with eight, and more so in a larger day. Reading in parts helps little. Of the
+656 ms in one run with one core, reading took 118, aggregating 90, and the step that removes copies 32. The other 410 aren't
+counted by any step, and can only be the merge, which compares every row of the day. Only 131 of the 6.18 million rows were older copies. The current
+day costs the same, with or without this change. [#833](https://github.com/polythings/timelake/issues/833) is about a read
+whose cost grows with the late rows instead of with the day.
+
+This lasts as long as late files wait: for the days that late rows still come for, and after the last one for `compact-cold-after` or 68
+commits.
+
 **With a rollup** of 1 minute, refreshed at each commit, and 20% late rows: 55.2 s with `off`, 32.5 s with 25%. The rollup had the same rows
 with both.
 
@@ -104,6 +128,6 @@ scale.
 
 ## What would change our mind
 
-- Queries over whole days that are over, run all the time on tables with steady late rows: then a smaller share, or a faster
-  search for copies when few rows are late.
+- Queries over whole days that are over, run all the time on tables with steady late rows, for which the time of the writes matters less:
+  there, `off` is better until #833 is done.
 - Maintenance in a process of its own as the usual way: it should then wait for late files by the same rule.

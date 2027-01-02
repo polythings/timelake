@@ -894,6 +894,6 @@
     "rawData": "all",
     "summary": "Late files are merged among themselves, and go into the day's file at 25% of its size (`compact-late-percent`), or when the day has got no file for `compact-cold-after`. This writes a tenth of the bytes that a rewrite at each commit does, with no more files than before. A number of files writes more the larger the day is, and leaves the last files for good. Shares of 10% and 25% are equal for late rows, and 25% is better for a load of history. The price is that a query over a whole day is slower while its late rows wait.",
     "specs": [12, 19, 20],
-    "issues": [66]
+    "issues": [66, 833]
   }
 ]
