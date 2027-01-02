@@ -88,7 +88,7 @@ def late_windows(table: pa.Table, minutes: int, late: Late, twice: int, seed: in
     window = pc.cast(table["time"], pa.int64()).to_numpy() // (minutes * 60_000_000)
     rows = np.arange(len(window))
     arrives = window
-    if late.percent:
+    if late.percent and late.hours:
         arrives = window + late.windows(rng, len(window)) * LATE_STEP_MINUTES // minutes
     again = rows[rng.random(len(window)) < twice / 100]
     rows = np.concatenate([rows, again])
