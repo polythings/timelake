@@ -741,6 +741,19 @@
     "issues": []
   },
   {
+    "number": 82,
+    "slug": "0082-open-files-of-the-process",
+    "title": "A temporary file is open only for one block, and a process reads 64 at once",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2027-01-02",
+    "confidence": "high",
+    "rawData": "all",
+    "summary": "A temporary file is open only while one block of it is written or read, and all queries of the process together read 64 blocks at once at most. That holds for every plan, since no operator of a query can keep a file open. Keeping the last files open wasn't faster, and needs a list that all threads share.",
+    "specs": [21, 27],
+    "issues": [792]
+  },
+  {
     "number": 85,
     "slug": "0085-iotdb-table-model",
     "title": "The benchmarks use IoTDB's table model",

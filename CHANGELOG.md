@@ -270,9 +270,15 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 ### Fixed
 
 - A query or a refresh under a memory limit no longer runs out of open files where a process may have few, such as 1,024
-  in a serverless function. Each temporary file was open until the query ended. Now it is open only while it is written or
-  read, and a query reads 256 of them at once at most (new setting `max-open-spill-files`). If there is still none left, the
-  error says what to change ([#785](https://github.com/polythings/timelake/issues/785)).
+  in a serverless function. Each temporary file was open until the query ended, and where many data files overlap, twice. Now
+  one is open only while a part of it is written or read, and a process reads 64 of them at once at most. If there is still
+  none left, the error says what to change ([#785](https://github.com/polythings/timelake/issues/785),
+  [#792](https://github.com/polythings/timelake/issues/792)). A query merges 256 temporary files at once at most (new setting
+  `max-merged-spill-files`), so a large sort no longer runs out of memory for their buffers.
+- If the disk for temporary files is full, the error says so and what to change. A refresh tries again with smaller queries
+  first ([#792](https://github.com/polythings/timelake/issues/792)).
+- The command line program no longer leaves temporary files behind when a query fails
+  ([#792](https://github.com/polythings/timelake/issues/792)).
 - A `CREATE MATERIALIZED ROLLUP` that was stopped left a rollup that no query used, that maintenance never finished, and
   that nothing named ([#777](https://github.com/polythings/timelake/issues/777)). The raw table now lists a rollup before
   its first bucket is computed, so maintenance goes on where it stopped, and queries use the part that is there.
