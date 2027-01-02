@@ -28,6 +28,7 @@ mod map_entries;
 mod moments;
 mod nested;
 mod newest;
+mod null_padding;
 mod ohlc;
 mod outside;
 #[cfg(test)]

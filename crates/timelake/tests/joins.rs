@@ -382,3 +382,64 @@ async fn a_key_is_still_one() {
     let sql = format!("SELECT id, v, count(*) FROM {machines} GROUP BY id ORDER BY id");
     assert_eq!(in_order(&ctx, &sql).await, "161 271");
 }
+
+/// A column with one value only, which an outer join or grouping sets fill with NULL, is still sorted by (#764, #795).
+#[tokio::test]
+async fn a_constant_with_null_among_it_is_sorted() {
+    let (_dir, lake) = temp_lake();
+    let ctx = session(lake);
+    let a = "(VALUES (1), (3), (2), (4), (1)) a(id)";
+    let found = "(SELECT v AS id, 2 AS k FROM (VALUES (1), (2)) t(v)) b";
+    let filtered = "(SELECT id, k FROM (VALUES (1, 2), (2, 2), (3, 5)) t(id, k) WHERE k = 2) b";
+    let computed = "(SELECT id, coalesce(k, 2) AS k FROM (VALUES (1, 2), (2, 2)) t(id, k) WHERE coalesce(k, 2) = 2) b";
+    for b in [found, filtered, computed] {
+        for from in [format!("{a} LEFT JOIN {b} ON a.id = b.id"), format!("{b} RIGHT JOIN {a} ON a.id = b.id")] {
+            for (sql, right) in [
+                (format!("SELECT b.k FROM {from} ORDER BY b.k"), "2 2 2 - -"),
+                (format!("SELECT b.k FROM {from} ORDER BY b.k NULLS FIRST"), "- - 2 2 2"),
+                (format!("SELECT b.k, a.id FROM {from} ORDER BY b.k NULLS FIRST, a.id LIMIT 3"), "-3 -4 21"),
+                (format!("SELECT b.k, count(*) OVER (ORDER BY b.k) AS n FROM {from} ORDER BY n"), "23 23 23 -5 -5"),
+                (format!("SELECT b.k, rank() OVER (ORDER BY b.k) AS n FROM {from} ORDER BY n"), "21 21 21 -4 -4"),
+                (format!("SELECT b.k, count(*) AS n FROM {from} GROUP BY b.k ORDER BY n"), "-2 23"),
+            ] {
+                assert_eq!(in_order(&ctx, &sql).await, right, "{sql}");
+            }
+        }
+        // Both sides have rows of their own.
+        let sql =
+            format!("SELECT b.k FROM (VALUES (1), (3)) a(id) FULL JOIN {b} ON a.id = b.id ORDER BY b.k NULLS FIRST");
+        assert_eq!(in_order(&ctx, &sql).await, "- 2 2", "{sql}");
+        // By no columns.
+        let sql = format!(
+            "SELECT b.k, count(*) OVER (ORDER BY b.k) AS n FROM {a} LEFT JOIN {b} ON a.id > b.id + 1 ORDER BY n"
+        );
+        assert_eq!(in_order(&ctx, &sql).await, "23 23 23 -6 -6 -6", "{sql}");
+    }
+    let constant = "(SELECT 2 AS k, v FROM (VALUES (1), (3)) t(v)) c";
+    for (sql, right) in [
+        (format!("SELECT k, v FROM {constant} GROUP BY ROLLUP (k, v) ORDER BY k NULLS FIRST, v"), "-- 21 23 2-"),
+        (
+            format!(
+                "SELECT k, v, count(*) OVER (ORDER BY k) AS n FROM (SELECT k, v FROM {constant} GROUP BY CUBE (k, v)) ORDER BY n, v"
+            ),
+            "213 233 2-3 -16 -36 --6",
+        ),
+        (format!("SELECT k, v FROM {constant} GROUP BY GROUPING SETS ((k), (v)) ORDER BY k, v"), "2- -1 -3"),
+        // Aggregates that need their input sorted.
+        (
+            format!("SELECT k, array_agg(v ORDER BY v DESC) AS l FROM {constant} GROUP BY ROLLUP (k) ORDER BY k"),
+            "2[3, 1] -[3, 1]",
+        ),
+        (
+            format!("SELECT k, array_agg(v ORDER BY k, v) AS l FROM {constant} GROUP BY CUBE (k) ORDER BY k"),
+            "2[1, 3] -[1, 3]",
+        ),
+    ] {
+        assert_eq!(in_order(&ctx, &sql).await, right, "{sql}");
+    }
+    // A join that needs both sides sorted by the key, which has one value only on one of them.
+    ctx.sql("SET datafusion.optimizer.prefer_hash_join = false").await.unwrap();
+    let sql = "SELECT a.k, b.v FROM (VALUES (1), (2), (3)) a(k) \
+               LEFT JOIN (SELECT * FROM (VALUES (2, 5), (1, 6), (2, 4)) t(k, v) WHERE k = 2) b ON a.k = b.k ORDER BY b.k, b.v, a.k";
+    assert_eq!(in_order(&ctx, sql).await, "24 25 1- 3-", "{sql}");
+}

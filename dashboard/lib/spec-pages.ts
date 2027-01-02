@@ -147,4 +147,5 @@ export const DECISION_PAGES: Record<string, () => Promise<{ default: MDXContent 
   "0085-iotdb-table-model": () => import("@spec/decisions/0085-iotdb-table-model.md"),
   "0086-cassandra-layouts": () => import("@spec/decisions/0086-cassandra-layouts.md"),
   "0087-what-needs-no-older-rows": () => import("@spec/decisions/0087-what-needs-no-older-rows.md"),
+  "0092-constants-below-outer-joins": () => import("@spec/decisions/0092-constants-below-outer-joins.md"),
 }

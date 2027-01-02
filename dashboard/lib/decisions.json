@@ -804,5 +804,18 @@
     "summary": "SQL queries whose result stays the same without the older rows of a series read the last-value index (setting `last-value-index-queries`, on by default), if the snapshot's summary says that it has every series. Here they take 1 to 6 ms when repeated, however many rows the table has, and 37 to 48 ms the first time, most of it for opening the table. Conditions may be on the series key and a lower bound for the time. With an upper bound, the index is used if it leaves out no series' newest row. All other queries read the data files as before.",
     "specs": [6, 21],
     "issues": [57]
+  },
+  {
+    "number": 92,
+    "slug": "0092-constants-below-outer-joins",
+    "title": "Columns that NULL is put into don't count as constants",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2027-01-02",
+    "confidence": "high",
+    "rawData": "some",
+    "summary": "A step that says less goes below each outer join and grouping set whose input has something to forget, right before the rule that leaves out sorts (`query/null_padding.rs`). At the start of the physical plan would be too early: the scan learns only later that `WHERE k = 2` leaves one value of `k`, and one of 20,000 queries stayed wrong.",
+    "specs": [23],
+    "issues": [764, 795]
   }
 ]
