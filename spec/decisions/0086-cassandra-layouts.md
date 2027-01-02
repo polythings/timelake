@@ -30,30 +30,36 @@ Cassandra answers what its tables are laid out for. Which tables do the benchmar
 
 ## Measurements
 
-**Setup:** 2 January 2027, Cassandra 5.0.9, one node, a heap of 4 GB, on 8 cores of a shared Graviton machine where other jobs ran. 20% of the
-rows are up to 6 hours late. In TSBS IoT 2% of them arrive twice, and in the industrial workload gateways send some again.
-One run; the queries are the best of 4. During the first time of the queries, the client loaded one small Python module.
+**Setup:** 2 January 2027, Cassandra 5.0.9, one node, a heap of 4 GB, on a c8gd.2xlarge (8 cores, 16 GB) that did nothing else.
+20% of the rows are up to 6 hours late. In TSBS IoT 2% of them arrive twice, and in the industrial workload gateways send some again.
+One run. The queries are the best of 3, the small reads the median.
 
 | | For each value (default) | For each reading (tuned) |
 |---|---:|---:|
-| TSBS IoT, 2.38 million rows: load, seconds | 45.0 | 10.5 |
-| size after flush and compaction, MB | 143.1 | 64.6 |
-| `one-truck-latest`, ms | 3 | 4 |
-| `last-loc`, ms | 30 | 69 |
-| `one-truck-last-hour`, ms | 13 | 8 |
-| `one-truck-hourly-avg`, ms | 77 | 51 |
-| `avg-daily-driving-duration`, ms | 342 | 668 |
-| `daily-activity`, ms | 1073 | 612 |
-| industrial, 12.39 million rows of 2 values: load, seconds | 157.7 | 27.3 |
-| size after flush and compaction, MB | 301.3 | 145.2 |
-| `latest-area`, ms | 48 | 51 |
-| `trend-30d`, ms | 289 | 207 |
-| `daily-stats`, ms | 737 | 701 |
-| `time-above-limit`, ms | 1244 | 1179 |
-| `gaps`, ms | 1152 | 1404 |
+| **TSBS IoT, 2.38 million rows:** load, seconds | 47.9 | 9.1 |
+| size after flush and compaction, MB | 146.7 | 68.8 |
+| `last-loc`, ms | 30 | 30 |
+| `one-truck-last-hour`, ms | 10 | 6 |
+| `one-truck-hourly-avg`, ms | 80 | 43 |
+| `avg-daily-driving-duration`, ms | 352 | 527 |
+| `daily-activity`, ms | 1021 | 392 |
+| **Industrial, 12.39 million rows of 2 values:** load, seconds | 99.1 | 20.8 |
+| size after flush and compaction, MB | 300.3 | 145.2 |
+| `latest-area`, ms | 64 | 61 |
+| `trend-30d`, ms | 344 | 198 |
+| `daily-stats`, ms | 653 | 596 |
+| `time-above-limit`, ms | 1111 | 1010 |
+| `gaps`, ms | 1058 | 988 |
+| newest value of one tag, ms | 3.8 | 3.0 |
+| newest value of every tag, ms | 12.2 | 9.3 |
+| one tag, an hour, ms | 5.4 | 4.4 |
+| one tag, a day, ms | 7.5 | 6.5 |
+| one tag, all its 2 days, ms | 8.9 | 9.8 |
 
-All answers of these four runs equal the reference. The default layout takes about 12 bytes for each value of the industrial workload, in one
-copy. [Issue #771](https://github.com/polythings/timelake/issues/771) counted with about 35.
+All answers of the four runs equal the reference. The small reads aren't compared with it.
+
+Each value of the industrial workload takes about 12 bytes in the default layout, in one copy.
+[Issue #771](https://github.com/polythings/timelake/issues/771) counted with about 35.
 
 **Raw results:** [`bench/results/experiments/2027-01-02/cassandra-layouts`](../../bench/results/experiments/2027-01-02/cassandra-layouts/README.md).
 
@@ -61,8 +67,8 @@ copy. [Issue #771](https://github.com/polythings/timelake/issues/771) counted wi
 
 ## Decision
 
-Both layouts. The one for each reading loads 4 to 6 times faster here and takes half the space. The one for each value is
-ahead where a query needs few of many columns, such as the newest place of every truck. It's what IoT platforms have to
+Both layouts. The one for each reading loads about 5 times faster here and takes half the space. The one for each
+value is ahead where a query reads one of many columns, such as `avg-daily-driving-duration`. It's what IoT platforms have to
 use, and a row for each reading is what Cassandra's docs lead to if the measurements are known: [a table for each query](https://cassandra.apache.org/doc/latest/cassandra/developing/data-modeling/index.html),
 and [time-window compaction](https://cassandra.apache.org/doc/latest/cassandra/managing/operating/compaction/twcs.html) for time series. We show both.
 
@@ -85,7 +91,7 @@ and [time-window compaction](https://cassandra.apache.org/doc/latest/cassandra/m
 ## How sure we are
 
 High that the answers are right: each is compared with the reference, also with late rows and rows that arrive twice. Medium for the
-numbers here: one run on a shared machine.
+numbers here: one run.
 
 ## What the measurements can't show
 
