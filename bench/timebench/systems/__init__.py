@@ -171,6 +171,7 @@ DIALECTS: dict[str, Dialect] = {
     "clickhouse": CLICKHOUSE,
     "questdb": QUESTDB,
     "iotdb": IOTDB,
+    "cassandra": DUCKDB,  # the SQL that the client runs over what it fetched
     "influxdb3": DATAFUSION,  # InfluxDB 3's SQL is DataFusion's
 }
 """The SQL dialect of each reader."""
@@ -472,6 +473,7 @@ def pg_runner(conn: psycopg.Connection) -> Runner:
 
 def systems() -> dict[str, type[System]]:
     """All systems by name."""
+    from timebench.systems.cassandra import Cassandra
     from timebench.systems.clickhouse import ClickHouse
     from timebench.systems.delta import Delta
     from timebench.systems.ducklake import (
@@ -517,5 +519,6 @@ def systems() -> dict[str, type[System]]:
             QuestDB,
             InfluxDB3,
             IoTDB,
+            Cassandra,
         )
     }
