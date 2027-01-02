@@ -265,3 +265,69 @@ JOIN (SELECT @B1D(bucket) AS day, bucket AS ten_minutes, tags_id, countMerge(n) 
 WHERE t.name IS NOT NULL
 GROUP BY t.fleet, t.model, y.day
 ORDER BY y.day;
+
+-- name: last-loc [iotdb tuned]
+-- The trucks' attributes are in the table, and the cache of last values can answer last_by.
+SELECT name, driver, last_by(longitude, time) AS longitude, last_by(latitude, time) AS latitude
+FROM readings
+WHERE name IS NOT NULL AND fleet = 'South'
+GROUP BY tags_id, name, driver;
+
+-- name: low-fuel [iotdb tuned]
+-- The trucks' attributes are in the table, and the cache of last values can answer last_by.
+SELECT name, driver, fuel_state
+FROM (SELECT name, driver, last_by(fuel_state, time) AS fuel_state
+      FROM diagnostics
+      WHERE name IS NOT NULL AND fleet = 'South'
+      GROUP BY tags_id, name, driver) d
+WHERE fuel_state < 0.1;
+
+-- name: high-load [iotdb tuned]
+-- The trucks' attributes, which are strings, are in the table, and the cache of last values can answer last_by.
+SELECT name, driver, current_load
+FROM (SELECT name, driver, load_capacity, last_by(current_load, time) AS current_load
+      FROM diagnostics
+      WHERE name IS NOT NULL AND fleet = 'South'
+      GROUP BY tags_id, name, driver, load_capacity) d
+WHERE current_load / CAST(load_capacity AS DOUBLE) > 0.9;
+
+-- name: stationary-trucks [iotdb tuned]
+-- The trucks' attributes are in the table.
+SELECT name, driver
+FROM readings
+WHERE time >= @TS('2026-01-03 12:00:00') AND time < @TS('2026-01-03 12:10:00')
+  AND name IS NOT NULL AND fleet = 'South'
+GROUP BY name, driver
+HAVING avg(velocity) < 1;
+
+-- name: long-driving-sessions [iotdb tuned]
+-- The trucks' attributes are in the table.
+SELECT name, driver
+FROM (SELECT @B10M(time) AS ten_minutes, tags_id, name, driver
+      FROM readings
+      WHERE time >= @TS('2026-01-03 08:00:00') AND time < @TS('2026-01-03 12:00:00')
+        AND name IS NOT NULL AND fleet = 'South'
+      GROUP BY 1, 2, 3, 4
+      HAVING avg(velocity) > 1) r
+GROUP BY name, driver
+HAVING count(ten_minutes) > 22;
+
+-- name: long-daily-sessions [iotdb tuned]
+-- The trucks' attributes are in the table.
+SELECT name, driver
+FROM (SELECT @B10M(time) AS ten_minutes, tags_id, name, driver
+      FROM readings
+      WHERE time >= @TS('2026-01-02 12:00:00') AND time < @TS('2026-01-03 12:00:00')
+        AND name IS NOT NULL AND fleet = 'South'
+      GROUP BY 1, 2, 3, 4
+      HAVING avg(velocity) > 1) r
+GROUP BY name, driver
+HAVING count(ten_minutes) > 60;
+
+-- name: avg-vs-projected-fuel-consumption [iotdb tuned]
+-- The trucks' attributes, which are strings, are in the table.
+SELECT fleet, avg(fuel_consumption) AS avg_fuel_consumption,
+       avg(CAST(nominal_fuel_consumption AS DOUBLE)) AS projected_fuel_consumption
+FROM readings
+WHERE velocity > 1 AND fleet IS NOT NULL AND nominal_fuel_consumption IS NOT NULL AND name IS NOT NULL
+GROUP BY fleet;

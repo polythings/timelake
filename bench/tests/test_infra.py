@@ -188,6 +188,25 @@ def test_a_server_that_does_not_come_up_is_named(tmp_path: Path) -> None:
     assert "influxdb3" not in done.stdout
 
 
+def test_a_server_without_a_container_is_stopped_by_its_own_processes(tmp_path: Path) -> None:
+    """The file of its processes may be older than the machine's last start, and name another program's."""
+    waits = [sys.executable, "-c", "import time; time.sleep(60)"]
+    home = tmp_path / "data/iotdb"
+    home.mkdir(parents=True)
+    with subprocess.Popen([*waits, f"{home}/conf"]) as own, subprocess.Popen(waits) as another:
+        (home / "pids").write_text(f"{own.pid}\n{another.pid}\n")
+        reaped = threading.Thread(target=own.wait)
+        reaped.start()
+        down = ["bash", INFRA / "servers.sh", "down", "iotdb"]
+        subprocess.run(down, cwd=tmp_path, env=servers(tmp_path), check=True, timeout=30)
+        reaped.join(timeout=5)
+        ended = own.returncode, another.poll()
+        another.kill()
+    assert ended == (-15, None)
+    assert not (home / "pids").exists()
+    assert not (tmp_path / "calls").exists(), "Docker has nothing to do with it"
+
+
 def test_no_port_can_be_an_outgoing_connections() -> None:
     """Linux gives those the ports from 32768 to 60999."""
     servers = subprocess.run(["bash", INFRA / "servers.sh", "env"], capture_output=True, text=True, check=True).stdout

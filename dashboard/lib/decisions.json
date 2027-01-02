@@ -752,5 +752,18 @@
     "summary": "A temporary file is open only while one block of it is written or read, and all queries of the process together read 64 blocks at once at most. That holds for every plan, since no operator of a query can keep a file open. Keeping the last files open wasn't faster, and needs a list that all threads share.",
     "specs": [21, 27],
     "issues": [792]
+  },
+  {
+    "number": 85,
+    "slug": "0085-iotdb-table-model",
+    "title": "The benchmarks use IoTDB's table model",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2027-01-02",
+    "confidence": "high",
+    "rawData": "some",
+    "summary": "The table model. All queries of both workloads can be written in it, and the server answers all of each. The tree model loads a quarter faster here, answers small reads 5 to 16 ms sooner, and takes the same space, but it can't express most of the queries. We say so beside the results. The loader sends the rows of a device beside each other, 10,000 in a request.",
+    "specs": [44],
+    "issues": [770]
   }
 ]

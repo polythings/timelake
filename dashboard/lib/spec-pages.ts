@@ -143,4 +143,5 @@ export const DECISION_PAGES: Record<string, () => Promise<{ default: MDXContent 
   "0080-temporary-files-are-closed": () => import("@spec/decisions/0080-temporary-files-are-closed.md"),
   "0081-rows-of-series-first": () => import("@spec/decisions/0081-rows-of-series-first.md"),
   "0082-open-files-of-the-process": () => import("@spec/decisions/0082-open-files-of-the-process.md"),
+  "0085-iotdb-table-model": () => import("@spec/decisions/0085-iotdb-table-model.md"),
 }

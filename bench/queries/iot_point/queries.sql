@@ -37,3 +37,46 @@ SELECT r.tags_id, avg(r.velocity) AS avg_velocity
 FROM readings r
 WHERE r.time >= @TS('2026-01-03 23:00:00') AND r.time < @TS('2026-01-04 00:00:00')
 GROUP BY r.tags_id;
+
+-- name: one-truck-last-hour [iotdb]
+-- Tags are strings.
+SELECT time, latitude, longitude, velocity, fuel_consumption
+FROM readings
+WHERE tags_id = '1' AND time >= @TS('2026-01-03 23:00:00') AND time < @TS('2026-01-04 00:00:00')
+ORDER BY time;
+
+-- name: one-truck-all-history [iotdb]
+-- Tags are strings.
+SELECT time, latitude, longitude, velocity, fuel_consumption
+FROM readings
+WHERE tags_id = '1'
+ORDER BY time;
+
+-- name: one-truck-latest [iotdb]
+-- Tags are strings.
+SELECT time, latitude, longitude
+FROM readings
+WHERE tags_id = '1'
+ORDER BY time DESC
+LIMIT 1;
+
+-- name: one-truck-latest [iotdb tuned]
+-- The cache of last values can answer last_by.
+SELECT last(time) AS time, last_by(latitude, time) AS latitude, last_by(longitude, time) AS longitude
+FROM readings
+WHERE tags_id = '1';
+
+-- name: one-truck-hourly-avg [iotdb]
+-- Tags are strings.
+SELECT @B1H(time) AS hour, avg(velocity) AS avg_velocity, max(fuel_consumption) AS max_fuel
+FROM readings
+WHERE tags_id = '1'
+GROUP BY 1
+ORDER BY 1;
+
+-- name: fleet-last-hour-avg [iotdb]
+-- Tags are strings.
+SELECT CAST(r.tags_id AS INT32) AS tags_id, avg(r.velocity) AS avg_velocity
+FROM readings r
+WHERE r.time >= @TS('2026-01-03 23:00:00') AND r.time < @TS('2026-01-04 00:00:00')
+GROUP BY r.tags_id;

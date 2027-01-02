@@ -10,6 +10,7 @@ uv run python scripts/spec_index.py --check   # fail if one is out of date (a pr
 import json
 import re
 import sys
+import textwrap
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, NoReturn, TypedDict
@@ -411,9 +412,18 @@ def json_list(entries: Sequence[Mapping[str, object]]) -> str:
     """A list of flat objects, formatted as oxfmt would format it."""
     blocks = []
     for entry in entries:
-        lines = [f"    {json.dumps(k)}: {json.dumps(v, ensure_ascii=False)}" for k, v in entry.items()]
-        blocks.append("  {\n" + ",\n".join(lines) + "\n  }")
+        lines = [json_line(k, v, ends="" if i == len(entry) else ",") for i, (k, v) in enumerate(entry.items(), 1)]
+        blocks.append("  {\n" + "\n".join(lines) + "\n  }")
     return "[\n" + ",\n".join(blocks) + "\n]\n"
+
+
+def json_line(key: str, value: object, ends: str) -> str:
+    """One entry of an object. Numbers that don't fit into 120 columns get lines of their own."""
+    line = f"    {json.dumps(key)}: {json.dumps(value, ensure_ascii=False)}{ends}"
+    if len(line) <= 120 or not (isinstance(value, list) and all(isinstance(v, int) for v in value)):
+        return line
+    numbers = textwrap.fill(", ".join(map(str, value)), 120, initial_indent=" " * 6, subsequent_indent=" " * 6)
+    return f"    {json.dumps(key)}: [\n{numbers}\n    ]{ends}"
 
 
 def ts_key(name: str) -> str:

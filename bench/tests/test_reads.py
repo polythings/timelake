@@ -95,8 +95,9 @@ def test_the_alarms_leave_the_other_reads_as_they_were() -> None:
 @pytest.mark.parametrize("name", [n for n, w in workloads().items() if w.reads_suite])
 def test_every_workload_with_a_reads_suite_has_each_kind_of_read(name: str) -> None:
     workload = workloads()[name]()
-    assert set(reads.suite(workload)) == set(reads.MIX)
-    drawn = reads.statements(workload, reads.Stream(reads=50), "duckdb", Tuning.TUNED)
+    kinds = {*reads.MIX, "day", "days"}
+    assert set(reads.suite(workload)) == kinds
+    drawn = reads.statements(workload, reads.Stream(reads=50, mix=dict.fromkeys(kinds, 1)), "duckdb", Tuning.TUNED)
     assert not [r["sql"] for r in drawn if "@" in r["sql"]]
 
 
