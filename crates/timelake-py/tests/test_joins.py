@@ -221,6 +221,11 @@ class Grouped(Query):
         return f"WITH d AS ({self.several()}) {around}"
 
 
+def is_sorted(sql: str) -> bool:
+    """Whether the whole query has an `ORDER BY`, and not only a part in parentheses."""
+    return " ORDER BY " in sql.rpartition(")")[2]
+
+
 def in_order(rows: list[tuple[int | None, ...]]) -> list[tuple[int | None, ...]]:
     return sorted(rows, key=lambda row: [(value is None, value or 0) for value in row])
 
@@ -249,7 +254,7 @@ def test_joins_give_the_rows_that_duckdb_gives(tmp_path: Path, filters: str):
         expected = duck.execute(sql.replace("LEFT SEMI", "SEMI").replace("LEFT ANTI", "ANTI")).fetchall()
         rows = [tuple(row.values()) for row in pa.table(lake.sql(sql)).to_pylist()]
         # A query is sorted by all of its columns, or by none.
-        if " FROM d ORDER BY" not in sql:
+        if not is_sorted(sql):
             rows, expected = in_order(rows), in_order(expected)
         if rows != expected:
             wrong.append(f"{len(rows)} rows, not {len(expected)}: {sql}")
