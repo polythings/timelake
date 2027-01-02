@@ -1017,6 +1017,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   newest first (new storage option `timelake_refresh_rows`, `0` for one commit). `REFRESH` keeps to the session's
   `memory-limit`, and other refreshes to the new storage option `timelake_refresh_memory_bytes`. `timelake maintain
   --max-refresh-time` and `--max-refresh-values` (Python: `max_refresh_time`, `max_refresh_values`) end one early.
+  Each file of the table is read about once for a rollup, however many steps and queries there are, unless a limit of
+  time or values ends a step within one. So a memory limit no longer makes a refresh read more, and a bucket with more
+  series than fit into it is computed in parts. Both need the last-value index, and a rollup that has the first column of
+  the series key, if that isn't a floating-point number. Otherwise, queries are for parts of the time, as before
+  ([#679](https://github.com/polythings/timelake/issues/679)).
 - After a load of history, an append no longer waits until the rollups have all of it. The refresh after an append stops
   after reading about 15 million values (rows × columns) of the table, for all of its rollups together, and the next
   appends go on (new setting `inline-maintenance-values`, or `off`). The maintenance report says that there is more to do

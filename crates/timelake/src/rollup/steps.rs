@@ -11,6 +11,7 @@ use timelake_format::progress::{Goal, Progress};
 use super::Reflects;
 use super::limit::{Costs, Share};
 use super::plan::{Buckets, Part, parts, work};
+use super::series::Queries;
 use crate::changes::Changes;
 use crate::error::Result;
 use crate::ranges::{FAR, Ranges, both, one};
@@ -69,8 +70,8 @@ pub(super) struct Todo {
 pub(super) struct Size {
     /// About how many values it reads, but one bucket at least. `None` for any number.
     pub values: Option<u64>,
-    /// The same for each of its queries.
-    pub query: u64,
+    /// How many it may read to end between two files, if what one of them has is more than `values`.
+    pub longer: u64,
     /// What is left of the caller's limit.
     pub share: Option<Share>,
 }
@@ -127,7 +128,7 @@ impl Steps {
     }
 
     /// The next step. `None` if there is none, or if the caller's limit is too low for it.
-    pub(super) fn next(&mut self, costs: &Costs, size: Size) -> Result<Option<Step>> {
+    pub(super) fn next(&mut self, costs: &Costs, size: Size, queries: &Queries) -> Result<Option<Step>> {
         if self.ended {
             return Ok(None);
         }
@@ -136,11 +137,11 @@ impl Steps {
         let Todo { outdated, due, gone, width, before, goal, newest } = &mut self.todo;
         (goal.from, goal.until) = (goal.from.min(times.start), goal.until.max(times.end));
         let within = one(times);
-        let cut = |ranges: &[Range<i64>]| costs.cut(ranges, *width, size.query);
+        let of = |ranges: &[Range<i64>]| costs.queries(ranges, *width, queries);
         let computed = match due {
             Due::Any(range) => vec![Part::whole(range.clone())],
-            Due::Times(due) => cut(&both(due, &within)).into_iter().map(|range| Part::whole(Some(range))).collect(),
-            Due::Series(changes, series, always) => parts(&changes.within(&within)?, *series, *always, cut)?,
+            Due::Times(due) => of(&both(due, &within)),
+            Due::Series(changes, series, always) => parts(&changes.within(&within)?, *series, *always, of)?,
         };
         let (reflects, progress) = if self.ended {
             let newest = (goal.sequence < *newest).then_some(*newest);
@@ -155,38 +156,92 @@ impl Steps {
     /// Takes the times of a step from the pieces, and says about how many values they have. The last one has all the times
     /// that are left, so that buckets go that nothing is due in.
     fn take(&mut self, costs: &Costs, size: Size) -> Option<(Range<i64>, u64)> {
+        let first = self.pieces.last().map(|(piece, _)| piece.clone());
+        let reached = match first {
+            Some(first) => {
+                let end = self.reach(costs, size)?;
+                Some(self.between_files(costs, size, &first, end))
+            }
+            None => None,
+        };
+        let values = reached.map_or(0, |end| self.take_to(costs, end));
+        let rest = rest(&self.todo.goal);
+        if self.pieces.is_empty() {
+            return Some((rest, values));
+        }
+        let end = reached?;
+        Some((if NEWEST_FIRST { end..rest.end } else { rest.start..end }, values))
+    }
+
+    /// Up to where a step of this `size` goes, whatever the files have. `None` if the caller's limit is too low for one.
+    fn reach(&self, costs: &Costs, size: Size) -> Option<i64> {
         let most = size.values.unwrap_or(u64::MAX).min(size.share.map_or(u64::MAX, |share| share.values));
         let width = self.todo.width;
-        // Up to where the step goes, and what it reads.
-        let mut taken: Option<(i64, u64)> = None;
-        while let Some((piece, part)) = self.pieces.pop() {
+        let (mut reached, mut values) = (None, 0u64);
+        for (piece, part) in self.pieces.iter().rev() {
             // One bucket alone can have had more.
-            let left = most.saturating_sub(taken.map_or(0, |(_, values)| values));
-            let mut n = costs.buckets(&piece, part, (width, NEWEST_FIRST), left);
-            if n == 0 && taken.is_none() {
-                let first = costs.values(&end_of(&piece, width), part);
+            let mut n = costs.buckets(piece, *part, (width, NEWEST_FIRST), most.saturating_sub(values));
+            if n == 0 && reached.is_none() {
+                let first = costs.values(&end_of(piece, width), *part);
                 n = i64::from(size.share.is_none_or(|share| share.one_at_least || first <= share.values));
             }
             if n == 0 {
-                self.pieces.push((piece, part));
                 break;
             }
-            let of_it = end_of(&piece, n.saturating_mul(width));
-            let values = taken.map_or(0, |(_, values)| values).saturating_add(costs.values(&of_it, part));
-            taken = Some((if NEWEST_FIRST { of_it.start } else { of_it.end }, values));
-            let others = if NEWEST_FIRST { piece.start..of_it.start } else { of_it.end..piece.end };
-            if !others.is_empty() {
-                self.pieces.push((others, part));
+            let of_it = end_of(piece, n.saturating_mul(width));
+            values = values.saturating_add(costs.values(&of_it, *part));
+            reached = Some(if NEWEST_FIRST { of_it.start } else { of_it.end });
+            if of_it != *piece {
                 break;
             }
         }
-        let rest = rest(&self.todo.goal);
-        if self.pieces.is_empty() {
-            return Some((rest, taken.map_or(0, |(_, values)| values)));
-        }
-        let (end, values) = taken?;
-        Some((if NEWEST_FIRST { end..rest.end } else { rest.start..end }, values))
+        reached
     }
+
+    /// Where a step that begins with the piece `first` and would go to `end` ends best: the next one would read a file
+    /// with rows on both sides of that again. So it ends before the file, or after it if it begins in it and that isn't
+    /// too much.
+    fn between_files(&self, costs: &Costs, size: Size, first: &Range<i64>, end: i64) -> i64 {
+        let width = self.todo.width;
+        let last = self.pieces.first().map_or(end, |(piece, _)| if NEWEST_FIRST { piece.start } else { piece.end });
+        if end == last {
+            return end;
+        }
+        // With the end itself, and without the other one.
+        let (taken, left) =
+            if NEWEST_FIRST { (end - 1..first.end, last..end) } else { (first.start..end + 1, end..last) };
+        if let Some(before) = costs.free_cut(&taken, width, !NEWEST_FIRST) {
+            return before;
+        }
+        let after = costs.free_cut(&left, width, NEWEST_FIRST).unwrap_or(last);
+        let values = self.pieces.iter().filter_map(|(piece, part)| {
+            let taken = split(piece, after).0?;
+            Some(costs.values(&taken, *part))
+        });
+        if values.fold(0, u64::saturating_add) <= size.longer { after } else { end }
+    }
+
+    /// Takes what comes before `end`, and says about how many values that is.
+    fn take_to(&mut self, costs: &Costs, end: i64) -> u64 {
+        let mut values = 0u64;
+        while let Some((piece, part)) = self.pieces.pop() {
+            let (taken, left) = split(&piece, end);
+            values = values.saturating_add(taken.map_or(0, |taken| costs.values(&taken, part)));
+            if let Some(left) = left {
+                self.pieces.push((left, part));
+                break;
+            }
+        }
+        values
+    }
+}
+
+/// The parts of `piece` that come before `at` and after it.
+fn split(piece: &Range<i64>, at: i64) -> (Option<Range<i64>>, Option<Range<i64>>) {
+    let at = at.clamp(piece.start, piece.end);
+    let (older, newer) = (piece.start..at, at..piece.end);
+    let (first, second) = if NEWEST_FIRST { (newer, older) } else { (older, newer) };
+    (Some(first).filter(|r| !r.is_empty()), Some(second).filter(|r| !r.is_empty()))
 }
 
 /// The end of `piece` that comes first, `long` at most.
@@ -215,12 +270,15 @@ mod tests {
         })
     }
 
-    /// What each step computes, and up to where it is done then.
-    fn all(mut steps: Steps, values: u64, share: Option<Share>) -> Vec<(Ranges, i64)> {
-        // 100 rows in each ten.
-        let costs = Costs::of_rows((0..100).map(|i| (i * 10..i * 10 + 10, 100)));
+    /// What each step computes, and up to where it is done then, with 100 rows in each ten. All are in one file.
+    fn all(steps: Steps, values: u64, share: Option<Share>) -> Vec<(Ranges, i64)> {
+        let size = Size { values: Some(values), longer: 0, share };
+        each(steps, &Costs::of_rows([(0..1000, 10_000)].into_iter()), size)
+    }
+
+    fn each(mut steps: Steps, costs: &Costs, size: Size) -> Vec<(Ranges, i64)> {
         let mut out = vec![];
-        while let Some(step) = steps.next(&costs, Size { values: Some(values), query: u64::MAX, share }).unwrap() {
+        while let Some(step) = steps.next(costs, size, &Queries::of(u64::MAX, None)).unwrap() {
             let computed = step.buckets.computed.into_iter().filter_map(|part| part.range).collect();
             assert_eq!(step.is_last, step.buckets.progress.goal.is_none());
             out.push((computed, step.buckets.progress.goal.map_or(-FAR, |goal| goal.from)));
@@ -241,6 +299,23 @@ mod tests {
     }
 
     #[test]
+    fn a_step_ends_between_files() {
+        let costs = Costs::of_rows((0..10).map(|i| (i * 20..i * 20 + 20, 200)));
+        let size = |values, longer| Size { values: Some(values), longer, share: None };
+        let [newest, others, rest] = [(vec![40..60; 1], 40), (vec![20..40; 1], 20), (vec![0..20; 1], -FAR)];
+        // It has less than it may if it would end in a file.
+        assert_eq!(each(steps(&[0..60; 1], 5), &costs, size(350, 0)), [newest.clone(), others.clone(), rest.clone()]);
+        assert_eq!(each(steps(&[0..60; 1], 5), &costs, size(450, 0)), [(vec![20..60; 1], 20), rest.clone()]);
+        // And more if it would begin and end in the same one, up to a point.
+        assert_eq!(each(steps(&[0..60; 1], 5), &costs, size(50, 200)), [newest, others, rest]);
+        let ends: Vec<_> = each(steps(&[0..60; 1], 5), &costs, size(50, 199)).iter().map(|(_, end)| *end).collect();
+        assert_eq!(ends, [55, 40, 35, 20, 15, -FAR]);
+        // No bucket begins where the files do.
+        let of_60 = [(vec![60..120; 1], 60), (vec![0..60; 1], -FAR)];
+        assert_eq!(each(steps(&[0..120; 1], 60), &costs, size(700, 0)), of_60);
+    }
+
+    #[test]
     fn a_step_has_one_bucket_at_least() {
         let each = [(vec![20..30; 1], 20), (vec![10..20; 1], 10), (vec![0..10; 1], -FAR)];
         assert_eq!(all(steps(&[0..30; 1], 10), 1, None), each);
@@ -252,8 +327,8 @@ mod tests {
     #[test]
     fn a_step_has_several_queries_if_one_would_read_too_much() {
         let costs = Costs::of_rows((0..100).map(|i| (i * 10..i * 10 + 10, 100)));
-        let size = Size { values: Some(400), query: 200, share: None };
-        let step = steps(&[0..50; 1], 10).next(&costs, size).unwrap().unwrap();
+        let size = Size { values: Some(400), longer: 0, share: None };
+        let step = steps(&[0..50; 1], 10).next(&costs, size, &Queries::of(200, None)).unwrap().unwrap();
         let queries: Ranges = step.buckets.computed.into_iter().filter_map(|part| part.range).collect();
         assert_eq!((queries, step.is_last), (vec![10..30, 30..50], false));
     }
@@ -270,9 +345,9 @@ mod tests {
     fn outdated_buckets_go_with_the_step_of_their_time() {
         let costs = Costs::of_rows((0..100).map(|i| (i * 10..i * 10 + 10, 100)));
         let mut steps = steps(&[20..40; 1], 10);
-        let size = Size { values: Some(100), query: u64::MAX, share: None };
+        let size = Size { values: Some(100), longer: 0, share: None };
         let mut outdated = vec![];
-        while let Some(step) = steps.next(&costs, size).unwrap() {
+        while let Some(step) = steps.next(&costs, size, &Queries::of(u64::MAX, None)).unwrap() {
             outdated.push(step.buckets.outdated);
         }
         assert_eq!(outdated, [vec![30..50; 1], vec![0..30; 1]]);

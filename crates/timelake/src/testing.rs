@@ -273,6 +273,8 @@ pub(crate) struct FaultyStore {
     open_uploads: Arc<AtomicUsize>,
     deleted: Arc<Mutex<Vec<String>>>,
     read: Arc<Mutex<Vec<String>>>,
+    /// How many bytes of each object were read.
+    bytes_read: Arc<Mutex<HashMap<String, u64>>>,
     written: Arc<Mutex<Vec<(Instant, String)>>>,
     /// What the next listings leave out, one for each.
     hidden: Arc<Mutex<VecDeque<Hidden>>>,
@@ -305,6 +307,7 @@ impl FaultyStore {
             open_uploads: Arc::default(),
             deleted: Arc::default(),
             read: Arc::default(),
+            bytes_read: Arc::default(),
             hidden: Arc::default(),
             no_e_tags: Arc::default(),
             written: Arc::default(),
@@ -366,6 +369,16 @@ impl FaultyStore {
 
     fn count_read(&self, path: &Path) {
         self.read.lock().unwrap_or_else(PoisonError::into_inner).push(path.to_string());
+    }
+
+    fn count_bytes(&self, path: &Path, bytes: u64) {
+        *self.bytes_read.lock().unwrap_or_else(PoisonError::into_inner).entry(path.to_string()).or_default() += bytes;
+    }
+
+    /// How many bytes were read so far of the objects whose path starts with `prefix`.
+    pub(crate) fn bytes_read(&self, prefix: &str) -> u64 {
+        let read = self.bytes_read.lock().unwrap_or_else(PoisonError::into_inner);
+        read.iter().filter(|(path, _)| path.starts_with(prefix)).map(|(_, bytes)| bytes).sum()
     }
 
     /// Multipart uploads started and neither completed nor aborted.
@@ -491,6 +504,7 @@ impl FaultyStore {
             open_uploads: self.open_uploads.clone(),
             deleted: self.deleted.clone(),
             read: self.read.clone(),
+            bytes_read: self.bytes_read.clone(),
             hidden: self.hidden.clone(),
             no_e_tags: self.no_e_tags.clone(),
             written: self.written.clone(),
@@ -730,6 +744,7 @@ impl ObjectStore for FaultyStore {
         }
         let mut found = self.inner.get_opts(location, options).await?;
         found.meta.e_tag = self.e_tag(found.meta.e_tag);
+        self.count_bytes(location, found.range.end - found.range.start);
         Ok(found)
     }
 
@@ -740,6 +755,7 @@ impl ObjectStore for FaultyStore {
         if Requests::next(&self.requests, Op::Get, location.as_ref()).await != Fate::Works {
             return Err(injected(location.as_ref()));
         }
+        self.count_bytes(location, ranges.iter().map(|range| range.end - range.start).sum());
         self.inner.get_ranges(location, ranges).await
     }
 

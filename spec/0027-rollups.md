@@ -3,7 +3,7 @@ number: 27
 title: Materialized rollups
 area: Reading
 status: done
-updated: 2026-12-31
+updated: 2027-01-01
 versions: [0.5.0, 0.7.0, unreleased]
 related: [12, 28, 30, 31]
 issues: [15, 136, 616, 638, 679, 763, 777]
@@ -11,9 +11,9 @@ issues: [15, 136, 616, 638, 679, 763, 777]
 
 # 27. Materialized rollups
 
-**Done** · updated 2026-12-31 · versions 0.5.0, 0.7.0, unreleased · milestones: [Time-series SQL](milestones/time-series-sql.md), [Millions of series](milestones/millions-of-series.md)
+**Done** · updated 2027-01-01 · versions 0.5.0, 0.7.0, unreleased · milestones: [Time-series SQL](milestones/time-series-sql.md), [Millions of series](milestones/millions-of-series.md)
 · related: [spec 12](0012-late-data-and-dedup.md), [spec 28](0028-function-library.md), [spec 30](0030-signal-aggregates.md), [spec 31](0031-m4.md)
-· decision records: [A rollup that another program rewrote is out of use until it is created again](decisions/0021-rollup-out-of-use.md), [New rows can land in objects before they are committed, off by default](decisions/0041-landing-objects.md), [A refresh computes only the series that changed](decisions/0049-refresh-by-series.md), [A long refresh is saved in steps, and its memory is limited by query](decisions/0067-refreshes-in-steps.md), [A rollup is listed before it is computed](decisions/0078-creations-that-stop.md), [Temporary files of queries are closed between writing and reading](decisions/0080-temporary-files-are-closed.md)
+· decision records: [A rollup that another program rewrote is out of use until it is created again](decisions/0021-rollup-out-of-use.md), [New rows can land in objects before they are committed, off by default](decisions/0041-landing-objects.md), [A refresh computes only the series that changed](decisions/0049-refresh-by-series.md), [A long refresh is saved in steps, and its memory is limited by query](decisions/0067-refreshes-in-steps.md), [A rollup is listed before it is computed](decisions/0078-creations-that-stop.md), [A refresh reads each file once](decisions/0079-refreshes-read-files-once.md), [Temporary files of queries are closed between writing and reading](decisions/0080-temporary-files-are-closed.md)
 
 ## Summary
 
@@ -167,14 +167,20 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
   - **How long a step is:** about 50 million rows of the raw table (storage option `timelake_refresh_rows`, `0` for one
     commit), one bucket at least. The rows of a time are estimated from the files' bounds and counts: of the rollup that
     the query is routed to in the times that this one has right, and of the raw table in the others. If only some series
-    are computed, a step has more time. What fits into one step is one commit, with the requests of one. If the caller
+    are computed, a step has more time. Its end is moved to where files with few rows, a quarter of a query's, have some
+    on both sides, since both steps would read those. So a step is shorter than that, or up to four times as long if it
+    has less than one partition and no limit ([decision 79](decisions/0079-refreshes-read-files-once.md)). What fits into one step is one commit, with the requests of one. If the caller
     gave a time, the first step has one query, and each later one only as much as the time that is left is enough for, by
     the pace so far.
   - **Memory:** `timelake_refresh_memory_bytes`, or the `memory-limit` of the session that runs `REFRESH`, is for the
-    queries, and changes nothing about the commits. One query reads about 5 million rows, or as few as fit a quarter of the
-    limit if each row has a bucket of its own. It has a partition per 64 MB of the limit at most, and writes to the disk
+    queries, and changes nothing about the commits. One query gives about a million buckets (131,072 with distributions), or
+    as few as fit a quarter of the limit, by the number of series in the last-value index, and by the number of rows if
+    there is none. Queries are cut between files, as steps are. If a partition has more buckets, each query takes a range
+    of its series instead of a part of its time: files are sorted by series, so it skips the rest of them. The ranges
+    come from the index, and compare the leading columns of the series key that the rollup has. Floating-point columns
+    don't count, since 0.0 and -0.0 are equal in a query, and two series. It has a partition per 64 MB of the limit at most, and writes to the disk
     what doesn't fit. One that fails for lack of memory is done again in two halves; the next ones are as short, and twice
-    as long after eight that fit. If one bucket alone is too much, the refresh fails, and the error names both settings.
+    as long after eight that fit. If one bucket of such a range is too much, the refresh fails, and the error names both settings.
     The caches, what is read, and the rows on their way to a file aren't counted.
   - **Which buckets:** those that changed up to a raw snapshot G, the goal, from the newest to the oldest, each computed
     from the newest raw snapshot. Once they are through, the rollup reflects G, and what came later is next. So a goal is
@@ -694,3 +700,6 @@ against 1.9 s, gaps over 30 days 0.24 s against 1.2 s. The counts come from both
   Before, corrections of earlier days were lost with it (#763).
 - 2026-12-31: the raw table lists a rollup before it is computed, so a creation that was stopped is finished by the next
   refresh, and is named until then. `WITH NO DATA` leaves the computing to maintenance (#777).
+- 2027-01-01: a refresh reads each file once, whatever its memory limit: steps and queries end between files, and the
+  series of a partition are taken in ranges
+  ([decision 79](decisions/0079-refreshes-read-files-once.md)).
