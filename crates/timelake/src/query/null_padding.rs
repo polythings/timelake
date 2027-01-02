@@ -1,21 +1,25 @@
-//! Columns that an outer join or grouping sets fill with NULL.
+//! Joins and grouping sets that are said to keep more of their input than they do.
 //!
 //! DataFusion keeps for each step of a physical plan how its rows are sorted, which columns have one value only, and which
-//! are equal. It leaves out sorts that change nothing by that. In DataFusion 55, two kinds of steps hand on what they know of
-//! their input, though they put NULL in the place of some of its values, and the rows came in the wrong order, without an
-//! error:
+//! are equal. It leaves out sorts that change nothing by that. In DataFusion 55, some steps hand on what they know of
+//! their input though it isn't true of their own rows, and these came in the wrong order, without an error:
 //!
 //! - After `a LEFT JOIN (SELECT id, 2 AS k FROM …) b`, `b.k` counts as 2 in every row, also in those without a match. So
 //!   `ORDER BY b.k` sorted nothing, and `OVER (ORDER BY b.k)` took rows that aren't next to each other for peers
 //!   ([#764](https://github.com/polythings/timelake/issues/764)).
 //! - `GROUP BY ROLLUP (k, v)`, `CUBE`, and `GROUPING SETS` say it of a column with one value only in their input, though
 //!   many of their rows have NULL there ([#795](https://github.com/polythings/timelake/issues/795)).
+//! - A hash join or sort-merge join keeps the order of one side, and says that rows which are equal in it come in the
+//!   order of the other. But each of them gets its matches from the start. So `ORDER BY p.a, b.x` sorted nothing if `p`
+//!   and `b` are sorted by these ([#809](https://github.com/polythings/timelake/issues/809)).
 //!
-//! So [`ForgetPadded`] puts a [`PaddedExec`] below such a step, which hands the rows on and says less about them: that
-//! columns are equal to each other, since they are NULL together, and for grouping sets nothing. It is only there if the
-//! input has something to forget.
+//! So [`ForgetPadded`] puts a [`PaddedExec`] below such a step, which hands the rows on and says less about them. Where
+//! NULL is put in, only that columns are equal to each other, since they are NULL together, and for grouping sets nothing.
+//! For the side whose order a join doesn't keep, all but the order. It is only there if the input has something to forget.
 //!
-//! DataFusion 56 does without. The test `datafusion_needs_this` fails with it. Then this file can go.
+//! DataFusion 56 has NULL right, and its main branch, for 57, the orders
+//! ([apache/datafusion#25053](https://github.com/apache/datafusion/pull/25053)). The test `datafusion_needs_this` fails at
+//! the first one, and this file can go after the last.
 
 use std::fmt;
 use std::sync::Arc;
@@ -46,7 +50,15 @@ use datafusion::physical_plan::{
 enum Left {
     /// How they are sorted, and which columns are equal.
     OrderAndEqualColumns,
+    EqualColumns,
+    AllButOrder,
     Nothing,
+}
+
+impl Left {
+    fn order(self) -> bool {
+        self == Self::OrderAndEqualColumns
+    }
 }
 
 type Rule = Arc<dyn PhysicalOptimizerRule + Send + Sync>;
@@ -62,7 +74,7 @@ pub(super) fn forgetting_padded(rules: Vec<Rule>) -> Vec<Rule> {
     rules.into_iter().flat_map(with_ours).collect()
 }
 
-/// Puts a [`PaddedExec`] below each step that fills columns of its input with NULL.
+/// Puts a [`PaddedExec`] below each step that would keep too much of what is known of its input.
 #[derive(Debug)]
 struct ForgetPadded;
 
@@ -96,7 +108,7 @@ impl PhysicalOptimizerRule for ForgetPadded {
     }
 }
 
-/// For each input of `node` that has columns filled with NULL, what is left to say about it. Empty if there is none.
+/// For each input of `node` about which not all stays true, what is left to say about it. Empty if there is none.
 fn padded(node: &dyn ExecutionPlan) -> Vec<Option<Left>> {
     if let Some(aggregate) = node.downcast_ref::<AggregateExec>() {
         return if aggregate.group_expr().has_grouping_set() { vec![Some(Left::Nothing)] } else { vec![] };
@@ -111,7 +123,13 @@ fn padded(node: &dyn ExecutionPlan) -> Vec<Option<Left>> {
         return vec![];
     };
     let padded = Some(Left::OrderAndEqualColumns);
+    let (hash, merge) = (node.is::<HashJoinExec>(), node.is::<SortMergeJoinExec>());
     match join {
+        // A hash join keeps the order of its second input, and a merge join that of its first.
+        JoinType::Inner if hash => vec![Some(Left::AllButOrder), None],
+        JoinType::Inner if merge => vec![None, Some(Left::AllButOrder)],
+        JoinType::Right if hash || merge => vec![Some(Left::EqualColumns), None],
+        JoinType::Left if merge => vec![None, Some(Left::EqualColumns)],
         JoinType::Left => vec![None, padded],
         JoinType::Right => vec![padded, None],
         JoinType::Full => vec![padded, padded],
@@ -123,9 +141,13 @@ fn padded(node: &dyn ExecutionPlan) -> Vec<Option<Left>> {
 fn says_more(input: &Arc<dyn ExecutionPlan>, left: Left) -> bool {
     let known = input.equivalence_properties();
     let computed = |class: &EquivalenceClass| class.iter().any(|expr| !expr.is::<Column>());
+    let ordered = !known.oeq_class().is_empty();
     match left {
-        Left::OrderAndEqualColumns => !known.constants().is_empty() || known.eq_group().iter().any(computed),
-        Left::Nothing => !known.eq_group().is_empty() || !known.oeq_class().is_empty(),
+        Left::OrderAndEqualColumns | Left::EqualColumns => {
+            !known.constants().is_empty() || known.eq_group().iter().any(computed) || (ordered && !left.order())
+        }
+        Left::AllButOrder => ordered,
+        Left::Nothing => !known.eq_group().is_empty() || ordered,
     }
 }
 
@@ -140,15 +162,18 @@ struct PaddedExec {
 impl PaddedExec {
     fn new(input: Arc<dyn ExecutionPlan>, left: Left) -> Self {
         let known = input.equivalence_properties();
-        let mut says = EquivalenceProperties::new(input.schema());
-        if left == Left::OrderAndEqualColumns {
-            let columns = |class: &EquivalenceClass| {
-                EquivalenceClass::new(class.iter().filter(|expr| expr.is::<Column>()).cloned())
-            };
-            says = EquivalenceProperties::new_with_orderings(input.schema(), known.oeq_class().iter().cloned());
-            says.add_equivalence_group(EquivalenceGroup::new(known.eq_group().iter().map(columns)))
-                .expect("columns of the same rows are equal");
-        }
+        let orders = known.oeq_class().iter().filter(|_| left.order()).cloned();
+        let mut says = EquivalenceProperties::new_with_orderings(input.schema(), orders);
+        let columns =
+            |class: &EquivalenceClass| EquivalenceClass::new(class.iter().filter(|expr| expr.is::<Column>()).cloned());
+        let equal = match left {
+            Left::OrderAndEqualColumns | Left::EqualColumns => {
+                EquivalenceGroup::new(known.eq_group().iter().map(columns))
+            }
+            Left::AllButOrder => known.eq_group().clone(),
+            Left::Nothing => EquivalenceGroup::default(),
+        };
+        says.add_equivalence_group(equal).expect("columns of the same rows are equal");
         let properties = Arc::new(PlanProperties::clone(input.properties()).with_eq_properties(says));
         Self { input, left, properties }
     }
@@ -242,13 +267,20 @@ mod tests {
         let joined = format!("SELECT b.k FROM (VALUES (1), (3), (2), (4), (1)) a(id) LEFT JOIN {b} ON a.id = b.id");
         let constant = "(SELECT 2 AS k, v FROM (VALUES (1)) t(v)) c";
         let rolled_up = format!("SELECT k FROM {constant} GROUP BY ROLLUP (k, v)");
-        for (sql, right) in [(joined, ["--222", "222--"]), (rolled_up, ["-22", "22-"])] {
+        let p = "(SELECT * FROM (VALUES (1, 1), (1, 2), (2, 1), (3, 3), (3, 4)) v(a, id) ORDER BY a LIMIT 5) p";
+        let q = "(SELECT * FROM (VALUES (1, 1), (2, 1), (1, 2), (2, 2)) v(id, b) ORDER BY b LIMIT 4) q";
+        let both = format!("SELECT q.b FROM {p} JOIN {q} ON p.id = q.id");
+        for (sql, [first, last], right) in [
+            (joined, ["k NULLS FIRST", "k NULLS LAST"], ["--222", "222--"]),
+            (rolled_up, ["k NULLS FIRST", "k NULLS LAST"], ["-22", "22-"]),
+            (both, ["p.a, q.b", "p.a, q.b DESC"], ["112212", "221121"]),
+        ] {
             let mut answers = vec![];
-            for nulls in ["FIRST", "LAST"] {
-                let sorted = SessionContext::new().sql(&format!("{sql} ORDER BY k NULLS {nulls}")).await.unwrap();
+            for by in [first, last] {
+                let sorted = SessionContext::new().sql(&format!("{sql} ORDER BY {by}")).await.unwrap();
                 answers.push(first_column(&sorted.collect().await.unwrap()));
             }
-            // Without a sort, both come in the order that the rows have anyway.
+            // Without a sort, at least one comes in the order that the rows have anyway.
             assert_ne!(answers, right, "DataFusion answers this itself: {sql}");
         }
     }

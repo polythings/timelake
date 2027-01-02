@@ -45,6 +45,9 @@ AROUND = (
     "SELECT * FROM d WHERE d.id IN (SELECT $column FROM $table)",
     "SELECT id, k, sum(v) AS v FROM d GROUP BY $sets ORDER BY id, k, v",
     "SELECT id, count(*) OVER (ORDER BY id) AS n FROM (SELECT id, k FROM d GROUP BY $sets) e",
+    "SELECT e.id, s.v FROM $ordered ORDER BY e.id, s.v",
+    "SELECT s.v, e.id FROM $ordered ORDER BY s.v, e.id",
+    "SELECT e.id, s.v, rank() OVER (ORDER BY e.id, s.v) AS n FROM $ordered",
 )
 """What stands around a grouping `d`."""
 
@@ -210,9 +213,18 @@ class Grouped(Query):
         return select(f"{by[0]} AS id, {by[1]} AS k, {total} AS v", source, where, "GROUP BY", groups)
 
     def sql(self) -> str:
+        table, column = f"x.t{self.rng.randrange(len(SIZES))}", self.rng.choice(COLUMNS)
+        # Two sides with an order of their own (#809). The limit keeps it, and is above the number of rows.
+        sides = [
+            f"({select('*', 'd', 'ORDER BY id LIMIT 99999')}) e",
+            f"({select('*', table, 'ORDER BY v LIMIT 99999')}) s",
+        ]
+        self.rng.shuffle(sides)
+        join = f" {self.rng.choice(['JOIN', 'LEFT JOIN', 'RIGHT JOIN'])} ".join(sides)
         around = Template(self.rng.choice(AROUND)).substitute(
-            table=f"x.t{self.rng.randrange(len(SIZES))}",
-            column=self.rng.choice(COLUMNS),
+            table=table,
+            column=column,
+            ordered=f"{join} ON e.{self.rng.choice(COLUMNS)} = s.{column}",
             kind=self.rng.choice(["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN", *ONLY_LEFT]),
             counted=self.rng.choice(["count(*)", "sum(t.v)", "min(t.id)"]),
             key=self.rng.choice(["id", "id", "id", "k", "id, k", "id, v"]),

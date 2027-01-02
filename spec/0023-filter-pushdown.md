@@ -41,6 +41,9 @@ for local files only.
 - **Columns with one value only** (#764, #795): DataFusion 55 still takes them for constants after an outer join or grouping sets have
   put NULL beside that value, and leaves out sorts by them. `query/null_padding.rs` puts a step below such a join or
   grouping that hands the rows on without that claim ([decision 83](decisions/0083-only-true-keys.md)).
+- **The order after a join** (#809): DataFusion 55 and 56 say that the rows of a hash join or sort-merge join are sorted by one side, and
+  then by the other. Rows that are equal in the first order aren't. `query/null_padding.rs` takes the order from the other side
+  ([decision 91](decisions/0091-one-order-after-a-join.md)).
 - **Measured** (2026-10-17, [`bench/results/PERFORMANCE.md`](../bench/results/PERFORMANCE.md), P8): TSBS geomeans 4–5%
   faster on local disk, selective group-bys up to 40%; first queries 12–17% slower at 20 ms per request. The Phase 0
   baseline found the same direction in plain DataFusion: 1.2–1.6× slower on object storage (extra range requests),
@@ -58,3 +61,4 @@ for local files only.
 - 2026-12-30: filters from joins stop at a name that leads to more than one column (#731).
 - 2027-01-02: rules that leave work out because of a key only see keys that are true (#747, #793).
 - 2027-01-02: sorts by a constant stay above steps that put NULL beside it (#764, #795).
+- 2027-01-02: a join counts as sorted by one side only (#809).
