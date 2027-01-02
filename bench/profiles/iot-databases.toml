@@ -1,4 +1,5 @@
-# The databases made for devices, or used by IoT platforms (spec 44), by hand: they aren't in the weekly run. Apache
+# The databases made for devices, or used by IoT platforms (spec 44), by hand: they aren't in the weekly run.
+# Run it for a new release of either database, and when Timelake's way to write or to merge changes. Apache
 # IoTDB (decision 85) and Apache Cassandra (decision 86) beside Timelake, each on one node of the same machine's disk.
 # Needs infra/jvm.sh for Cassandra's loader. The servers start and stop with BENCH_SERVERS=infra/servers.sh.
 tunings = ["tuned", "default"]

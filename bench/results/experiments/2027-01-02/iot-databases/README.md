@@ -1,9 +1,9 @@
 # Apache IoTDB and Apache Cassandra beside Timelake
 
 Results of the profile [`iot-databases.toml`](../../../../profiles/iot-databases.toml) (#770, #771), with what the charts of the
-website leave out: small reads, memory, sizes per reading, costs, and the parts that were lost. Loading late rows is where
-both databases are faster than Timelake, by 1.4 to 3.5 times when each is tuned. The reason is known and is
-[#66](https://github.com/polythings/timelake/issues/66).
+website leave out: small reads, memory, sizes per reading, costs, and the parts that were lost. IoTDB loads late rows 1.9 to 3.9 times as fast
+as Timelake, and tuned Cassandra 1.4 to 2.5 times. Cassandra with default settings takes longer than Timelake: 47 to 93 seconds against 20 to 28. Why
+Timelake is slow there is known: [#66](https://github.com/polythings/timelake/issues/66).
 
 **Method:** one c8gd.2xlarge (8 cores, 15.7 GB of memory, its own NVMe disk) in AWS, with one system working at a time. IoTDB 2.0.12 and
 Cassandra run as one node with one copy of the data. Each query has 300 seconds, and every answer is checked against the
@@ -12,7 +12,8 @@ decisions [85](../../../../../spec/decisions/0085-iotdb-table-model.md) and [86]
 
 **Which runs:** the run files are in [`results/runs`](../../../runs), named `20270102T…iot-databases…`. TSBS IoT ran twice. In the first
 runs (until 11:40 UTC) Cassandra's query `fleet-last-hour-avg` gave "not a number" for a mean of no values, and its answers are marked as wrong.
-The query is corrected, and the later runs replace them. The tables below use the later ones.
+The query is corrected, and the later runs replace them. The tables below use the later ones. The `commit` of each file is the pushed one with the
+same code: the runs were of a temporary commit that had only two unused scripts more.
 
 ## Loading
 
@@ -91,12 +92,17 @@ Default:
 | Read | Timelake | IoTDB | Cassandra |
 | --- | ---: | ---: | ---: |
 | newest value of one series | 1.0 / 1.3 | 3.5 / 4.6 | 2.4 / 2.9 |
-| newest value of all 500 series | 0.9 / 1.2 | 12,615.5 / 12,653.6 | 11.1 / 11.6 |
+| newest value of all 500 series | 0.9 / 1.2 | 12,615.5 / 12,653.6 (*) | 11.1 / 11.6 |
 | one series, last hour | 3.0 / 3.5 | 3.9 / 5.1 | 3.4 / 7.1 |
 | one series, last day | 3.1 / 4.5 | 4.1 / 7.2 | 6.1 / 61.7 |
 | one series, 30 days | 10.5 / 64.7 | 7.1 / 160.2 | 70.3 / 3,782.9 |
 | one series, a long range | 11.5 / 17.8 | 8.0 / 18.0 | 78.8 / 468.1 |
 | a machine's last 10 alarms | 26.4 / 28.5 | 4.3 / 5.2 | 4.4 / 6.1 |
+
+(*) This is our statement, not a limit of the server. Default runs send every system the same plain SQL, here `ROW_NUMBER()` over each series'
+rows, newest first. IoTDB computes it over all 188 million rows. Tuned runs ask with `last` and `last_by`, as its docs recommend, and it
+can answer these from its cache of last values: 8.2 ms. The server and its settings are the same in both, so a query written that way should take
+about as long as the tuned one, which was not measured on the default tables. It is also why other queries for the newest rows, such as `last-loc`, take IoTDB seconds in the default runs.
 
 - **The tree model** is IoTDB's older one. The same rows are loaded into it, by another client
   ([`small_reads.py.txt`](../iotdb-models/small_reads.py.txt)), and the same reads are sent in the same order. Its numbers are in [`small-reads-iotdb-tree.jsonl`](small-reads-iotdb-tree.jsonl), and the benchmark's other
