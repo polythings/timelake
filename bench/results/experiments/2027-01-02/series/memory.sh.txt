@@ -9,6 +9,8 @@ for c in (2,8):
       peaks=[]
       for _ in range(3):
         p=subprocess.Popen(["taskset","-c",f"0-{c-1}","AFTER","--warehouse",a.lake,"sql","--set","read_dedup_in_parts="+on,"--bench-runs","1",queries("l")[q]],stdout=subprocess.DEVNULL)
-        peaks.append(os.wait4(p.pid,0)[2].ru_maxrss//1024)
+        _,status,used=os.wait4(p.pid,0)
+        assert status==0,q
+        peaks.append(used.ru_maxrss//1024)
       print(c,q,"parts="+on,"peak MiB",sorted(peaks),flush=True)
 PY
