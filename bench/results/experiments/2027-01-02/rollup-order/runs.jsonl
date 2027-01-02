@@ -1,0 +1,6 @@
+{"build": "before", "cmd": "maintain --max-refresh-time 600s", "s": 37.9, "cpu s": 158.4, "GB": 9.21, "read GB": 17.47, "disk GB": 8.82}
+{"build": "after", "cmd": "maintain --max-refresh-time 600s", "s": 14.5, "cpu s": 53.3, "GB": 4.53, "read GB": 10.34, "disk GB": 0.55}
+{"build": "before", "cmd": "maintain --max-refresh-time 600s", "s": 42.6, "cpu s": 155.9, "GB": 8.97, "read GB": 16.3, "disk GB": 7.86}
+{"build": "after", "cmd": "maintain --max-refresh-time 600s", "s": 19.1, "cpu s": 57.4, "GB": 4.62, "read GB": 10.34, "disk GB": 0.05}
+{"build": "before", "cmd": "maintain --max-refresh-time 600s", "s": 39.3, "cpu s": 161.3, "GB": 9.3, "read GB": 16.58, "disk GB": 7.31}
+{"build": "after", "cmd": "maintain --max-refresh-time 600s", "s": 14.8, "cpu s": 56.2, "GB": 4.15, "read GB": 10.34, "disk GB": 0.81}

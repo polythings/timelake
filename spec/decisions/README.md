@@ -125,6 +125,7 @@ missing.
 | 81 | [Queries of many series find the rows of these series first](0081-rows-of-series-first.md) | Accepted | 2027-01-02 | Medium | Partly |
 | 82 | [A temporary file is open only for one block, and a process reads 64 at once](0082-open-files-of-the-process.md) | Accepted | 2027-01-02 | High | In the repository |
 | 85 | [The benchmarks use IoTDB's table model](0085-iotdb-table-model.md) | Accepted | 2027-01-02 | High | Partly |
+| 89 | [Narrower rollups come before the one that has waited longest](0089-narrower-rollups-first.md) | Accepted | 2027-01-02 | High | In the repository |
 
 <!-- decisions:end -->
 

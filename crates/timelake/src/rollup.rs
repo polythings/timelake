@@ -30,6 +30,7 @@ mod levels;
 mod limit;
 #[cfg(test)]
 pub(crate) mod meanwhile;
+mod order;
 mod plan;
 #[cfg(test)]
 mod reads;
@@ -59,7 +60,7 @@ use arrow::datatypes::DataType;
 use iceberg::spec::SnapshotRef;
 use timelake_format::commit::MAX_ATTEMPTS;
 use timelake_format::history::{Commit, RolledBack};
-use timelake_format::maintain::{Appended, MaintainOptions, Turns};
+use timelake_format::maintain::{Appended, Turns};
 use timelake_format::progress::{Goal, Progress};
 use timelake_format::rollup::RollupFieldIds;
 use timelake_format::{Chunk, Contract, RefreshBy, duration_micros};
@@ -89,6 +90,7 @@ use create::is_being_created;
 pub(crate) use create::{New, create, go_on, no_bucket_yet, refresh_listed, unfinished, waits_for};
 use limit::Costs;
 pub(crate) use limit::Share;
+pub(crate) use order::refresh_all;
 pub(crate) use plan::Part;
 use refilled::{Rows, kept_since, labels};
 use series::Queries;
@@ -107,8 +109,6 @@ const FIRST_ROWS: u64 = 5_000_000;
 const LONGER_STEP: u64 = 4;
 /// After a query needed too much memory, the next ones are shorter. After this many that fitted, they get longer again.
 const LONGER_AFTER: u32 = 8;
-/// If an append can't refresh all rollups, the one that has waited longest gets one part of this many of the limit.
-const PARTS_OF_LIMIT: u64 = 2;
 /// The buckets of one query of a refresh take one part of this many of the memory limit at most, about: it keeps them more
 /// than once, and what it reads.
 const PARTS_OF_MEMORY: u64 = 4;
@@ -756,127 +756,6 @@ pub(crate) async fn lacking(raw: &Table, mode: RollupRefresh, expired: &[LiveEnt
     futures::future::join_all(lacking).await.into_iter().flatten().min()
 }
 
-/// Refreshes the rollups of `raw` (`opts` picks which), all that can be. A listed name that is no rollup of `raw` any
-/// more is skipped. With [`RollupRefresh::Due`], a rollup that lacks rows of `expired`, the files that retention is
-/// about to drop, is due as well, unless it is only refreshed on request.
-///
-/// `opts.max_values` and `opts.max_refresh_time` are limits for all of them together. Only a single bucket that has more is computed
-/// nevertheless, once its rollup has waited longest, and what [`to_write`] can't leave for later.
-pub(crate) async fn refresh_all(raw: &Table, opts: &MaintainOptions, expired: &[LiveEntry]) -> Refreshed {
-    let mut done = Refreshed::default();
-    if opts.rollups == RollupRefresh::Never {
-        return done;
-    }
-    let mut rollups = to_refresh(raw, opts, expired).await;
-    if rollups.is_empty() {
-        return done;
-    }
-    // Once for all, before a refresh can replace the buckets that show what an earlier release dropped.
-    let looked = if rollups.iter().any(|r| r.unsure) { begin_record(raw).await } else { Ok(None) };
-    let failed = looked.is_err();
-    done.recorded = looked.unwrap_or_default();
-    let mut raw = done.recorded.as_ref().map_or(raw, |r| &r.table).clone();
-    let search = search_for(&raw, rollups.iter().filter_map(|r| r.def.as_ref()));
-    let mut left = opts.max_values;
-    // A wider rollup is computed from a narrower one, so the narrowest comes first. But one that takes the whole limit
-    // each time would keep the others from ever getting any. So the one that has waited longest begins, with its part.
-    let begun = Instant::now();
-    let has_limit = left.is_some() || opts.max_refresh_time.is_some();
-    let waited = (0..rollups.len()).filter(|_| has_limit).min_by_key(|i| rollups[*i].last).unwrap_or(0);
-    rollups[..=waited].rotate_right(1);
-    let (mut stop, mut spent) = (false, false);
-    let until = opts.max_refresh_time.and_then(|time| begun.checked_add(time));
-    for (i, Outdated { name, mode, unsure, .. }) in rollups.into_iter().enumerate() {
-        let is_over = |until: Option<Instant>| until.is_some_and(|until| Instant::now() >= until);
-        // Without a step yet, the time went into finding that there is nothing to do.
-        if i > 0 && (stop || left == Some(0) || spent && is_over(until)) {
-            done.more = true;
-            break;
-        }
-        let out_of_turn = i == 0 && waited > 0;
-        // It is also the turn of one that comes after others with nothing to do. Otherwise, a bucket above the limit would
-        // never be computed.
-        let share = left
-            .map(|left| Share { values: if out_of_turn { left / PARTS_OF_LIMIT } else { left }, one_at_least: !spent });
-        // One that needs to know looks again if that failed: its error says why it can't be refreshed.
-        let part = opts.max_refresh_time.map(|time| time / u32::try_from(PARTS_OF_LIMIT).unwrap_or(1));
-        let until = if out_of_turn { part.and_then(|part| begun.checked_add(part)) } else { until };
-        let limits = Limits { share, until, memory: None };
-        let mut of_it = Refresh::default();
-        let given = (!(failed && unsure)).then_some(&raw);
-        let of = RefreshOf {
-            lake: raw.lake(),
-            name: &name,
-            mode,
-            search: Some(&search),
-            limits,
-            rows_at_once: ROWS_AT_ONCE,
-            creation: Creation::Others,
-        };
-        let ended = of.run(given, &mut of_it).await;
-        // Also the steps before one that failed.
-        let Refresh { rows, by_series, skipped, lost, values, more, replaced, recorded, committed: _ } = of_it;
-        done.rollups += usize::from(rows > 0 || replaced);
-        done.rows += rows;
-        done.by_series += by_series;
-        done.skipped += skipped;
-        done.lost += lost;
-        done.more |= more;
-        left = left.map(|left| left.saturating_sub(values));
-        spent |= values > 0;
-        if let Some(newer) = recorded {
-            raw = newer.table.clone();
-            done.recorded = Some(newer.after(done.recorded.take()));
-        }
-        match ended {
-            // What is computed from this one would read the raw table where this one lacks rows.
-            Ok(()) => stop = more && !out_of_turn,
-            // Dropped meanwhile.
-            Err(Error::NotFound(_)) if matches!(listed(&raw, raw.lake().load(&name).await), Ok(None)) => {}
-            Err(e) => done.failed.push((name, e)),
-        }
-    }
-    done
-}
-
-/// A rollup for [`refresh_all`] to refresh.
-struct Outdated {
-    /// `None` if it can't be read.
-    def: Option<Definition>,
-    /// When this process last saw a commit to it (ms since the epoch).
-    last: i64,
-    name: TableName,
-    mode: RollupRefresh,
-    /// Its refresh has to know what the raw table dropped, which isn't recorded.
-    unsure: bool,
-}
-
-/// The rollups of `raw` that [`refresh_all`] refreshes, narrowest buckets first: a wider rollup is then computed from
-/// an up-to-date narrower one.
-async fn to_refresh(raw: &Table, opts: &MaintainOptions, expired: &[LiveEntry]) -> Vec<Outdated> {
-    let rollups = names(raw).map(|name| async move {
-        let (def, last_chance, unsure) = match listed(raw, raw.lake().table(&name).await) {
-            Ok(rollup) => {
-                let (t, def) = rollup?;
-                let last_chance =
-                    t.contract().rollup_refresh_interval.is_some() && lacks_from(raw, (&t, &def), expired).is_some();
-                let unsure = unsure(raw, &t, def.width).await.unwrap_or(true);
-                (Some(def), last_chance, unsure)
-            }
-            // The refresh finds out what is wrong with it.
-            Err(_) => (None, !expired.is_empty(), false),
-        };
-        let mode = if last_chance { RollupRefresh::Always } else { opts.rollups };
-        let now = mode != RollupRefresh::Due || due(raw, &name, opts.turns.as_ref());
-        let last = raw.lake().known(&name).and_then(|(_, rollup)| Some(rollup.current_snapshot()?.timestamp_ms()));
-        now.then_some(Outdated { def, last: last.unwrap_or(0), name, mode, unsure })
-    });
-    let mut rollups: Vec<_> = futures::future::join_all(rollups).await.into_iter().flatten().collect();
-    let width = |r: &Outdated| r.def.as_ref().map_or(i64::MAX, |def| def.width);
-    rollups.sort_by(|a, b| (width(a), &a.name).cmp(&(width(b), &b.name)));
-    rollups
-}
-
 /// Whether a rollup may need a refresh, and it is the turn of this run's appends (`turns`), judged from the version this
 /// process last saw (no requests); `true` when it saw none.
 fn due(raw: &Table, name: &TableName, turns: Option<&Turns>) -> bool {
@@ -999,10 +878,8 @@ impl RefreshOf<'_> {
         let (mut lost_in_a_row, mut after, mut raw) = (0, None, raw.cloned());
         let mut has_steps = false;
         loop {
-            // The raw table is loaded again if another refresh came first: it can have gone back to an earlier version.
-            let given = raw.take();
             let mut done = Refresh::default();
-            let end = Box::pin(self.attempt(given.as_ref(), left(all.values), (after, has_steps), &mut done)).await;
+            let end = Box::pin(self.attempt(raw.as_ref(), left(all.values), (after, has_steps), &mut done)).await;
             all.add(done);
             let end = end?;
             if end == End::Done {
@@ -1018,6 +895,15 @@ impl RefreshOf<'_> {
                     return Err(gave_up(self.name));
                 }
                 back_off(lost_in_a_row + 1).await;
+            }
+            // It goes on with the version that it was given, as the narrower rollups that it is computed from have been
+            // refreshed from that. What came since is for the next run. But if another refresh came first, the raw table
+            // can have gone back to an earlier version.
+            raw = all.recorded.as_ref().filter(|_| raw.is_some()).map(|r| r.table.clone()).or(raw);
+            if let (End::Lost { .. }, Some(given)) = (end, &raw)
+                && !has_version_of(&self.lake.load(given.name()).await?, given)
+            {
+                raw = None;
             }
             has_steps |= !matches!(end, End::Lost { steps: 0 });
             after = Some(end);
@@ -1154,6 +1040,13 @@ async fn costs_of(
         costs.instead(&source, &source.files().await?, times);
     }
     Ok((costs, Queries::new(raw, def, groups).await?))
+}
+
+/// Whether the current version of `table` comes from that of `earlier`, as far as its snapshots tell.
+fn has_version_of(table: &Table, earlier: &Table) -> bool {
+    let (metadata, id) = (table.metadata(), earlier.metadata().current_snapshot_id());
+    let parent = |s: &&SnapshotRef| s.parent_snapshot_id().and_then(|parent| metadata.snapshot_by_id(parent));
+    std::iter::successors(metadata.current_snapshot(), parent).any(|s| Some(s.snapshot_id()) == id)
 }
 
 /// The raw table of `rollup` to refresh it from: `raw`, unless that is older than what the rollup has rows of. The

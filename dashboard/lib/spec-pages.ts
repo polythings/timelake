@@ -144,4 +144,5 @@ export const DECISION_PAGES: Record<string, () => Promise<{ default: MDXContent 
   "0081-rows-of-series-first": () => import("@spec/decisions/0081-rows-of-series-first.md"),
   "0082-open-files-of-the-process": () => import("@spec/decisions/0082-open-files-of-the-process.md"),
   "0085-iotdb-table-model": () => import("@spec/decisions/0085-iotdb-table-model.md"),
+  "0089-narrower-rollups-first": () => import("@spec/decisions/0089-narrower-rollups-first.md"),
 }

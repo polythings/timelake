@@ -765,5 +765,18 @@
     "summary": "The table model. All queries of both workloads can be written in it, and the server answers all of each. The tree model loads a quarter faster here, answers small reads 5 to 16 ms sooner, and takes the same space, but it can't express most of the queries. We say so beside the results. The loader sends the rows of a device beside each other, 10,000 in a request.",
     "specs": [44],
     "issues": [770]
+  },
+  {
+    "number": 89,
+    "slug": "0089-narrower-rollups-first",
+    "title": "Narrower rollups come before the one that has waited longest",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2027-01-02",
+    "confidence": "high",
+    "rawData": "all",
+    "summary": "In a run with a limit, the narrowest rollup comes first. Those that are narrower than the one that has waited longest get up to half of the limit. Then that one has its turn with all that is left, and a step at least. So it is computed from what the narrower ones just got, and no rollup waits forever. A rollup whose refresh failed comes after all others until it has newer buckets, so it doesn't take their time.",
+    "specs": [27],
+    "issues": [808]
   }
 ]

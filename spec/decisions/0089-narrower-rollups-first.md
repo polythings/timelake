@@ -1,0 +1,84 @@
+---
+number: 89
+title: Narrower rollups come before the one that has waited longest
+status: accepted
+decided: 2027-01-02
+confidence: high
+raw-data: all
+specs: [27]
+issues: [808]
+---
+
+# 89. Narrower rollups come before the one that has waited longest
+
+**Accepted** · decided 2027-01-02 · confidence: high · raw data: in the repository · specs: [27](../0027-rollups.md)
+
+## Question
+
+A run that refreshes the rollups of a table can have a limit of time or values, as the maintenance after an append has. So that no
+rollup waits forever, the one that had waited longest came first. But a wide rollup is computed from narrower ones, and only where
+these are up to date. Coming first, it read the table's rows instead, which can need more memory than there is. One that failed
+had waited longest from then on, so it came first and failed each time. In which order do rollups come, so that each
+gets its turn, and a wide one is computed from the narrower ones?
+
+## Options
+
+- **Narrower ones first, with half of the limit at most:** then the one that has waited longest has its turn, with all that is left,
+  and then the others go on. One that failed comes last, and its failure counts as its turn.
+- **The one that has waited longest first,** with half of the limit, as before.
+- **Always from the narrowest to the widest.** If the narrowest one takes the whole limit each time, the others never get any.
+  [Decision 79](0079-refreshes-read-files-once.md) has measurements with runs of 5 s and 20 s, and didn't take it for that reason.
+- **Half of the limit for the narrowest, half of the rest for the next, and so on.** It needs no record of turns. But the seventh of
+  seven rollups would get a 64th of the limit, which is less than one of its buckets. Not measured.
+
+## Measurements
+
+**Setup:** commit ae91352d5 and the same with this change, 2 January 2027, a shared machine with other jobs, 6 processors for the
+process, a local disk. 300 million made-up readings of 30,000 series on one day, in 1,000 files that overlap, and seven rollups
+from 1 minute to 1 day. The one of days has waited longest, and all lack some late rows. `timelake maintain
+--max-refresh-time 600s` with 5 GB for the queries, medians of 3 runs in turns:
+
+| | Before | Narrower ones first |
+|---|---:|---:|
+| seconds | 39.3 | 14.8 |
+| peak memory, GB | 9.2 | 4.5 |
+| read, GB | 16.6 | 10.3 |
+| temporary disk, GB, about | 7.9 | 0.6 |
+
+Both gave the same buckets. With 32 partitions instead of 6, as with a lake in S3, a rollup of days that is computed from the
+rows fails with this limit.
+
+**Raw results, and how to repeat it:**
+[`bench/results/experiments/2027-01-02/rollup-order/`](../../bench/results/experiments/2027-01-02/rollup-order/README.md).
+
+## Decision
+
+In a run with a limit, the narrowest rollup comes first. Those that are narrower than the one that has waited longest get up to
+half of the limit. Then that one has its turn with all that is left, and a step at least. So it is computed from what the narrower ones
+just got, and no rollup waits forever. A rollup whose refresh failed comes after all others until it has newer buckets, so it
+doesn't take their time.
+
+- **The failure is written into the rollup** (`timelake.rollup-failed-at`), since the next run can be another process. That is one
+  commit to its properties. A failure only because another process came first isn't written.
+- **All rollups of a run stay at one version of the table.** One whose earlier refresh had been stopped went on from that
+  one's goal to the newest version, which the narrower ones didn't have yet, and read the rows. Now it goes on to the version
+  that the run began with. After a commit that was lost to another process, too, unless the table was rolled back or the other
+  process left newer buckets.
+
+## How sure we are
+
+High that wide rollups come from narrower ones: a test with seven rollups counts which files are read while appends
+come before the first commit to each of them, after a failure and after a refresh that was stopped. It fails without either of the two changes. Medium for the numbers,
+which are from one state of one table.
+
+## What the measurements can't show
+
+- A process that is killed, for example for its memory, writes no failure. Its rollup keeps its turn, which comes after the
+  narrower ones.
+- If the narrower rollups can't catch up with half of the limit, the wide one still reads the table's rows for the whole of each
+  bucket that lacks any.
+
+## What would change our mind
+
+- Wide rollups that often read the table's rows because the narrower ones aren't through: then a bucket should be put together from
+  the narrower buckets that are right and the rows of the others.

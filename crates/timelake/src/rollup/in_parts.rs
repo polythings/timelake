@@ -88,8 +88,8 @@ async fn a_load_is_refreshed_in_parts_from_the_newest_on() {
     }
 }
 
-/// The rollup that has waited longest begins with a part of the limit, and the narrowest gets the rest. A bucket that has
-/// more than the limit is computed when its rollup's turn comes, and nothing else then.
+/// The narrower rollups begin with a part of the limit, and the one that has waited longest gets the rest. A bucket that
+/// has more than the limit is computed when its rollup's turn comes.
 #[tokio::test(flavor = "multi_thread")]
 async fn each_rollup_gets_a_turn() {
     // How many values the hours have is estimated by their files, which have a month each.
@@ -107,7 +107,32 @@ async fn each_rollup_gets_a_turn() {
     // Days come from the hours that are done, which have more values here than the few readings.
     assert_eq!(run().await, (2, vec![Some(10), Some(5), None]));
     let (refreshed, now) = run().await;
-    assert!(refreshed == 1 && now[..2] == [Some(10), Some(5)] && now[2].is_some_and(|back_to| back_to < 13), "{now:?}");
+    assert!(refreshed == 2 && now[..2] == [Some(12), Some(5)] && now[2].is_some_and(|back_to| back_to < 13), "{now:?}");
+}
+
+/// The narrowest rollup never has all, since history is loaded faster than a run computes it, and the widest one fails
+/// each time. The one between them still gets its turns, and the one that failed goes on once it can.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollup_that_fails_takes_no_turns_of_others() {
+    let _today = AnotherToday::fixed();
+    let store = loaded().await;
+    store.fail(Op::Put, "iot/r_week/data/");
+    let mut failures = 0;
+    for run in 0..8 {
+        table(&store, "r").await.append(&[days(&[40 + run], 5, &[1, 2, 3])], no_maintenance()).await.unwrap();
+        crate::flush().await;
+        // Maintenance says so, and that is all that it is about.
+        if let Err(e) = maintain_with(&store, part(4 * OF_A_DAY)).await {
+            assert!(e.to_string().contains("r_week"), "{e}");
+            failures += 1;
+        }
+    }
+    assert!((1..=4).contains(&failures), "{failures}");
+    assert!(back_to(&store, "r_day").await.is_some_and(|back_to| back_to > 5), "{:?}", back_to(&store, "r_day").await);
+    check_answers(&store, "one fails").await;
+    store.heal();
+    finish(&store, 4 * OF_A_DAY, "none fails").await;
+    check_buckets(&store, "none fails").await;
 }
 
 /// No bucket is computed twice, except for those that got rows meanwhile.

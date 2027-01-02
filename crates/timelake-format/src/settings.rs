@@ -902,6 +902,15 @@ pub static SETTINGS: &[Setting] = &[
                       all of its buckets.",
     },
     Setting {
+        name: "rollup-failed-at",
+        kind: Kind::EpochMillis,
+        default: DefaultValue::Unset("none"),
+        levels: &[],
+        since: "unreleased",
+        description: "On a rollup: when a refresh failed that had a limit. As long as it is newer than the rollup's \
+                      buckets, maintenance with a limit refreshes the table's other rollups first.",
+    },
+    Setting {
         name: "rollup-source-uuid",
         kind: Kind::Uuid,
         default: DefaultValue::Unset("none"),
@@ -1045,6 +1054,7 @@ mod tests {
             property::ROLLUP_SKIP_EQUAL_ROWS,
             property::ROLLUP_CREATE_TIMEOUT,
             property::ROLLUP_CREATING,
+            property::ROLLUP_FAILED_AT,
             property::VERSION_CHECK_INTERVAL,
             property::COMMIT_TIMEOUT,
             property::DATA_PAGE_ROWS,
@@ -1058,7 +1068,7 @@ mod tests {
         ] {
             assert_eq!(find(key).map(Setting::property).as_deref(), Some(key));
         }
-        assert_eq!(SETTINGS.len(), 62, "a new setting needs a property constant and an entry above");
+        assert_eq!(SETTINGS.len(), 63, "a new setting needs a property constant and an entry above");
     }
 
     /// A stated default is what the contract uses when the property is unset.
