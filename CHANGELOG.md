@@ -309,6 +309,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   `CUBE`, or `GROUPING SETS` ([#795](https://github.com/polythings/timelake/issues/795)). `ORDER BY k` gave the wrong
   order, and `count(*) OVER (ORDER BY k)` wrong numbers, without an error. 0.7.0 is affected. This comes from DataFusion,
   too.
+- Beside `GROUP BY ROLLUP`, `CUBE`, or `GROUPING SETS`, a window function without a frame, such as `sum(count(*)) OVER (ORDER
+  BY id)`, could count rows of one `id` one by one instead of together, without an error
+  ([#794](https://github.com/polythings/timelake/issues/794)). It did if `id` is a key of the rows that are grouped. 0.7.0 is
+  affected. This comes from DataFusion, too.
 - A change without new rows, made on a machine whose clock is more than a minute behind, could make a table unreadable for
   Timelake, Spark, and other engines that use Iceberg for Java ([#744](https://github.com/polythings/timelake/issues/744)).
   With 0.7.0 and older, `alter`, `rollback`, `upgrade`, and a `maintain` that only expires snapshots, as with

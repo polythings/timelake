@@ -97,8 +97,8 @@ fails once one of its queries is right.
 
 ## How sure we are
 
-High for these faults: the cause is known, and a second engine agrees. That isn't all that can be wrong: the frame of a running
-sum beside `CUBE` (#794) is another fault.
+High for these faults: the cause is known, and a second engine agrees. The frame of a running
+sum beside `CUBE` (#794) is another fault, of the planner. There, the query is given the frame that SQL says it has (`query/default_frames.rs`).
 
 ## What the measurements can't show
 

@@ -429,3 +429,50 @@ async fn a_constant_with_null_among_it_is_sorted() {
         assert_eq!(in_order(&ctx, &sql).await, right, "{sql}");
     }
 }
+
+/// Beside grouping sets, a window function counts rows of one value together, also by a column that was a key (#794).
+#[tokio::test]
+async fn a_key_repeats_beside_grouping_sets() {
+    let (_dir, lake) = temp_lake();
+    let ctx = session(lake);
+    let a = "(SELECT id, max(v) AS v FROM (VALUES (1, 5), (2, 7)) m(id, v) GROUP BY id) a";
+    for (sql, right) in [
+        (format!("SELECT id, count(*) OVER (ORDER BY id) AS n FROM {a} GROUP BY ROLLUP (id, v)"), "12 12 24 24 -5"),
+        (
+            format!("SELECT id, count(*) OVER w AS n FROM {a} GROUP BY ROLLUP (id, v) WINDOW w AS (ORDER BY id)"),
+            "12 12 24 24 -5",
+        ),
+        (
+            format!("SELECT id, sum(count(*)) OVER (ORDER BY id DESC) AS n FROM {a} GROUP BY CUBE (id, v)"),
+            "18 18 26 26 -4 -4 -4",
+        ),
+        (format!("SELECT id, v FROM {a} GROUP BY ROLLUP (id, v) QUALIFY count(*) OVER (ORDER BY id) = 2"), "15 1-"),
+        (
+            format!(
+                "SELECT id, v FROM {a} GROUP BY ROLLUP (id, v) ORDER BY count(*) OVER (ORDER BY id) DESC, v LIMIT 2"
+            ),
+            "-- 27",
+        ),
+        (
+            format!(
+                "SELECT 0 AS id, 0 AS n UNION ALL SELECT id, count(*) OVER (ORDER BY id) FROM {a} GROUP BY GROUPING SETS ((id, v), (id))"
+            ),
+            "00 12 12 24 24",
+        ),
+        // What the query says stays.
+        (
+            format!(
+                "SELECT id, count(*) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING) AS n FROM {a} GROUP BY ROLLUP (id)"
+            ),
+            "11 22 -3",
+        ),
+        (format!("SELECT id, count(*) OVER () AS n FROM {a} GROUP BY ROLLUP (id)"), "13 23 -3"),
+        (
+            format!("SELECT id, v, count(*) OVER (ORDER BY id, v) AS n FROM {a} GROUP BY ROLLUP (id, v)"),
+            "151 1-2 273 2-4 --5",
+        ),
+    ] {
+        let sql = if sql.contains("LIMIT") { sql } else { format!("SELECT * FROM ({sql}) ORDER BY 1, 2") };
+        assert_eq!(in_order(&ctx, &sql).await, right, "{sql}");
+    }
+}

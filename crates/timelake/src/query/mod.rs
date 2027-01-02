@@ -8,6 +8,7 @@ mod catalog;
 mod changes;
 mod decimal_literals;
 mod dedup;
+mod default_frames;
 mod depth;
 mod distribution;
 mod flatline;

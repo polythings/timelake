@@ -13,6 +13,7 @@ use datafusion::sql::sqlparser::dialect::Dialect;
 use datafusion::sql::sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer};
 
 use super::asof;
+use super::default_frames;
 use super::depth::{self, MaxDepth};
 use crate::error::{Error, Result};
 
@@ -128,6 +129,7 @@ pub(super) fn parse(
             depth::balance(&mut statement);
             max_depth.check_statement(&statement)?;
             asof::rewrite_statement(&mut statement).map_err(Error::invalid)?;
+            default_frames::write_out(&mut statement);
             Ok(Statement::Sql(Arc::new(statement)))
         });
         out.push(statement?);
