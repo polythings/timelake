@@ -29,7 +29,7 @@ pub(crate) struct Budget {
 
 impl Budget {
     /// `limit` bytes, without having to share them.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "_broker"))]
     pub(crate) fn new(limit: usize) -> Self {
         Self::after(0, Arc::new(Room::one_of(1, limit).0))
     }

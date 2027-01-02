@@ -146,5 +146,6 @@ export const DECISION_PAGES: Record<string, () => Promise<{ default: MDXContent 
   "0083-only-true-keys": () => import("@spec/decisions/0083-only-true-keys.md"),
   "0085-iotdb-table-model": () => import("@spec/decisions/0085-iotdb-table-model.md"),
   "0086-cassandra-layouts": () => import("@spec/decisions/0086-cassandra-layouts.md"),
+  "0090-joins-without-a-wait": () => import("@spec/decisions/0090-joins-without-a-wait.md"),
   "0092-constants-below-outer-joins": () => import("@spec/decisions/0092-constants-below-outer-joins.md"),
 }
