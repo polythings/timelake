@@ -19,6 +19,7 @@ mod histogram;
 mod in_list;
 mod in_time_order;
 mod join_keys;
+mod join_waits;
 mod limits;
 mod lists;
 mod lttb;
