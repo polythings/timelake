@@ -81,6 +81,9 @@ class RunRecord(TypedDict, total=False):
     """Timelake's ``package`` and ``cli`` -> which build each is (``meta.build``); absent in runs before 2026-12-24."""
     runs: int
     """Repeat runs per query after the first run."""
+    timeout_s: float
+    """The seconds that a query's first run and its repeats have together, for every system but the reference; absent in
+    runs before 2027-01-02."""
     tuning: str
     """``tuned`` or ``default`` (D23); absent in runs before 2026-10-20, which count as tuned."""
     live_interval_s: float

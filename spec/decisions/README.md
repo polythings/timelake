@@ -126,6 +126,7 @@ missing.
 | 82 | [A temporary file is open only for one block, and a process reads 64 at once](0082-open-files-of-the-process.md) | Accepted | 2027-01-02 | High | In the repository |
 | 83 | [Only keys that are true reach the rules that rely on them](0083-only-true-keys.md) | Accepted | 2027-01-02 | High | Partly |
 | 85 | [The benchmarks use IoTDB's table model](0085-iotdb-table-model.md) | Accepted | 2027-01-02 | High | Partly |
+| 86 | [The benchmarks keep readings in Cassandra in two layouts](0086-cassandra-layouts.md) | Accepted | 2027-01-02 | Medium | In the repository |
 
 <!-- decisions:end -->
 

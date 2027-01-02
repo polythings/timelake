@@ -29,7 +29,9 @@ uv run timebench report latest
   catalog and without. Delta Lake is written by delta-rs, without Spark. Paimon and Hudi are written through their Java
   libraries, without Flink or Spark, and the time their JVM takes to start is shown by itself. The runs with these four are started by hand
   (`bench/profiles/lakehouse.toml`).
-  Apache IoTDB runs as one node from its project's archive, without Docker, in its table model. Its runs are started by hand, too.
+  Apache IoTDB runs as one node from its project's archive, without Docker, in its table model. Its runs are started by hand, too, and so are those of
+  Apache Cassandra: one node, with a row for each value, as IoT platforms keep them, and with a row for each reading. Cassandra
+  has no joins, so the client does what it can't, and that counts.
   InfluxDB 3 Core runs twice: as shipped, and with its 432-file query limit raised.
 - **Right answers:** a `reference` system keeps every row that arrived, once. Every other answer is checked against it
   (row count and column sums), and a wrong one is marked next to its time.

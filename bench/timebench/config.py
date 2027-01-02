@@ -37,6 +37,8 @@ DUCKLAKE_CHECKPOINT_ENV = "BENCH_DUCKLAKE_CHECKPOINT_COMMITS"
 INFLUXDB_ENV = "BENCH_INFLUXDB_URL"
 INFLUXDB_DEFAULTS_ENV = "BENCH_INFLUXDB_DEFAULTS_URL"
 IOTDB_ENV = "BENCH_IOTDB"
+CASSANDRA_ENV = "BENCH_CASSANDRA"
+CASSANDRA_DEFAULTS_ENV = "BENCH_CASSANDRA_DEFAULTS"
 AWS_REGION_ENV = "AWS_REGION"
 TABLE_BUCKET_ENV = "BENCH_TABLE_BUCKET_ARN"
 S3TABLES_WAIT_ENV = "BENCH_S3TABLES_WAIT_S"
@@ -82,6 +84,10 @@ class BenchConfig:
     """The InfluxDB 3 Core server of default runs, as shipped."""
     iotdb: str = "localhost:26667"
     """Apache IoTDB's client address."""
+    cassandra: str = "localhost:29042"
+    """The Apache Cassandra server of tuned runs, with ``cassandra_latest.yaml``."""
+    cassandra_defaults: str = "localhost:29043"
+    """The Apache Cassandra server of default runs, as shipped."""
     aws_region: str = ""
     table_bucket_arn: str = ""
     """The S3 Tables table bucket (AWS targets)."""
@@ -119,6 +125,8 @@ class BenchConfig:
             influxdb_url=(env.get(INFLUXDB_ENV) or default.influxdb_url).rstrip("/"),
             influxdb_defaults_url=(env.get(INFLUXDB_DEFAULTS_ENV) or default.influxdb_defaults_url).rstrip("/"),
             iotdb=env.get(IOTDB_ENV) or default.iotdb,
+            cassandra=env.get(CASSANDRA_ENV) or default.cassandra,
+            cassandra_defaults=env.get(CASSANDRA_DEFAULTS_ENV) or default.cassandra_defaults,
             aws_region=env.get(AWS_REGION_ENV, ""),
             table_bucket_arn=env.get(TABLE_BUCKET_ENV, ""),
             s3tables_wait_s=int(env.get(S3TABLES_WAIT_ENV) or default.s3tables_wait_s),
@@ -147,6 +155,8 @@ class BenchConfig:
             INFLUXDB_ENV: self.influxdb_url,
             INFLUXDB_DEFAULTS_ENV: self.influxdb_defaults_url,
             IOTDB_ENV: self.iotdb,
+            CASSANDRA_ENV: self.cassandra,
+            CASSANDRA_DEFAULTS_ENV: self.cassandra_defaults,
             AWS_REGION_ENV: self.aws_region,
             TABLE_BUCKET_ENV: self.table_bucket_arn,
             S3TABLES_WAIT_ENV: str(self.s3tables_wait_s),
