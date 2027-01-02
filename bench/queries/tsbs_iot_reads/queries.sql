@@ -32,3 +32,74 @@ FROM readings
 WHERE tags_id = @SERIES
 GROUP BY @B1H(time)
 ORDER BY hour;
+
+-- name: day
+-- One truck's raw readings of the last day. Not in the default mix, as the next one.
+SELECT time, latitude, longitude, velocity, fuel_consumption
+FROM readings
+WHERE tags_id = @SERIES AND time >= @TS('2026-01-03 00:00:00')
+ORDER BY time;
+
+-- name: days
+-- One truck's every reading: 3 days.
+SELECT time, latitude, longitude, velocity, fuel_consumption
+FROM readings
+WHERE tags_id = @SERIES
+ORDER BY time;
+
+-- name: latest [iotdb]
+-- Tags are strings.
+SELECT time, latitude, longitude FROM readings WHERE tags_id = '@SERIES' ORDER BY time DESC LIMIT 1;
+
+-- name: latest [iotdb tuned]
+-- The cache of last values can answer last_by.
+SELECT last(time) AS time, last_by(latitude, time) AS latitude, last_by(longitude, time) AS longitude
+FROM readings WHERE tags_id = '@SERIES';
+
+-- name: alarms [iotdb]
+-- Tags are strings.
+SELECT time, velocity FROM readings WHERE tags_id = '@SERIES' AND velocity > 90 ORDER BY time DESC LIMIT 10;
+
+-- name: latest-all [iotdb]
+-- Tags are strings.
+SELECT CAST(tags_id AS INT32) AS tags_id, time, latitude, longitude
+FROM (
+    SELECT tags_id, time, latitude, longitude, ROW_NUMBER() OVER (PARTITION BY tags_id ORDER BY time DESC) AS rn
+    FROM readings
+) AS r
+WHERE rn = 1;
+
+-- name: latest-all [iotdb tuned]
+-- The cache of last values can answer last_by.
+SELECT CAST(tags_id AS INT32) AS tags_id, last(time) AS time, last_by(latitude, time) AS latitude,
+       last_by(longitude, time) AS longitude
+FROM readings GROUP BY tags_id;
+
+-- name: hour [iotdb]
+-- Tags are strings.
+SELECT time, latitude, longitude, velocity, fuel_consumption
+FROM readings
+WHERE tags_id = '@SERIES' AND time >= @TS('2026-01-03 23:00:00')
+ORDER BY time;
+
+-- name: range [iotdb]
+-- Tags are strings.
+SELECT @B1H(time) AS hour, avg(velocity) AS mean, max(fuel_consumption) AS hi
+FROM readings
+WHERE tags_id = '@SERIES'
+GROUP BY @B1H(time)
+ORDER BY hour;
+
+-- name: day [iotdb]
+-- Tags are strings.
+SELECT time, latitude, longitude, velocity, fuel_consumption
+FROM readings
+WHERE tags_id = '@SERIES' AND time >= @TS('2026-01-03 00:00:00')
+ORDER BY time;
+
+-- name: days [iotdb]
+-- Tags are strings.
+SELECT time, latitude, longitude, velocity, fuel_consumption
+FROM readings
+WHERE tags_id = '@SERIES'
+ORDER BY time;
