@@ -995,8 +995,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 ### Changed
 
 - Queries of many series, such as `tag IN (<100 tags>)` over a day, find the rows of these series first and decode only those
-  of the other columns. A chart of 1,000 out of 20,000 series from a 1-minute rollup on S3 takes 353 ms instead of 654 with
-  2 cores, and 172 instead of 347 when repeated. Queries of a few series stay as they were. The new setting
+  of the other columns. A chart of 1,000 out of 20,000 series from a 1-minute rollup on S3 takes 362 ms instead of 578 with
+  2 cores, and 169 instead of 346 when repeated. Queries of a few series stay as they were. The new setting
   `series-row-lookup` turns it off.
 - A query reads less from the end of each data file to get its footer: about as much as a footer takes with the table's
   columns, row groups, and pages, and at least 64 KiB, instead of always 512 KiB (#636).

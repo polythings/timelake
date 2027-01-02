@@ -33,9 +33,9 @@ series first and reads only these of the other columns.
   dictionary once. Of the other columns, it then reads only the rows it found. Conditions on the time that hold for the
   whole file by its footer aren't checked again. `EXPLAIN` shows `rows_by=[tag]`, and `EXPLAIN ANALYZE` how many
   `series_row_lookups` there were.
-- **When it looks up:** if 1,000,000 rows of a file are left after its pages are pruned, or 50,000 in a file of up to
-  2 MiB behind the block cache. Otherwise the scan works as without the setting, since a lookup waits for the store once
-  more ([decision 81](decisions/0081-rows-of-series-first.md)).
+- **When it looks up:** if 1,000,000 rows of a file are left after its pages are pruned by series and time, or 50,000 in a
+  file of up to 2 MiB behind the block cache. Otherwise the scan works as without the setting, since a lookup waits for the
+  store once more ([decision 81](decisions/0081-rows-of-series-first.md)).
 - **No hidden `_series_id` column** with the hash of the series, so that lists prune on one integer (Q4):
   [decision 4](decisions/0004-no-hidden-series-id.md).
 - **Limit:** DataFusion builds a join's runtime filter list for at most 150 keys

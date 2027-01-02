@@ -50,16 +50,17 @@ all. `before` is commit 4530d66ae. Medians of 5 processes each, in milliseconds:
 
 | | First, 2 cores | First, 4 cores | First, 32 cores | Repeated, 2 cores | Repeated, 4 cores | Repeated, 32 cores |
 |---|---:|---:|---:|---:|---:|---:|
-| Merged files, 1 series | 124 → 135 | 135 → 130 | 148 → 138 | 5.8 → 6.1 | 4.7 → 4.8 | 15 → 16 |
-| Merged files, 30 series | 189 → 171 | 166 → 165 | 170 → 178 | 26 → 26 | 16 → 16 | 18 → 19 |
-| Merged files, 100 series | 300 → 207 | 268 → 187 | 177 → 179 | 61 → 31 | 38 → 22 | 26 → 26 |
-| Merged files, 1,000 series | 654 → 353 | 480 → 305 | 332 → 296 | 347 → 172 | 232 → 130 | 142 → 125 |
-| 288 small files, 1 series | 696 → 663 | 529 → 514 | 407 → 376 | 285 → 283 | 173 → 174 | 95 → 91 |
-| 288 small files, 100 series | 1,031 → 973 | 650 → 614 | 485 → 453 | 625 → 533 | 353 → 297 | 162 → 157 |
-| 288 small files, 1,000 series | 1,832 → 1,405 | 1,169 → 906 | 619 → 676 | 1,402 → 945 | 807 → 570 | 336 → 309 |
+| Merged files, 1 series | 136 → 137 | 134 → 129 | 125 → 125 | 5.6 → 6.0 | 4.6 → 4.8 | 14 → 15 |
+| Merged files, 30 series | 174 → 186 | 188 → 170 | 156 → 142 | 26 → 26 | 17 → 16 | 14 → 15 |
+| Merged files, 100 series | 303 → 207 | 282 → 196 | 197 → 189 | 60 → 32 | 38 → 22 | 25 → 23 |
+| Merged files, 1,000 series | 578 → 362 | 480 → 326 | 312 → 312 | 346 → 169 | 230 → 130 | 143 → 124 |
+| 288 small files, 1 series | 689 → 724 | 494 → 453 | 472 → 404 | 278 → 286 | 173 → 176 | 88 → 92 |
+| 288 small files, 30 series | 937 → 866 | 624 → 596 | 469 → 446 | 514 → 458 | 295 → 276 | 138 → 137 |
+| 288 small files, 100 series | 1,026 → 955 | 669 → 623 | 473 → 490 | 631 → 546 | 356 → 298 | 163 → 159 |
+| 288 small files, 1,000 series | 1,849 → 1,384 | 1,148 → 892 | 612 → 663 | 1,381 → 926 | 803 → 562 | 364 → 322 |
 
-With 32 cores, 100 and 1,000 series are medians of 15. In buckets of 5 minutes, the gains are about the same. With series that are
-beside each other, pages are skipped already, and nothing changes (at most 6% either way).
+With 32 cores, the medians are of 15. In buckets of 5 minutes, the gains are about the same. With series that are
+beside each other, pages are skipped already, and little changes.
 
 **The other options,** 2 cores:
 
@@ -75,25 +76,26 @@ beside each other, pages are skipped already, and nothing changes (at most 6% ei
 **Raw results:** [bench/results/experiments/2027-01-02/charts](../../bench/results/experiments/2027-01-02/charts/README.md). The profiles
 are not in the repository.
 
-**To repeat it:** the commands are in that README.
+**To repeat it:** the commands are in that README, and what one would have to build for the options that were dropped.
 
 ## Decision
 
 A scan for some values of the series key finds their rows first, and decodes only these rows of the other columns (setting
-`series-row-lookup`, on by default). It does so if 1,000,000 rows of a file are left after its pages are pruned, or 50,000 in a
+`series-row-lookup`, on by default). It does so if 1,000,000 rows of a file are left after its pages are pruned by series and time, or 50,000 in a
 file of up to 2 MiB behind the block cache. With 2 to 4 cores, a chart of 100 to 1,000 series from merged files takes about half
-the time when repeated, and 30 to 46% less the first time. Queries of a few series stay as they were. A rollup in
+the time when repeated, and 30 to 37% less the first time. Queries of a few series stay as they were. A rollup in
 hundreds of small files gains less, and is best merged by maintenance.
 
 ## How sure we are
 
-Medium. The gains with few cores are far larger than the noise, and the answers were the same in every run. The limits of 1,000,000
+Medium. The gains with few cores are far larger than the noise. Row counts and sums were the same in every run of the final
+measurement, and tests compare whole answers with the setting on and off. The limits of 1,000,000
 and 50,000 rows come from one machine, one store, and one shape of data.
 
 ## What the measurements can't show
 
 - Small machines: limited to 2 cores, the process still had the network of the large one.
-- On 32 cores, the first query of 1,000 series from small files was about 9% slower in both runs (599 → 656 and 619 → 676 ms).
+- On 32 cores, the first query of 1,000 series from small files was 8% slower (612 → 663 ms), and 9 to 10% in two earlier runs.
   The cause wasn't looked for.
 - Keys of several columns, and keys that aren't texts, were tested for their answers but not timed.
 

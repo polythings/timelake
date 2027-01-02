@@ -131,12 +131,18 @@ def query(which: str, table: str, n: int) -> str:
     }[which]
 
 
+def same(answer: tuple, expected: tuple) -> bool:
+    """Sums of floating-point numbers that were added in another order differ in their last digits."""
+    pairs = list(zip(answer[1], expected[1], strict=True))
+    return answer[0] == expected[0] and all(x == y or abs(x - y) <= 1e-9 * abs(y) for x, y in pairs)
+
+
 def measure(builds: dict[str, str]) -> None:
     settings = [x for s in a.set for x in ("--set", s)]
     for table in a.tables.split(","):
         for which in a.queries.split(","):
             for n in map(int, a.series.split(",")):
-                sql, answers = query(which, table, n), {}
+                sql, expected = query(which, table, n), None
                 for cores in map(int, a.cores.split(",")):
                     runs: dict[str, list] = {b: [] for b in builds}
                     for number in range(a.rounds):
@@ -144,8 +150,11 @@ def measure(builds: dict[str, str]) -> None:
                         for b in order:
                             out, _ = run(builds[b], "sql", *settings, "--bench-runs", str(a.warm), sql, cores=cores)
                             runs[b].append(json.loads(out))
+                            answer = (runs[b][-1]["rows"], runs[b][-1]["sums"])
+                            expected = expected or answer
+                            if not same(answer, expected):
+                                print("WRONG", table, which, n, cores, number, b, answer, expected, flush=True)
                     for b, results in runs.items():
-                        answers[b] = (results[0]["rows"], results[0]["sums"])
                         cold = [r["times"][0] * 1000 for r in results]
                         warm = [t * 1000 for r in results for t in r["times"][1:]]
                         line = {"table": table, "query": which, "series": n, "cores": cores, "build": b}
@@ -154,11 +163,6 @@ def measure(builds: dict[str, str]) -> None:
                         line |= {"rows": results[0]["rows"], "colds": [round(c) for c in cold]}
                         line["misses"] = results[0].get("cache_misses", [None])[0]
                         print(json.dumps(line), flush=True)
-                first = next(iter(answers.values()))
-                for b, (rows, sums) in answers.items():
-                    near = all(x == y or abs(x - y) <= 1e-9 * abs(x) for x, y in zip(first[1], sums, strict=True) if x)
-                    if rows != first[0] or not near:
-                        print("WRONG", table, which, n, b, rows, sums, first, flush=True)
 
 
 def explain(builds: dict[str, str]) -> None:

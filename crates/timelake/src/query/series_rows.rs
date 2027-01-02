@@ -33,7 +33,7 @@ use datafusion::physical_expr::{
     EquivalenceProperties, PhysicalExpr, PhysicalSortExpr, conjunction, split_conjunction,
 };
 use datafusion::physical_plan::filter_pushdown::FilterPushdownPropagation;
-use datafusion::physical_plan::metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder};
+use datafusion::physical_plan::metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder, PruningMetrics};
 use datafusion::physical_plan::{DisplayFormatType, SortOrderPushdownResult};
 use datafusion_datasource::morsel::{MorselPlan, MorselPlanner, Morselizer};
 use futures::{StreamExt, TryStreamExt};
@@ -45,6 +45,7 @@ use parquet::arrow::{ParquetRecordBatchStreamBuilder, ProjectionMask};
 use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
 use timelake_format::Contract;
 
+use super::in_list::statistics;
 use super::scan_files::ScanFiles;
 
 /// Rows of the series' columns decoded at once.
@@ -163,6 +164,8 @@ impl FileSource for SeriesRows {
                 metrics: self.parquet.metrics().clone(),
                 cached: self.cached,
                 kept: Arc::clone(&self.kept),
+                pruned: MetricBuilder::new(self.parquet.metrics())
+                    .pruning_metrics("row_groups_pruned_statistics", partition),
                 lookups: MetricBuilder::new(self.parquet.metrics()).counter("series_row_lookups", partition),
                 partition,
             }),
@@ -260,7 +263,7 @@ impl fmt::Debug for Lookup {
 impl Morselizer for Lookup {
     fn plan_file(&self, file: PartitionedFile) -> DfResult<Box<dyn MorselPlanner>> {
         let Some(readable) = self.rows.readable(&file)? else { return self.every.plan_file(file) };
-        let then = if self.rows.all_in_time(&readable) { &self.timeless } else { &self.others };
+        let then = if readable.in_time { &self.timeless } else { &self.others };
         Ok(Box::new(Find { rows: Arc::clone(&self.rows), readable, then: Arc::clone(then), file }))
     }
 }
@@ -326,31 +329,78 @@ impl Bound {
         })
     }
 
-    /// Whether all rows of the row groups are within the bound, by the statistics in the file's footer.
-    fn holds(&self, footer: &ParquetMetaData, schema: &Schema, groups: &[&RowGroupMetaData]) -> Option<bool> {
-        let field = schema.field_with_name(&self.column).ok()?;
-        let statistics =
-            StatisticsConverter::try_new(&self.column, schema, footer.file_metadata().schema_descr()).ok()?;
-        if *field.data_type() != self.value.data_type() {
-            return None;
-        }
-        let nulls = statistics.row_group_null_counts(groups.iter().copied()).ok()?;
-        if nulls.null_count() > 0 || nulls.values().iter().any(|&n| n > 0) {
-            return None;
-        }
-        let upper = matches!(self.op, Operator::Lt | Operator::LtEq);
-        let ends = if upper {
-            statistics.row_group_maxes(groups.iter().copied())
-        } else {
-            statistics.row_group_mins(groups.iter().copied())
+    /// The statistics of its column in a file with the columns `written`; `None` if they don't compare with its value.
+    fn statistics<'a>(
+        &self,
+        footer: &'a ParquetMetaData,
+        written: &Schema,
+        schema: &'a Schema,
+    ) -> Option<StatisticsConverter<'a>> {
+        let in_table = schema.field_with_name(&self.column).ok()?.data_type();
+        let same = match (in_table, written.field_with_name(&self.column).ok()?.data_type()) {
+            (DataType::Timestamp(unit, _), DataType::Timestamp(of_file, _)) => unit == of_file,
+            (in_table, of_file) => in_table == of_file,
         };
-        let ends = ends.ok()?;
-        (0..ends.len()).try_fold(true, |all, i| {
-            let end = ScalarValue::try_from_array(&ends, i).ok().filter(|end| !end.is_null())?;
-            let order = end.partial_cmp(&self.value)?;
-            let within = if upper { order.is_lt() } else { order.is_gt() };
-            Some(all && (within || order.is_eq() && matches!(self.op, Operator::LtEq | Operator::GtEq)))
-        })
+        if same && *in_table == self.value.data_type() { statistics(footer, schema, &self.column) } else { None }
+    }
+
+    fn is_upper(&self) -> bool {
+        matches!(self.op, Operator::Lt | Operator::LtEq)
+    }
+
+    /// Whether `values[i]` is within the bound; `None` if that isn't known.
+    fn has(&self, values: &ArrayRef, i: usize) -> Option<bool> {
+        let value = ScalarValue::try_from_array(values, i).ok().filter(|value| !value.is_null())?;
+        let order = value.partial_cmp(&self.value)?;
+        let beyond = if self.is_upper() { order.is_lt() } else { order.is_gt() };
+        Some(beyond || order.is_eq() && matches!(self.op, Operator::LtEq | Operator::GtEq))
+    }
+
+    /// Whether all rows of the row groups are within the bound.
+    fn holds(&self, statistics: &StatisticsConverter<'_>, groups: &[&RowGroupMetaData]) -> bool {
+        let groups = || groups.iter().copied();
+        let Ok(nulls) = statistics.row_group_null_counts(groups()) else { return false };
+        if nulls.null_count() > 0 || nulls.values().iter().any(|&n| n > 0) {
+            return false;
+        }
+        let farthest =
+            if self.is_upper() { statistics.row_group_maxes(groups()) } else { statistics.row_group_mins(groups()) };
+        farthest.is_ok_and(|ends| (0..ends.len()).all(|i| self.has(&ends, i) == Some(true)))
+    }
+
+    /// Leaves out the row groups and pages without a row within the bound.
+    fn prune(&self, statistics: &StatisticsConverter<'_>, footer: &ParquetMetaData, groups: &mut [RowGroupAccess]) {
+        let all = footer.row_groups();
+        let nearest = if self.is_upper() { statistics.row_group_mins(all) } else { statistics.row_group_maxes(all) };
+        let Ok(nearest) = nearest else { return };
+        for (i, access) in groups.iter_mut().enumerate().filter(|(_, access)| access.should_scan()) {
+            if self.has(&nearest, i) == Some(false) {
+                *access = RowGroupAccess::Skip;
+            } else if let Some(pages) = self.pages(statistics, footer, i) {
+                let rows = match access {
+                    RowGroupAccess::Selection(rows) => rows.intersection(&pages),
+                    _ => pages,
+                };
+                *access = if rows.selects_any() { RowGroupAccess::Selection(rows) } else { RowGroupAccess::Skip };
+            }
+        }
+    }
+
+    /// The pages of a row group that may have a row within the bound; `None` if the file has no index of its pages.
+    fn pages(&self, statistics: &StatisticsConverter<'_>, footer: &ParquetMetaData, i: usize) -> Option<RowSelection> {
+        let (columns, offsets) = footer.column_index().zip(footer.offset_index())?;
+        let nearest = if self.is_upper() {
+            statistics.data_page_mins(columns, offsets, [&i]).ok()?
+        } else {
+            statistics.data_page_maxes(columns, offsets, [&i]).ok()?
+        };
+        let counts = statistics.data_page_row_counts(offsets, footer.row_groups(), [&i]).ok()??;
+        let selectors = counts.values().iter().enumerate().map(|(page, &rows)| {
+            let rows = usize::try_from(rows).ok()?;
+            let none = self.has(&nearest, page) == Some(false);
+            Some(if none { RowSelector::skip(rows) } else { RowSelector::select(rows) })
+        });
+        Some(RowSelection::from(selectors.collect::<Option<Vec<_>>>()?))
     }
 }
 
@@ -366,6 +416,8 @@ struct Rows {
     cached: bool,
     /// Of files, or of their parts if several partitions read one, for `EXPLAIN ANALYZE`.
     lookups: Count,
+    /// The row groups left out by their times, which the scan doesn't see and can't count.
+    pruned: PruningMetrics,
     /// What the last dictionary said, of all partitions of the scan.
     kept: Arc<Mutex<Kept>>,
 }
@@ -377,6 +429,8 @@ struct Readable {
     columns: Vec<usize>,
     /// What to read of each row group, before the lookup.
     groups: Vec<RowGroupAccess>,
+    /// Whether the conditions on the time hold for each row of these.
+    in_time: bool,
 }
 
 impl Rows {
@@ -386,13 +440,26 @@ impl Rows {
         let Some(footer) = self.files.footer(&file.object_meta.location) else { return Ok(None) };
         // Of the whole file, though other partitions may read parts of it: they all wait at the same time.
         let plan = file.extensions.get::<ParquetAccessPlan>().cloned();
-        let groups = plan.unwrap_or_else(|| ParquetAccessPlan::new_all(footer.num_row_groups())).into_inner();
+        let mut groups = plan.unwrap_or_else(|| ParquetAccessPlan::new_all(footer.num_row_groups())).into_inner();
         let small = self.cached && file.object_meta.size <= SMALL_FILE;
-        if rows_of(&footer, &groups) < if small { MANY_ROWS_OF_SMALL } else { MANY_ROWS } {
+        let many = if small { MANY_ROWS_OF_SMALL } else { MANY_ROWS };
+        if rows_of(&footer, &groups) < many {
             return Ok(None);
         }
-        let groups = Self::in_range(groups, &footer, file);
         let as_written = ArrowReaderMetadata::try_new(Arc::clone(&footer), ArrowReaderOptions::new())?;
+        let planned = groups.clone();
+        let statistics = |bound: &Bound| bound.statistics(&footer, as_written.schema(), &self.schema);
+        for (bound, statistics) in self.times.iter().filter_map(|bound| Some((bound, statistics(bound)?))) {
+            bound.prune(&statistics, &footer, &mut groups);
+        }
+        if rows_of(&footer, &groups) < many {
+            return Ok(None);
+        }
+        let planned = Self::in_range(planned, &footer, file);
+        let groups = Self::in_range(groups, &footer, file);
+        let left: Vec<&RowGroupMetaData> = read_of(&footer, &groups).collect();
+        let in_time = self.times.iter().all(|bound| statistics(bound).is_some_and(|s| bound.holds(&s, &left)));
+        let pruned = read_of(&footer, &planned).count() - left.len();
         let mut fields = as_written.schema().fields().to_vec();
         let mut columns = vec![];
         for OfColumn { field, .. } in &self.conditions {
@@ -412,7 +479,8 @@ impl Rows {
         }
         let schema = Arc::new(Schema::new_with_metadata(fields, as_written.schema().metadata().clone()));
         let metadata = ArrowReaderMetadata::try_new(footer, ArrowReaderOptions::new().with_schema(schema))?;
-        Ok(Some(Readable { metadata, columns, groups }))
+        self.pruned.add_pruned(pruned);
+        Ok(Some(Readable { metadata, columns, groups, in_time }))
     }
 
     /// What to read of each row group, and none of those outside the file's range.
@@ -434,18 +502,10 @@ impl Rows {
         groups
     }
 
-    /// Whether the conditions on the time hold for each row of the file that is to be read.
-    fn all_in_time(&self, file: &Readable) -> bool {
-        let footer = file.metadata.metadata();
-        let read = footer.row_groups().iter().zip(&file.groups).filter(|(_, access)| access.should_scan());
-        let groups: Vec<&RowGroupMetaData> = read.map(|(group, _)| group).collect();
-        self.times.iter().all(|bound| bound.holds(footer, &self.schema, &groups) == Some(true))
-    }
-
     /// The rows that all conditions on the series keep.
     async fn find(&self, readable: Readable, file: &PartitionedFile) -> DfResult<ParquetAccessPlan> {
         self.lookups.add(1);
-        let Readable { metadata, columns, mut groups } = readable;
+        let Readable { metadata, columns, mut groups, .. } = readable;
         let footer = Arc::clone(metadata.metadata());
         let rows = |i: usize| usize::try_from(footer.row_group(i).num_rows()).unwrap_or(0);
         let read: Vec<usize> = (0..groups.len()).filter(|&i| groups[i].should_scan()).collect();
@@ -530,6 +590,14 @@ impl Rows {
 /// The texts of a dictionary and which of them each condition keeps, by the place of the condition.
 type Kept = Vec<Option<(ArrayRef, Arc<Vec<bool>>)>>;
 
+/// The row groups of which something is to be read.
+fn read_of<'a>(
+    footer: &'a ParquetMetaData,
+    groups: &'a [RowGroupAccess],
+) -> impl Iterator<Item = &'a RowGroupMetaData> {
+    footer.row_groups().iter().zip(groups).filter(|(_, access)| access.should_scan()).map(|(group, _)| group)
+}
+
 /// How many rows are to be read of a file.
 fn rows_of(footer: &ParquetMetaData, groups: &[RowGroupAccess]) -> usize {
     let rows = footer.row_groups().iter().zip(groups).map(|(group, access)| match access {
@@ -570,11 +638,14 @@ fn of_runs(field: &FieldRef, condition: &Arc<dyn PhysicalExpr>, column: &ArrayRe
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::ops::Range;
     use std::sync::Arc;
 
-    use arrow::array::{ArrayRef, Float64Array, Int32Array, RecordBatch, StringArray, TimestampMicrosecondArray};
+    use arrow::array::{
+        ArrayRef, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+    };
 
-    use crate::testing::{T0, answer, no_maintenance, opts};
+    use crate::testing::{T0, answer, change_fields, no_maintenance, opts};
     use crate::{Lake, Session, TableOptions, property};
 
     const MINUTE: i64 = 60_000_000;
@@ -582,11 +653,16 @@ mod tests {
 
     /// 1,000 minutes of each tag, of lines 0 to 3, from minute `from` on. Every tenth tag has no name.
     fn minutes(from: i64, value: f64) -> RecordBatch {
-        let rows = || (0..TAGS).flat_map(move |tag| (from..from + 1000).map(move |minute| (tag, minute)));
-        let time = TimestampMicrosecondArray::from_iter_values(rows().map(|(_, minute)| T0 + minute * MINUTE));
+        readings(TAGS, from..from + 1000, MINUTE, value)
+    }
+
+    /// A reading of each tag at each of `times`, which are so many of `unit` after the start.
+    fn readings(tags: i64, times: Range<i64>, unit: i64, value: f64) -> RecordBatch {
+        let rows = || (0..tags).flat_map(|tag| times.clone().map(move |time| (tag, time)));
+        let time = TimestampMicrosecondArray::from_iter_values(rows().map(|(_, time)| T0 + time * unit));
         let tag: StringArray = rows().map(|(tag, _)| (tag % 10 != 9).then(|| format!("tag-{tag:02}"))).collect();
         let line = Int32Array::from_iter_values(rows().map(|(tag, _)| i32::try_from(tag % 4).unwrap()));
-        let value = Float64Array::from_iter_values(rows().map(|(tag, minute)| value + (tag * 7 + minute) as f64));
+        let value = Float64Array::from_iter_values(rows().map(|(tag, time)| value + (tag * 7 + time) as f64));
         RecordBatch::try_from_iter_with_nullable([
             ("time", Arc::new(time.with_timezone("UTC")) as ArrayRef, false),
             ("tag", Arc::new(tag) as ArrayRef, true),
@@ -596,10 +672,13 @@ mod tests {
         .unwrap()
     }
 
+    fn cached() -> HashMap<String, String> {
+        HashMap::from([("timelake_cache".to_owned(), "memory".to_owned())])
+    }
+
     /// A lake with a cache, and `iot.r` with two files of which the second has half of the first one's minutes again.
     async fn lake(folder: &std::path::Path, key: &[&str], properties: &[(&str, &str)]) -> Lake {
-        let options = HashMap::from([("timelake_cache".to_owned(), "memory".to_owned())]);
-        let lake = Lake::open(folder.to_str().unwrap(), options).unwrap();
+        let lake = Lake::open(folder.to_str().unwrap(), cached()).unwrap();
         let mut o = TableOptions { series_key: key.iter().map(ToString::to_string).collect(), ..opts() };
         o.properties.extend(properties.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())));
         let first = minutes(0, 0.0);
@@ -699,6 +778,73 @@ mod tests {
         let uncached = session(&Lake::open(folder.path().to_str().unwrap(), HashMap::new()).unwrap(), &[]).await;
         let sql = format!("SELECT sum(value) FROM iot.r WHERE tag IN ({})", some_tags());
         assert_eq!(looked_up(&uncached, &sql).await, 0);
+    }
+
+    /// Pages of other times don't count, and aren't looked at.
+    #[tokio::test]
+    async fn a_short_time_is_not_worth_a_lookup() {
+        const SECOND: i64 = 1_000_000;
+        let folder = tempfile::tempdir().unwrap();
+        let lake = Lake::open(folder.path().to_str().unwrap(), cached()).unwrap();
+        // 10,000 seconds of each tag, in about 10 pages.
+        let rows = readings(10, 0..10_000, SECOND, 0.0);
+        let mut o = opts_by_tag();
+        o.properties.insert(property::DATA_PAGE_ROWS.into(), "1000".into());
+        let table = lake.create_table("iot.r", &rows.schema(), o).await.unwrap();
+        table.append(&[rows], no_maintenance()).await.unwrap();
+        let with = session(&lake, &[]).await;
+        let without = session(&lake, &["timelake.series_row_lookup = false"]).await;
+        for (from, until, pays) in [(0, 10_000, true), (0, 1500, false), (8500, 10_000, false), (1000, 9000, true)] {
+            let time = |second: i64| format!("to_timestamp_micros({})", T0 + second * SECOND);
+            let sql = format!(
+                "SELECT count(*), sum(value), min(time), max(time) FROM iot.r WHERE \
+                 tag IN ('tag-00', 'tag-01', 'tag-02', 'tag-03', 'tag-04', 'tag-05', 'tag-06', 'tag-07', 'tag-08') \
+                 AND time >= {} AND time < {}",
+                time(from),
+                time(until)
+            );
+            assert_eq!(looked_up(&with, &sql).await > 0, pays, "{from} to {until}");
+            assert_eq!(answer(&with, &sql).await.unwrap(), answer(&without, &sql).await.unwrap(), "{from} to {until}");
+        }
+    }
+
+    /// The bounds of the time are those of its own column, also in a file that has it in another place than the table.
+    #[tokio::test]
+    async fn times_are_found_in_files_with_columns_dropped_since() {
+        let folder = tempfile::tempdir().unwrap();
+        let lake = Lake::open(folder.path().to_str().unwrap(), cached()).unwrap();
+        let rows = minutes(0, 0.0);
+        // A column before the time with low numbers: as times, they are all before any limit.
+        let low: ArrayRef = Arc::new(Int64Array::from_iter_values(0..i64::try_from(rows.num_rows()).unwrap()));
+        let mut columns = vec![("low", low, true)];
+        let schema = rows.schema();
+        columns.extend(
+            schema
+                .fields()
+                .iter()
+                .zip(rows.columns())
+                .map(|(f, c)| (f.name().as_str(), Arc::clone(c), f.is_nullable())),
+        );
+        let rows = RecordBatch::try_from_iter_with_nullable(columns).unwrap();
+        let table = lake.create_table("iot.r", &rows.schema(), opts_by_tag()).await.unwrap();
+        let (table, _) = table.append(&[rows], no_maintenance()).await.unwrap();
+        // As another engine drops it.
+        change_fields(&table, |fields| drop(fields.remove(0))).await;
+        let lake = Lake::open(folder.path().to_str().unwrap(), cached()).unwrap();
+        let s = session(&lake, &[]).await;
+        let sql = format!(
+            "SELECT count(*) AS n FROM iot.r WHERE tag IN ({}) AND time < to_timestamp_micros({})",
+            some_tags(),
+            T0 + 300 * MINUTE
+        );
+        assert!(looked_up(&s, &sql).await > 0);
+        // 14 tags with a name.
+        let rows = answer(&s, &sql).await.unwrap();
+        assert!(rows.contains("| 4200 |"), "{rows}");
+    }
+
+    fn opts_by_tag() -> TableOptions {
+        TableOptions { series_key: vec!["tag".into(), "line".into()], ..opts() }
     }
 
     /// Row groups are read by several partitions of a scan, each by its range of the file.

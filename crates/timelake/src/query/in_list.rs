@@ -144,7 +144,11 @@ pub(super) fn access_plan(metadata: &ParquetMetaData, schema: &Schema, lists: &[
 
 /// Reads the statistics of `column`, one of the table's with `schema`; `None` if the file doesn't have it as a column of
 /// single values. The file can have its columns in another order than the table.
-fn statistics<'a>(metadata: &'a ParquetMetaData, schema: &'a Schema, column: &str) -> Option<StatisticsConverter<'a>> {
+pub(super) fn statistics<'a>(
+    metadata: &'a ParquetMetaData,
+    schema: &'a Schema,
+    column: &str,
+) -> Option<StatisticsConverter<'a>> {
     let (field, columns) = (schema.field_with_name(column).ok()?, metadata.file_metadata().schema_descr());
     let is_column = |&i: &usize| {
         let root = columns.get_column_root(i);
