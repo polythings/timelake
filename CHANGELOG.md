@@ -310,6 +310,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   `SELECT DISTINCT id` over them could return an `id` twice, a join by `id` could find too few rows, `ORDER BY id, x`
   could leave `x` unsorted, `sum(DISTINCT x)` could be per `x`, and `sum(x) OVER (ORDER BY id)` could differ between rows
   of one `id`.
+- `a IS DISTINCT FROM b OR c` was read as `a IS DISTINCT FROM (b OR c)`, and the same with `IS NOT DISTINCT FROM` and with
+  `AND` ([#810](https://github.com/polythings/timelake/issues/810)). With boolean columns the answer was wrong, without an
+  error. Now it is `(a IS DISTINCT FROM b) OR c`, as in PostgreSQL and DuckDB. This comes from the SQL parser that
+  DataFusion uses. Put brackets around `b OR c` if you relied on it. Create rollups with such a condition again: their
+  stored rows are from the old reading.
 - A change without new rows, made on a machine whose clock is more than a minute behind, could make a table unreadable for
   Timelake, Spark, and other engines that use Iceberg for Java ([#744](https://github.com/polythings/timelake/issues/744)).
   With 0.7.0 and older, `alter`, `rollback`, `upgrade`, and a `maintain` that only expires snapshots, as with

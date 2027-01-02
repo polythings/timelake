@@ -14,6 +14,7 @@ use datafusion::sql::sqlparser::tokenizer::{Location, Token, TokenWithSpan, Toke
 
 use super::asof;
 use super::depth::{self, MaxDepth};
+use super::distinct_from;
 use crate::error::{Error, Result};
 
 /// One SQL statement, as [`Session::parse`](super::Session::parse) splits a script.
@@ -119,12 +120,16 @@ pub(super) fn parse(
         let text = &sql[offsets.at(first.span.start)..offsets.at(last.span.end)];
         let tokens = self::tokens(text, dialect)?;
         let tokens = asof::with_match_conditions(tokens).map_err(Error::invalid)?;
+        let has_distinct_from = distinct_from::is_in(&tokens);
         let statement = depth::parsing(max_depth.check_tokens(&tokens)?, || {
             let mut parser =
                 DFParserBuilder::new(tokens).with_dialect(dialect).with_recursion_limit(recursion_limit).build()?;
             let Some(mut statement) = only(parser.parse_statements()?) else {
                 return Err(Error::invalid(format!("can't parse {text:?} as one statement")));
             };
+            if has_distinct_from {
+                distinct_from::regroup_statement(&mut statement);
+            }
             depth::balance(&mut statement);
             max_depth.check_statement(&statement)?;
             asof::rewrite_statement(&mut statement).map_err(Error::invalid)?;
