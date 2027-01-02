@@ -148,6 +148,7 @@ def test_a_run_ingests_maintains_and_queries(system: str, config: BenchConfig) -
     header = records[0]
     assert header["workload"] == "tiny"
     assert header["target"] == "local"
+    assert header["timeout_s"] == 600
     assert len(header["commit"]) == 40
     # The commit is the harness's; the hash says which build of Timelake it measured.
     assert ("builds" in header) == (system == "timelake")

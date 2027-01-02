@@ -295,6 +295,7 @@ def run_header(spec: RunSpec, started: dt.datetime) -> RunRecord:
         "systems": {s: system_meta(systems()[s]) for s in spec.systems},
         "versions": versions,
         "runs": spec.runs,
+        "timeout_s": spec.timeout,
         "tuning": spec.tuning,
         "clock": CLOCK,
     }
