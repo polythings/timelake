@@ -10,7 +10,7 @@ use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, Tr
 use datafusion::config::ConfigOptions;
 use datafusion::error::{DataFusionError, Result as DfResult};
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
-use datafusion::execution::memory_pool::FairSpillPool;
+use datafusion::execution::memory_pool::{FairSpillPool, MemoryPool};
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::execution::{SessionStateBuilder, TaskContext};
 use datafusion::logical_expr::utils::{grouping_set_to_exprlist, split_conjunction_owned};
@@ -119,8 +119,13 @@ impl SessionMemory {
         if let Some((_, runtime)) = current.as_ref().filter(|(made_for, _)| *made_for == (limit, partitions)) {
             return Ok(runtime.clone());
         }
+        // Queries that began under the same limit may still run, and go on sharing it.
+        let pool: Arc<dyn MemoryPool> = match current.as_ref() {
+            Some(((made_for, _), runtime)) if made_for.bytes == limit.bytes => runtime.memory_pool.clone(),
+            _ => Arc::new(FairSpillPool::new(limit.bytes)),
+        };
         let runtime = RuntimeEnvBuilder::from_runtime_env(base)
-            .with_memory_pool(Arc::new(FairSpillPool::new(limit.bytes)))
+            .with_memory_pool(pool)
             .with_disk_manager_builder(limit.disk(partitions))
             .build_arc()?;
         *current = Some(((limit, partitions), runtime.clone()));
@@ -557,11 +562,14 @@ mod tests {
     fn partitions_share_the_files_that_may_be_open() {
         let memory = SessionMemory::default();
         let limit = MemoryLimit { bytes: 1 << 30, spill: true, open_files: 256 };
-        let merged = |limit: MemoryLimit, partitions: usize| {
-            memory.runtime(limit, partitions, &RuntimeEnv::default()).unwrap().disk_manager.max_spill_merge_fan_in()
-        };
+        let runtime = |limit, partitions: usize| memory.runtime(limit, partitions, &RuntimeEnv::default()).unwrap();
+        let merged = |limit, partitions| runtime(limit, partitions).disk_manager.max_spill_merge_fan_in();
         assert_eq!([1, 32, 200].map(|partitions| merged(limit, partitions)), [256, 8, 2]);
         assert_eq!(merged(MemoryLimit { open_files: 0, ..limit }, 32), 0);
+        // And the memory, until the limit is another.
+        let pool = runtime(limit, 1).memory_pool.clone();
+        assert!(Arc::ptr_eq(&pool, &runtime(MemoryLimit { open_files: 16, ..limit }, 32).memory_pool));
+        assert!(!Arc::ptr_eq(&pool, &runtime(MemoryLimit { bytes: 1 << 20, ..limit }, 32).memory_pool));
     }
 
     /// An ASOF join keeps its whole right side, about 150 MB here. A second run finds the memory of the first free.

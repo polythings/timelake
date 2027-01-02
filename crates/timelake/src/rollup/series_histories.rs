@@ -667,7 +667,8 @@ async fn a_refresh_writes_more_files_than_may_be_open() {
     crate::flush().await;
     let of_all = "SELECT count(*), sum(n), sum(total) FROM iot.r_sites";
     let answer = answer(&Session::new(reopen(&store)), of_all).await.unwrap();
-    assert!(answer.contains("| 400000   | 400000"), "{answer}");
+    let sums: Vec<_> = answer.lines().nth(3).unwrap().split('|').map(str::trim).collect();
+    assert_eq!(sums, ["", "400000", "400000", "400000.0", ""], "{answer}");
 }
 
 /// Rollups that are refreshed together share what was found. One of them is made of a column that is gone.
