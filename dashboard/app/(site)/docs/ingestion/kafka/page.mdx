@@ -60,7 +60,7 @@ Messages that arrive together, up to 1,000 or 1 MiB, are one batch: [processors]
 The group’s offsets are stored after the commit to the table:
 
 - **With `ack: committed`**, a crash loses nothing, and what was committed just before it is written again by the next reader. The same goes for messages whose partition moves to another reader of the group while they wait for their commit. Only a table with `dedup` on returns them once ([Where the guarantee ends](/docs/ingestion#where-the-guarantee-ends)).
-- **With `ack: received`**, a crash loses what isn’t committed yet, up to `buffer.max_age`.
+- **With `ack: received`**, a crash loses what isn’t committed yet, up to `buffer.max_age`. A stop loses nothing, with one exception: if another program changes the table’s columns while the pipeline commits for the last time, messages that don’t fit any more can’t be read again. The log has an error then, with their number.
 
 ## Messages that were lost
 
@@ -90,6 +90,6 @@ A later message for the same `(series key, time)` replaces the earlier one, in a
 
 Instances with the same `group` share the partitions, so more instances than partitions don’t read faster. When one stops, the others take over its partitions. [Rules](/docs/ingestion#what-the-rules-remember) see the topics as a whole, whichever instance reads a partition, so with rules the instances wait for each other at each flush.
 
-**When the pipeline is full**, the input reads nothing until there is room again. After five minutes of that (`max.poll.interval.ms`), the cluster gives its partitions to another reader of the group. The client reads ahead of the pipeline, up to 16 MiB (`queued.max.messages.kbytes`), which `limits.max_held_bytes` doesn’t count.
+**When the pipeline is full**, the input reads nothing until there is room again. After five minutes of that (`max.poll.interval.ms`), the client leaves the group, and the cluster gives its partitions to another reader. Once there is room, the input joins the group again. Nothing is lost: what wasn’t committed is read again. Until then `timelake_ingest_connected` stays 1, so watch the pipeline’s failures, not this metric, to see that it is full. The client reads ahead of the pipeline, up to 16 MiB (`queued.max.messages.kbytes`), which `limits.max_held_bytes` doesn’t count.
 
 `/metrics` has `timelake_ingest_connected`, which is 1 while the input is in its group, and `timelake_ingest_gaps_total`. The client looks for lost brokers itself, and what it reports is in the log.

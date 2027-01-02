@@ -6,7 +6,9 @@
 mod limit;
 
 use std::collections::HashMap;
+use std::fs::Permissions;
 use std::ops::Range;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -436,6 +438,35 @@ async fn readers_of_a_group_share_the_partitions() {
     cluster.has_read(i64::from(sent + 4)).await;
     second.stop().await;
     assert_eq!(count(&dir).await, i64::from(sent + 4));
+}
+
+/// While the pipeline is full, the input asks for no messages. After a while the group takes that for the end of this
+/// reader, and gives its partitions away. Once there is room, the input is back in the group, and nothing is lost.
+#[tokio::test]
+async fn a_pipeline_that_is_full_for_too_long_loses_nothing() {
+    let _limit = limit();
+    let (cluster, dir) = (Cluster::start(2), TempDir::new().unwrap());
+    let options = ", options: {session.timeout.ms: 3000, max.poll.interval.ms: 3000, heartbeat.interval.ms: 500}";
+    let small = "buffer: {max_age: 1s, max_rows: 1}\nlimits: {max_held_batches: 1}";
+    let r = read(&cluster, &dir, options, small).await;
+    cluster.send_seconds(0..2).await;
+    cluster.has_read(2).await;
+    let metadata = dir.path().join("iot/r/metadata");
+    let writable = |mode| std::fs::set_permissions(&metadata, Permissions::from_mode(mode)).unwrap();
+    // No commit works, so the pipeline keeps what it has.
+    writable(0o555);
+    for second in 2..8 {
+        cluster.send_seconds(second..second + 1).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(r.pipeline.stats().failures > 0 && cluster.read() == 2, "{:?}", r.pipeline.stats());
+    writable(0o755);
+    cluster.send_seconds(8..10).await;
+    cluster.has_read(10).await;
+    r.is_connected(true).await;
+    assert_eq!(r.pipeline.stats().gaps, [("sensors".into(), 0)].into());
+    r.stop().await;
+    assert_eq!((cluster.read(), count(&dir).await), (10, 10));
 }
 
 /// The client finds the brokers again by itself, and the metrics say when they are away.

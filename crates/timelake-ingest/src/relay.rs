@@ -74,7 +74,12 @@ impl<A: Send + 'static> Relay<A> {
             (Some(stored), Ack::Committed) => stored.map(|stored| (acks, stored)).boxed(),
             (Some(stored), Ack::Received) => {
                 // The broker won't send them again, so this goes on after a connection that ends.
-                tokio::spawn(stored);
+                let (input, count) = (self.input.clone(), acks.len());
+                tokio::spawn(async move {
+                    if stored.await.is_err() {
+                        input.acknowledged_for_nothing(count);
+                    }
+                });
                 future::ready((acks, Ok(()))).boxed()
             }
             (None, _) => future::ready((acks, Ok(()))).boxed(),
