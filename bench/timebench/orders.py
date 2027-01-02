@@ -53,6 +53,7 @@ INDEX_STEPS: tuple[tuple[str, tuple[str | int, ...]], ...] = (
     ("append", ("since", TODAY - 2 * DAY)),
     ("load", (TABLE, "since", TODAY - 75 * DAY)),
     ("load", (TABLE, "taken", TODAY - 5 * DAY)),
+    ("load", (TABLE, "taken", TODAY - DAY)),
     ("retain", (TABLE,)),
     ("compact", (TABLE,)),
     ("index", (TABLE,)),

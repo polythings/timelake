@@ -39,15 +39,17 @@ of each series read the whole table. But the last-value index, which a query loa
 as the rows that are dropped. That row stayed until the next retention, but the index had lost its series. What to do with it:
 
 - **Plan the retention again,** if the table has rows past it that the plan doesn't know. Chosen: it reads no data file, the row goes
-  with the others, and both writers, the engine and the TypeScript one, already plan again if others took files away. After 4
-  plans the run ends with an error, the table is as it was, and the next run does it.
+  with the others, and both writers, the engine and the TypeScript one, already plan again if others took files away. Each plan is
+  one attempt to commit, and it is only made again if another writer's commit came first. So old rows that keep coming cost no
+  more attempts than any other rows, and `commit-timeout` limits them, as it does for every commit.
 - **Merge the newest rows of the files that are left over into the index.** Right as well, but each attempt to commit would
   have to read and decode data files, and the rows go with the next retention anyway.
 - **Leave the table without an index, for maintenance to build again.** That reads the series and time of every row, and queries
   that come in between have no index.
 
 A publish of loaded history had the same gap if a retention or a rollback took away the newest row of a series meanwhile, and the
-load had an older one. It now gives the index that row, too. `timebench orders` has each pair of these steps, in the group
+load had an older one. It now gives the index that row, too. If the row that is gone was as new as the loaded one, the load is prepared
+again. `timebench orders` has each pair of these steps, in the group
 `index`.
 
 ## Measurements

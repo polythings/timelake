@@ -29,7 +29,9 @@ use timelake_format::rows::{align_batch, stable_sort};
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::TableName;
-use crate::commit::{BaseFile, Change, Next, batch_ids, commit, find, look, publish_retrying, rebase, rows_writable};
+use crate::commit::{
+    BaseFile, Change, Next, back_off, batch_ids, commit, find, look, publish_retrying, rebase, rows_writable,
+};
 use crate::error::{Error, Result};
 use crate::rollup::{
     FirstRecord, RollupRefresh, begin_record, lacking, record_of_changes, refresh_all, rolled_back, rolled_back_with,
@@ -208,7 +210,8 @@ async fn retention(
     report: &mut MaintainReport,
 ) -> Result<(Table, Option<HeldBack>)> {
     // The refresh can have taken a while: the retention can have changed, and rows can have arrived.
-    let (mut newest, mut plans) = (rebase(table, None).await?, 1);
+    let (mut newest, mut plans, mut attempts) = (rebase(table, None).await?, 1, 1);
+    let started = Instant::now();
     loop {
         let (_, expired) = past_retention(&newest, None).await?;
         let lacking = if expired.is_empty() { None } else { lacking(&newest, mode, &expired).await };
@@ -227,15 +230,25 @@ async fn retention(
                 report.rollup_rows_skipped += rows_rollups_lack(&table, &removed).await;
                 return Ok((table, held));
             }
-            Err(e) => newest = after_lost_race(&newest, Some(&removed), plans, e).await?,
+            // Others committed first, with rows that are as old. That is an attempt like any other, which the time
+            // limits and not the number of plans, or writers that send old rows all the time could end every run.
+            Err(Error::Conflict(why))
+                if why == OUTDATED_RETENTION && started.elapsed() < newest.contract().commit_timeout =>
+            {
+                attempts += 1;
+                back_off(attempts).await;
+                newest = rebase(&newest, None).await?;
+            }
+            Err(e) => {
+                newest = after_lost_race(&newest, Some(&removed), plans, e).await?;
+                plans += 1;
+            }
         }
-        plans += 1;
     }
 }
 
 /// The newest version of `table`, to plan a step again that failed with `error`, because another process has removed
-/// some of its `files` from the table since, or has added rows that a retention has to drop. The error itself if that isn't
-/// why, or if it was plan [`MAX_PLANS`].
+/// some of its `files` from the table since. The error itself if that isn't why, or if it was plan [`MAX_PLANS`].
 /// `files` is `None` if the list of them can't be read any more: then there has to be a newer version. If the table was
 /// dropped, the error says that instead, whether or not there is another one with its name.
 async fn after_lost_race(table: &Table, files: Option<&[LiveEntry]>, plan: usize, error: Error) -> Result<Table> {
@@ -247,9 +260,6 @@ async fn after_lost_race(table: &Table, files: Option<&[LiveEntry]>, plan: usize
         Err(dropped @ (Error::NotFound(_) | Error::Conflict(_))) => return Err(dropped),
         Err(_) => return Err(error),
     };
-    if matches!(&error, Error::Conflict(why) if why == OUTDATED_RETENTION) {
-        return Ok(newest);
-    }
     let Ok(live) = newest.files().await else { return Err(error) };
     let live: HashSet<&str> = live.iter().map(|f| f.data_file.file_path()).collect();
     let lost = files.map_or(newest.version() > table.version(), |files| {
@@ -1474,6 +1484,31 @@ mod tests {
         let (t, report) = run.await.unwrap().unwrap();
         assert_eq!((report.rows_dropped, report.index_built), (2, false));
         assert!(t.index_has_every_series());
+        assert_eq!(devices_by_index_and_files(&t).await, [1, 1]);
+    }
+
+    /// A writer that commits such a row before each attempt doesn't end the run, which goes on with what comes after the
+    /// retention.
+    #[tokio::test]
+    async fn retention_goes_on_while_old_rows_keep_coming() {
+        let lost = MAX_PLANS as u64 + 4;
+        let (lake, store) = faulty_lake();
+        let (t, today) = keeps_a_week(&lake).await;
+        let (first, rows) = (t.version() + 1, t.files().await.unwrap().len());
+        let hold = |attempt: u64| store.hold(Op::Put, &metadata_uri("", first + attempt));
+        let mut held = hold(0);
+        let run = tokio::spawn(async move { t.maintain_this(MaintainOptions::default()).await });
+        for attempt in 0..lost {
+            held.arrived().await;
+            let other = reopen(&store).table("iot.r").await.unwrap();
+            let device = 10 + i32::try_from(attempt).unwrap();
+            other.append(&[batch(&[(today - 19 * DAY, device, 1.0)])], no_maintenance()).await.unwrap();
+            std::mem::replace(&mut held, hold(attempt + 1)).release();
+        }
+        held.arrived().await;
+        held.release();
+        let (t, report) = run.await.unwrap().unwrap();
+        assert_eq!((report.rows_dropped, report.index_built, rows), (1 + lost, false, 2));
         assert_eq!(devices_by_index_and_files(&t).await, [1, 1]);
     }
 

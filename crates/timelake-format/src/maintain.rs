@@ -127,6 +127,7 @@ async fn retention<H: Host>(
     }
     // By the newest version's retention: `table` may be from before a longer one was set.
     let (mut newest, mut plans) = (reload(host, &table).await?, 1);
+    let mut attempts = Attempts::new(host, &newest);
     if let Err(e) = looked
         && newest.version == table.version
     {
@@ -152,15 +153,21 @@ async fn retention<H: Host>(
                 report.rollup_rows_skipped += rows_rollups_lack(host, &table, change.removed()).await;
                 return Ok(table);
             }
-            Err(e) => newest = after_lost_race(host, &newest, Some(change.removed()), plans, e).await?,
+            // Others committed first, with rows that are as old. That is an attempt like any other, which the time
+            // limits and not the number of plans, or writers that send old rows all the time could end every run.
+            Err(WriteError::Conflict(why)) if why == OUTDATED_RETENTION => {
+                newest = attempts.lost(host, &newest).await?;
+            }
+            Err(e) => {
+                newest = after_lost_race(host, &newest, Some(change.removed()), plans, e).await?;
+                plans += 1;
+            }
         }
-        plans += 1;
     }
 }
 
 /// The newest version of `table`, to plan a step again that failed with `error`, because another process has removed
-/// some of its `files` from the table since, or has added rows that a retention has to drop. The error itself if that isn't
-/// why, or if it was plan [`MAX_PLANS`].
+/// some of its `files` from the table since. The error itself if that isn't why, or if it was plan [`MAX_PLANS`].
 /// `files` is `None` if the list of them can't be read any more: then there has to be a newer version. If the table was
 /// dropped, the error says that instead, whether or not there is another one with its name.
 async fn after_lost_race<H: Host>(
@@ -180,9 +187,6 @@ async fn after_lost_race<H: Host>(
     };
     let Ok(live) = newest.live_files(host).await else { return Err(error) };
     let live: HashSet<&str> = live.iter().map(|e| e.file.path.as_str()).collect();
-    if matches!(&error, WriteError::Conflict(why) if why == OUTDATED_RETENTION) {
-        return Ok(newest);
-    }
     let gone = files.map(|files| files.iter().any(|e| !live.contains(e.file.path.as_str())));
     if gone.unwrap_or(newest.version > table.version) { Ok(newest) } else { Err(error) }
 }

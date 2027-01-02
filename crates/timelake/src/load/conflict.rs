@@ -115,8 +115,9 @@ impl Known {
     }
 
     /// `latest`, the newest rows of a load, without those whose time is that of the table's newest row of the series. Such a
-    /// row can have lost against the table's, so it must not get into the last-value index. Older ones lose there, unless
-    /// others take the table's newer rows out first, with a retention or a rollback: then the index needs them.
+    /// row can have lost against the table's, so it must not get into the last-value index. If others take the table's row
+    /// out first, with a retention or a rollback, the load is prepared again. Older ones lose in the index, unless the
+    /// newer row was taken out: then it needs them.
     pub(super) fn newer(&self, table: &Table, latest: &RecordBatch) -> Result<RecordBatch> {
         if !self.told {
             return Ok(latest.clone());
