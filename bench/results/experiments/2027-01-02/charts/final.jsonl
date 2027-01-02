@@ -1,0 +1,96 @@
+{"run": "final", "table": "r", "query": "minutes", "series": 1, "cores": 2, "build": "before", "cold": 123.8, "warm": 5.8, "rows": 1440, "colds": [124, 130, 122, 122, 141], "misses": 6}
+{"run": "final", "table": "r", "query": "minutes", "series": 1, "cores": 2, "build": "after", "cold": 135.2, "warm": 6.1, "rows": 1440, "colds": [196, 123, 122, 160, 135], "misses": 6}
+{"run": "final", "table": "r", "query": "minutes", "series": 1, "cores": 4, "build": "before", "cold": 135.4, "warm": 4.7, "rows": 1440, "colds": [135, 129, 130, 160, 174], "misses": 6}
+{"run": "final", "table": "r", "query": "minutes", "series": 1, "cores": 4, "build": "after", "cold": 130.0, "warm": 4.8, "rows": 1440, "colds": [134, 151, 123, 130, 126], "misses": 6}
+{"run": "final", "table": "r", "query": "minutes", "series": 1, "cores": 32, "build": "before", "cold": 148.0, "warm": 15.0, "rows": 1440, "colds": [157, 123, 184, 148, 134], "misses": 6}
+{"run": "final", "table": "r", "query": "minutes", "series": 1, "cores": 32, "build": "after", "cold": 138.1, "warm": 15.5, "rows": 1440, "colds": [131, 137, 138, 149, 167], "misses": 6}
+{"run": "final", "table": "r", "query": "minutes", "series": 10, "cores": 2, "build": "before", "cold": 166.2, "warm": 16.9, "rows": 14400, "colds": [166, 180, 150, 167, 136], "misses": 26}
+{"run": "final", "table": "r", "query": "minutes", "series": 10, "cores": 2, "build": "after", "cold": 157.8, "warm": 17.3, "rows": 14400, "colds": [168, 171, 148, 153, 158], "misses": 26}
+{"run": "final", "table": "r", "query": "minutes", "series": 10, "cores": 4, "build": "before", "cold": 163.9, "warm": 10.4, "rows": 14400, "colds": [176, 179, 159, 164, 153], "misses": 26}
+{"run": "final", "table": "r", "query": "minutes", "series": 10, "cores": 4, "build": "after", "cold": 172.3, "warm": 10.7, "rows": 14400, "colds": [172, 188, 150, 137, 174], "misses": 26}
+{"run": "final", "table": "r", "query": "minutes", "series": 10, "cores": 32, "build": "before", "cold": 148.8, "warm": 14.9, "rows": 14400, "colds": [149, 140, 154, 142, 154], "misses": 26}
+{"run": "final", "table": "r", "query": "minutes", "series": 10, "cores": 32, "build": "after", "cold": 157.1, "warm": 15.6, "rows": 14400, "colds": [135, 145, 157, 159, 190], "misses": 26}
+{"run": "final", "table": "r", "query": "minutes", "series": 30, "cores": 2, "build": "before", "cold": 189.3, "warm": 26.1, "rows": 43200, "colds": [215, 165, 159, 209, 189], "misses": 56}
+{"run": "final", "table": "r", "query": "minutes", "series": 30, "cores": 2, "build": "after", "cold": 170.5, "warm": 26.2, "rows": 43200, "colds": [166, 170, 173, 184, 171], "misses": 56}
+{"run": "final", "table": "r", "query": "minutes", "series": 30, "cores": 4, "build": "before", "cold": 165.6, "warm": 16.4, "rows": 43200, "colds": [166, 193, 164, 153, 166], "misses": 56}
+{"run": "final", "table": "r", "query": "minutes", "series": 30, "cores": 4, "build": "after", "cold": 165.2, "warm": 16.3, "rows": 43200, "colds": [177, 187, 155, 152, 165], "misses": 56}
+{"run": "final", "table": "r", "query": "minutes", "series": 30, "cores": 32, "build": "before", "cold": 170.0, "warm": 18.2, "rows": 43200, "colds": [184, 158, 159, 170, 192], "misses": 56}
+{"run": "final", "table": "r", "query": "minutes", "series": 30, "cores": 32, "build": "after", "cold": 178.1, "warm": 19.3, "rows": 43200, "colds": [166, 170, 203, 178, 180], "misses": 56}
+{"run": "final", "table": "r", "query": "minutes", "series": 100, "cores": 2, "build": "before", "cold": 299.7, "warm": 60.6, "rows": 144000, "colds": [379, 276, 281, 334, 300], "misses": 78}
+{"run": "final", "table": "r", "query": "minutes", "series": 100, "cores": 2, "build": "after", "cold": 207.2, "warm": 30.7, "rows": 144000, "colds": [198, 228, 198, 207, 215], "misses": 78}
+{"run": "final", "table": "r", "query": "minutes", "series": 100, "cores": 4, "build": "before", "cold": 267.5, "warm": 38.3, "rows": 144000, "colds": [313, 211, 230, 267, 289], "misses": 78}
+{"run": "final", "table": "r", "query": "minutes", "series": 100, "cores": 4, "build": "after", "cold": 186.7, "warm": 21.9, "rows": 144000, "colds": [204, 183, 187, 211, 178], "misses": 78}
+{"run": "final", "table": "r", "query": "minutes", "series": 100, "cores": 32, "build": "before", "cold": 178.6, "warm": 25.4, "rows": 144000, "colds": [238, 174, 172, 179, 214], "misses": 78}
+{"run": "final", "table": "r", "query": "minutes", "series": 100, "cores": 32, "build": "after", "cold": 198.7, "warm": 24.9, "rows": 144000, "colds": [220, 205, 199, 172, 170], "misses": 78}
+{"run": "final", "table": "r", "query": "minutes", "series": 1000, "cores": 2, "build": "before", "cold": 654.0, "warm": 347.1, "rows": 1440000, "colds": [654, 610, 668, 601, 683], "misses": 82}
+{"run": "final", "table": "r", "query": "minutes", "series": 1000, "cores": 2, "build": "after", "cold": 352.8, "warm": 172.2, "rows": 1440000, "colds": [370, 352, 340, 353, 370], "misses": 82}
+{"run": "final", "table": "r", "query": "minutes", "series": 1000, "cores": 4, "build": "before", "cold": 479.9, "warm": 232.0, "rows": 1440000, "colds": [519, 480, 509, 378, 410], "misses": 82}
+{"run": "final", "table": "r", "query": "minutes", "series": 1000, "cores": 4, "build": "after", "cold": 305.4, "warm": 130.1, "rows": 1440000, "colds": [309, 323, 304, 292, 305], "misses": 82}
+{"run": "final", "table": "r", "query": "minutes", "series": 1000, "cores": 32, "build": "before", "cold": 307.1, "warm": 139.7, "rows": 1440000, "colds": [303, 351, 325, 307, 280], "misses": 82}
+{"run": "final", "table": "r", "query": "minutes", "series": 1000, "cores": 32, "build": "after", "cold": 283.1, "warm": 125.1, "rows": 1440000, "colds": [283, 273, 272, 286, 323], "misses": 82}
+{"run": "final", "table": "s", "query": "minutes", "series": 1, "cores": 2, "build": "before", "cold": 696.4, "warm": 285.2, "rows": 1440, "colds": [696, 695, 706, 632, 764], "misses": 383}
+{"run": "final", "table": "s", "query": "minutes", "series": 1, "cores": 2, "build": "after", "cold": 662.9, "warm": 283.0, "rows": 1440, "colds": [663, 683, 644, 732, 647], "misses": 383}
+{"run": "final", "table": "s", "query": "minutes", "series": 1, "cores": 4, "build": "before", "cold": 529.0, "warm": 172.6, "rows": 1440, "colds": [503, 524, 529, 545, 540], "misses": 383}
+{"run": "final", "table": "s", "query": "minutes", "series": 1, "cores": 4, "build": "after", "cold": 514.2, "warm": 174.2, "rows": 1440, "colds": [528, 514, 463, 481, 526], "misses": 383}
+{"run": "final", "table": "s", "query": "minutes", "series": 1, "cores": 32, "build": "before", "cold": 406.6, "warm": 94.8, "rows": 1440, "colds": [384, 407, 503, 447, 376], "misses": 383}
+{"run": "final", "table": "s", "query": "minutes", "series": 1, "cores": 32, "build": "after", "cold": 375.8, "warm": 91.1, "rows": 1440, "colds": [406, 409, 349, 376, 354], "misses": 383}
+{"run": "final", "table": "s", "query": "minutes", "series": 10, "cores": 2, "build": "before", "cold": 965.4, "warm": 553.5, "rows": 14400, "colds": [965, 976, 914, 937, 989], "misses": 383}
+{"run": "final", "table": "s", "query": "minutes", "series": 10, "cores": 2, "build": "after", "cold": 822.7, "warm": 425.8, "rows": 14400, "colds": [802, 847, 850, 805, 823], "misses": 383}
+{"run": "final", "table": "s", "query": "minutes", "series": 10, "cores": 4, "build": "before", "cold": 609.4, "warm": 317.7, "rows": 14400, "colds": [657, 601, 633, 513, 609], "misses": 383}
+{"run": "final", "table": "s", "query": "minutes", "series": 10, "cores": 4, "build": "after", "cold": 566.1, "warm": 248.5, "rows": 14400, "colds": [566, 560, 517, 615, 595], "misses": 383}
+{"run": "final", "table": "s", "query": "minutes", "series": 10, "cores": 32, "build": "before", "cold": 536.6, "warm": 122.1, "rows": 14400, "colds": [621, 379, 522, 625, 537], "misses": 383}
+{"run": "final", "table": "s", "query": "minutes", "series": 10, "cores": 32, "build": "after", "cold": 445.2, "warm": 113.8, "rows": 14400, "colds": [445, 426, 499, 395, 575], "misses": 383}
+{"run": "final", "table": "s", "query": "minutes", "series": 30, "cores": 2, "build": "before", "cold": 913.9, "warm": 530.8, "rows": 43200, "colds": [921, 962, 907, 914, 905], "misses": 383}
+{"run": "final", "table": "s", "query": "minutes", "series": 30, "cores": 2, "build": "after", "cold": 894.0, "warm": 471.3, "rows": 43200, "colds": [909, 990, 848, 894, 858], "misses": 383}
+{"run": "final", "table": "s", "query": "minutes", "series": 30, "cores": 4, "build": "before", "cold": 607.9, "warm": 304.2, "rows": 43200, "colds": [620, 620, 588, 608, 581], "misses": 383}
+{"run": "final", "table": "s", "query": "minutes", "series": 30, "cores": 4, "build": "after", "cold": 589.1, "warm": 272.7, "rows": 43200, "colds": [582, 536, 589, 626, 619], "misses": 383}
+{"run": "final", "table": "s", "query": "minutes", "series": 30, "cores": 32, "build": "before", "cold": 425.8, "warm": 134.5, "rows": 43200, "colds": [426, 533, 454, 374, 385], "misses": 383}
+{"run": "final", "table": "s", "query": "minutes", "series": 30, "cores": 32, "build": "after", "cold": 498.9, "warm": 126.6, "rows": 43200, "colds": [541, 518, 402, 390, 499], "misses": 383}
+{"run": "final", "table": "s", "query": "minutes", "series": 100, "cores": 2, "build": "before", "cold": 1030.8, "warm": 624.7, "rows": 144000, "colds": [1064, 1040, 1005, 1031, 990], "misses": 383}
+{"run": "final", "table": "s", "query": "minutes", "series": 100, "cores": 2, "build": "after", "cold": 972.6, "warm": 532.8, "rows": 144000, "colds": [905, 938, 973, 1025, 992], "misses": 383}
+{"run": "final", "table": "s", "query": "minutes", "series": 100, "cores": 4, "build": "before", "cold": 649.9, "warm": 353.4, "rows": 144000, "colds": [684, 561, 650, 574, 657], "misses": 383}
+{"run": "final", "table": "s", "query": "minutes", "series": 100, "cores": 4, "build": "after", "cold": 614.3, "warm": 297.1, "rows": 144000, "colds": [614, 649, 592, 590, 623], "misses": 383}
+{"run": "final", "table": "s", "query": "minutes", "series": 100, "cores": 32, "build": "before", "cold": 435.0, "warm": 161.1, "rows": 144000, "colds": [399, 402, 443, 435, 624], "misses": 383}
+{"run": "final", "table": "s", "query": "minutes", "series": 100, "cores": 32, "build": "after", "cold": 469.1, "warm": 155.4, "rows": 144000, "colds": [459, 469, 669, 462, 523], "misses": 383}
+{"run": "final", "table": "s", "query": "minutes", "series": 1000, "cores": 2, "build": "before", "cold": 1832.1, "warm": 1401.6, "rows": 1440000, "colds": [1800, 1858, 1794, 1832, 1896], "misses": 383}
+{"run": "final", "table": "s", "query": "minutes", "series": 1000, "cores": 2, "build": "after", "cold": 1405.0, "warm": 945.0, "rows": 1440000, "colds": [1417, 1405, 1348, 1316, 1416], "misses": 383}
+{"run": "final", "table": "s", "query": "minutes", "series": 1000, "cores": 4, "build": "before", "cold": 1168.7, "warm": 806.5, "rows": 1440000, "colds": [1079, 1330, 1153, 1169, 1220], "misses": 383}
+{"run": "final", "table": "s", "query": "minutes", "series": 1000, "cores": 4, "build": "after", "cold": 906.2, "warm": 570.0, "rows": 1440000, "colds": [869, 920, 952, 906, 903], "misses": 383}
+{"run": "final", "table": "s", "query": "minutes", "series": 1000, "cores": 32, "build": "before", "cold": 598.5, "warm": 332.3, "rows": 1440000, "colds": [633, 704, 557, 599, 549], "misses": 383}
+{"run": "final", "table": "s", "query": "minutes", "series": 1000, "cores": 32, "build": "after", "cold": 655.5, "warm": 307.8, "rows": 1440000, "colds": [787, 627, 759, 656, 574], "misses": 383}
+{"run": "final", "table": "r", "query": "five", "series": 100, "cores": 2, "build": "before", "cold": 354.8, "warm": 60.4, "rows": 28800, "colds": [375, 248, 355, 328, 389], "misses": 78}
+{"run": "final", "table": "r", "query": "five", "series": 100, "cores": 2, "build": "after", "cold": 225.6, "warm": 33.1, "rows": 28800, "colds": [230, 226, 331, 182, 212], "misses": 78}
+{"run": "final", "table": "r", "query": "five", "series": 100, "cores": 32, "build": "before", "cold": 256.0, "warm": 39.5, "rows": 28800, "colds": [265, 183, 226, 277, 256], "misses": 78}
+{"run": "final", "table": "r", "query": "five", "series": 100, "cores": 32, "build": "after", "cold": 203.9, "warm": 36.5, "rows": 28800, "colds": [203, 199, 208, 216, 204], "misses": 78}
+{"run": "final", "table": "r", "query": "five", "series": 1000, "cores": 2, "build": "before", "cold": 588.3, "warm": 325.1, "rows": 288000, "colds": [588, 638, 578, 534, 619], "misses": 82}
+{"run": "final", "table": "r", "query": "five", "series": 1000, "cores": 2, "build": "after", "cold": 342.1, "warm": 174.6, "rows": 288000, "colds": [344, 347, 323, 320, 342], "misses": 82}
+{"run": "final", "table": "r", "query": "five", "series": 1000, "cores": 32, "build": "before", "cold": 295.0, "warm": 115.1, "rows": 288000, "colds": [309, 295, 295, 291, 295], "misses": 82}
+{"run": "final", "table": "r", "query": "five", "series": 1000, "cores": 32, "build": "after", "cold": 322.0, "warm": 104.0, "rows": 288000, "colds": [352, 273, 350, 322, 279], "misses": 82}
+{"run": "final", "table": "s", "query": "five", "series": 100, "cores": 2, "build": "before", "cold": 1070.3, "warm": 650.2, "rows": 28800, "colds": [1070, 1044, 1097, 1102, 1022], "misses": 383}
+{"run": "final", "table": "s", "query": "five", "series": 100, "cores": 2, "build": "after", "cold": 944.5, "warm": 539.6, "rows": 28800, "colds": [944, 976, 992, 924, 899], "misses": 383}
+{"run": "final", "table": "s", "query": "five", "series": 100, "cores": 32, "build": "before", "cold": 444.3, "warm": 169.0, "rows": 28800, "colds": [425, 444, 470, 564, 412], "misses": 383}
+{"run": "final", "table": "s", "query": "five", "series": 100, "cores": 32, "build": "after", "cold": 540.4, "warm": 167.2, "rows": 28800, "colds": [630, 444, 668, 540, 472], "misses": 383}
+{"run": "final", "table": "s", "query": "five", "series": 1000, "cores": 2, "build": "before", "cold": 1716.2, "warm": 1298.2, "rows": 288000, "colds": [1716, 1771, 1696, 1710, 1817], "misses": 383}
+{"run": "final", "table": "s", "query": "five", "series": 1000, "cores": 2, "build": "after", "cold": 1305.0, "warm": 849.4, "rows": 288000, "colds": [1307, 1319, 1285, 1226, 1305], "misses": 383}
+{"run": "final", "table": "s", "query": "five", "series": 1000, "cores": 32, "build": "before", "cold": 546.6, "warm": 234.5, "rows": 288000, "colds": [547, 750, 571, 500, 471], "misses": 383}
+{"run": "final", "table": "s", "query": "five", "series": 1000, "cores": 32, "build": "after", "cold": 528.9, "warm": 212.8, "rows": 288000, "colds": [584, 562, 472, 529, 475], "misses": 383}
+{"run": "final", "table": "r", "query": "minutes", "series": 100, "cores": 2, "build": "before", "cold": 132.0, "warm": 20.8, "rows": 144000, "colds": [132, 122, 139, 132, 160], "misses": 6, "near": true}
+{"run": "final", "table": "r", "query": "minutes", "series": 100, "cores": 2, "build": "after", "cold": 134.0, "warm": 21.2, "rows": 144000, "colds": [108, 154, 134, 141, 131], "misses": 6, "near": true}
+{"run": "final", "table": "r", "query": "minutes", "series": 1000, "cores": 2, "build": "before", "cold": 273.8, "warm": 147.6, "rows": 1440000, "colds": [274, 268, 287, 294, 261], "misses": 10, "near": true}
+{"run": "final", "table": "r", "query": "minutes", "series": 1000, "cores": 2, "build": "after", "cold": 274.2, "warm": 150.3, "rows": 1440000, "colds": [266, 274, 273, 282, 287], "misses": 10, "near": true}
+{"run": "final", "table": "s", "query": "minutes", "series": 100, "cores": 2, "build": "before", "cold": 783.5, "warm": 395.5, "rows": 144000, "colds": [851, 783, 818, 771, 702], "misses": 383, "near": true}
+{"run": "final", "table": "s", "query": "minutes", "series": 100, "cores": 2, "build": "after", "cold": 827.3, "warm": 398.7, "rows": 144000, "colds": [778, 827, 832, 851, 824], "misses": 383, "near": true}
+{"run": "final", "table": "s", "query": "minutes", "series": 1000, "cores": 2, "build": "before", "cold": 1478.2, "warm": 1073.2, "rows": 1440000, "colds": [1521, 1488, 1462, 1478, 1474], "misses": 383, "near": true}
+{"run": "final", "table": "s", "query": "minutes", "series": 1000, "cores": 2, "build": "after", "cold": 1514.6, "warm": 1091.1, "rows": 1440000, "colds": [1527, 1551, 1515, 1418, 1514], "misses": 383, "near": true}
+{"run": "repeated", "table": "r", "query": "minutes", "series": 100, "cores": 32, "build": "before", "cold": 176.6, "warm": 26.4, "rows": 144000, "colds": [199, 177, 161, 195, 170, 264, 161, 177, 186, 169, 197, 151, 177, 161, 171], "misses": 78}
+{"run": "repeated", "table": "r", "query": "minutes", "series": 100, "cores": 32, "build": "after", "cold": 178.9, "warm": 26.1, "rows": 144000, "colds": [223, 169, 215, 210, 164, 169, 179, 171, 170, 190, 245, 189, 165, 173, 182], "misses": 78}
+{"run": "repeated", "table": "r", "query": "minutes", "series": 1000, "cores": 32, "build": "before", "cold": 332.3, "warm": 141.7, "rows": 1440000, "colds": [332, 304, 342, 394, 320, 354, 284, 323, 357, 327, 325, 344, 295, 384, 333], "misses": 82}
+{"run": "repeated", "table": "r", "query": "minutes", "series": 1000, "cores": 32, "build": "after", "cold": 296.2, "warm": 125.3, "rows": 1440000, "colds": [297, 371, 286, 282, 296, 374, 302, 276, 320, 278, 308, 296, 371, 265, 271], "misses": 82}
+{"run": "repeated", "table": "s", "query": "minutes", "series": 100, "cores": 32, "build": "before", "cold": 485.4, "warm": 162.3, "rows": 144000, "colds": [489, 462, 417, 485, 519, 434, 742, 699, 636, 440, 462, 430, 455, 679, 496], "misses": 383}
+{"run": "repeated", "table": "s", "query": "minutes", "series": 100, "cores": 32, "build": "after", "cold": 452.6, "warm": 156.7, "rows": 144000, "colds": [518, 445, 609, 589, 646, 465, 441, 453, 431, 537, 436, 487, 394, 442, 446], "misses": 383}
+{"run": "repeated", "table": "s", "query": "minutes", "series": 1000, "cores": 32, "build": "before", "cold": 619.2, "warm": 335.5, "rows": 1440000, "colds": [577, 601, 545, 662, 619, 671, 662, 614, 715, 571, 562, 623, 669, 574, 677], "misses": 383}
+{"run": "repeated", "table": "s", "query": "minutes", "series": 1000, "cores": 32, "build": "after", "cold": 675.8, "warm": 308.8, "rows": 1440000, "colds": [766, 681, 676, 548, 684, 613, 810, 641, 566, 571, 569, 796, 765, 714, 564], "misses": 383}
+{"run": "repeated", "table": "r", "query": "minutes", "series": 100, "cores": 2, "build": "off", "set": ["timelake.series_row_lookup=false"], "cold": 305.6, "warm": 65.0, "rows": 144000, "colds": [302, 311, 293, 323, 306], "misses": 78}
+{"run": "repeated", "table": "r", "query": "minutes", "series": 1000, "cores": 2, "build": "off", "set": ["timelake.series_row_lookup=false"], "cold": 620.5, "warm": 352.0, "rows": 1440000, "colds": [607, 649, 631, 621, 620], "misses": 82}
+{"run": "repeated", "table": "s", "query": "minutes", "series": 100, "cores": 2, "build": "off", "set": ["timelake.series_row_lookup=false"], "cold": 1079.3, "warm": 661.3, "rows": 144000, "colds": [1037, 1092, 1079, 1089, 1066], "misses": 383}
+{"run": "repeated", "table": "s", "query": "minutes", "series": 1000, "cores": 2, "build": "off", "set": ["timelake.series_row_lookup=false"], "cold": 1863.2, "warm": 1435.3, "rows": 1440000, "colds": [1835, 1858, 1904, 1863, 1882], "misses": 383}

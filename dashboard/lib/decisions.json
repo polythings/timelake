@@ -726,5 +726,18 @@
     "summary": "Temporary files are our own and are open only while they are written or read, and a query merges 256 of them at once at most. Neither is enough alone: with DataFusion's files all stay open, and without the limit a merge opens as many as it likes, or runs out of memory. Nothing measured got slower beyond noise. One partition took two to four times as long, and two still opened up to 934 files.",
     "specs": [21, 27],
     "issues": [785]
+  },
+  {
+    "number": 81,
+    "slug": "0081-rows-of-series-first",
+    "title": "Queries of many series find the rows of these series first",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2027-01-02",
+    "confidence": "medium",
+    "rawData": "some",
+    "summary": "A scan for some values of the series key finds their rows first, and decodes only these rows of the other columns (setting `series-row-lookup`, on by default). It does so if 1,000,000 rows of a file are left after its pages are pruned, or 50,000 in a file of up to 2 MiB behind the block cache. With 2 to 4 cores, a chart of 100 to 1,000 series from merged files takes about half the time when repeated, and 30 to 46% less the first time. Queries of a few series stay as they were. A rollup in hundreds of small files gains less, and is best merged by maintenance.",
+    "specs": [24, 27],
+    "issues": []
   }
 ]
