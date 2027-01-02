@@ -1,0 +1,358 @@
+== scan 
+Projection: x.readings.id, x.readings.value
+  Filter: x.readings.machine = Int64(7)
+    TableScan: x.readings projection=[id, machine, value], partial_filters=[x.readings.machine = Int64(7)]
+DataSourceExec: file_groups={8 groups: [[LAKE/x/readings/data/FILE.parquet:0..5635222], ..., ...]}, projection=[id, value], file_type=parquet, predicate=machine@1 = 7, pruning_predicate=machine_null_count@2 != row_count@3 AND machine_min@0 <= 7 AND 7 <= machine_max@1, required_guarantees=[machine in (7)]
+
+== group by 3 
+Projection: x.readings.machine, x.readings.day, x.readings.id % Int64(7) AS z, count(Int64(1)) AS count(*), avg(x.readings.value)
+  Aggregate: groupBy=[[x.readings.machine, x.readings.day, x.readings.id % Int64(7)]], aggr=[[count(Int64(1)), avg(x.readings.value)]]
+    Filter: x.readings.machine < Int64(50)
+      TableScan: x.readings projection=[id, machine, day, value], partial_filters=[x.readings.machine < Int64(50)]
+ProjectionExec: expr=[machine@0 as machine, day@1 as day, x.readings.id % Int64(7)@2 as z, count(Int64(1))@3 as count(*), avg(x.readings.value)@4 as avg(x.readings.value)]
+  AggregateExec: mode=FinalPartitioned, gby=[machine@0 as machine, day@1 as day, x.readings.id % Int64(7)@2 as x.readings.id % Int64(7)], aggr=[count(Int64(1)), avg(x.readings.value)]
+    RepartitionExec: partitioning=Hash([machine@0, day@1, x.readings.id % Int64(7)@2], 8), input_partitions=8
+      AggregateExec: mode=Partial, gby=[machine@1 as machine, day@2 as day, id@0 % 7 as x.readings.id % Int64(7)], aggr=[count(Int64(1)), avg(x.readings.value)]
+        DataSourceExec: file_groups={8 groups: [[LAKE/x/readings/data/FILE.parquet:0..5635222], ..., ...]}, projection=[id, machine, day, value], file_type=parquet, predicate=machine@1 < 50, pruning_predicate=machine_null_count@1 != row_count@2 AND machine_min@0 < 50, required_guarantees=[]
+
+== buckets 
+Sort: x.readings.machine ASC NULLS LAST, b ASC NULLS LAST
+  Projection: x.readings.machine, time_bucket(IntervalMonthDayNano("IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 3600000000000 }"),x.readings.time) AS b, avg(x.readings.value)
+    Aggregate: groupBy=[[x.readings.machine, date_bin(IntervalMonthDayNano("IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 3600000000000 }"), CAST(x.readings.time AS Timestamp(ns, "+00:00"))) AS time_bucket(IntervalMonthDayNano("IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 3600000000000 }"),x.readings.time)]], aggr=[[avg(x.readings.value)]]
+      Filter: x.readings.machine < Int64(50)
+        TableScan: x.readings projection=[machine, value, time], partial_filters=[x.readings.machine < Int64(50)]
+SortPreservingMergeExec: [machine@0 ASC NULLS LAST, b@1 ASC NULLS LAST]
+  ProjectionExec: expr=[machine@0 as machine, time_bucket(IntervalMonthDayNano("IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 3600000000000 }"),x.readings.time)@1 as b, avg(x.readings.value)@2 as avg(x.readings.value)]
+    SortExec: expr=[machine@0 ASC NULLS LAST, time_bucket(IntervalMonthDayNano("IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 3600000000000 }"),x.readings.time)@1 ASC NULLS LAST], preserve_partitioning=[true]
+      AggregateExec: mode=FinalPartitioned, gby=[machine@0 as machine, time_bucket(IntervalMonthDayNano("IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 3600000000000 }"),x.readings.time)@1 as time_bucket(IntervalMonthDayNano("IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 3600000000000 }"),x.readings.time)], aggr=[avg(x.readings.value)]
+        RepartitionExec: partitioning=Hash([machine@0, time_bucket(IntervalMonthDayNano("IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 3600000000000 }"),x.readings.time)@1], 8), input_partitions=8
+          AggregateExec: mode=Partial, gby=[machine@0 as machine, date_bin(IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 3600000000000 }, CAST(time@2 AS Timestamp(ns, "+00:00"))) as time_bucket(IntervalMonthDayNano("IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 3600000000000 }"),x.readings.time)], aggr=[avg(x.readings.value)]
+            DataSourceExec: file_groups={8 groups: [[LAKE/x/readings/data/FILE.parquet:0..5635222], ..., ...]}, projection=[machine, value, time], file_type=parquet, predicate=machine@1 < 50, pruning_predicate=machine_null_count@1 != row_count@2 AND machine_min@0 < 50, required_guarantees=[]
+
+== newest 
+Projection: first_value(x.readings.machine) ORDER BY [x.readings.machine ASC NULLS LAST, x.readings.time DESC NULLS FIRST] AS machine, first_value(x.readings.time) ORDER BY [x.readings.machine ASC NULLS LAST, x.readings.time DESC NULLS FIRST] AS time, first_value(x.readings.value) ORDER BY [x.readings.machine ASC NULLS LAST, x.readings.time DESC NULLS FIRST] AS value
+  Sort: x.readings.machine ASC NULLS LAST
+    Aggregate: groupBy=[[x.readings.machine]], aggr=[[first_value(x.readings.machine) ORDER BY [x.readings.machine ASC NULLS LAST, x.readings.time DESC NULLS FIRST], first_value(x.readings.time) ORDER BY [x.readings.machine ASC NULLS LAST, x.readings.time DESC NULLS FIRST], first_value(x.readings.value) ORDER BY [x.readings.machine ASC NULLS LAST, x.readings.time DESC NULLS FIRST]]]
+      TableScan: x.readings projection=[machine, value, time]
+ProjectionExec: expr=[first_value(x.readings.machine) ORDER BY [x.readings.machine ASC NULLS LAST, x.readings.time DESC NULLS FIRST]@1 as machine, first_value(x.readings.time) ORDER BY [x.readings.machine ASC NULLS LAST, x.readings.time DESC NULLS FIRST]@2 as time, first_value(x.readings.value) ORDER BY [x.readings.machine ASC NULLS LAST, x.readings.time DESC NULLS FIRST]@3 as value]
+  SortPreservingMergeExec: [machine@0 ASC NULLS LAST]
+    SortExec: expr=[machine@0 ASC NULLS LAST], preserve_partitioning=[true]
+      AggregateExec: mode=FinalPartitioned, gby=[machine@0 as machine], aggr=[first_value(x.readings.machine) ORDER BY [x.readings.machine ASC NULLS LAST, x.readings.time DESC NULLS FIRST], first_value(x.readings.time) ORDER BY [x.readings.machine ASC NULLS LAST, x.readings.time DESC NULLS FIRST], first_value(x.readings.value) ORDER BY [x.readings.machine ASC NULLS LAST, x.readings.time DESC NULLS FIRST]]
+        RepartitionExec: partitioning=Hash([machine@0], 8), input_partitions=8
+          AggregateExec: mode=Partial, gby=[machine@0 as machine], aggr=[first_value(x.readings.machine) ORDER BY [x.readings.machine ASC NULLS LAST, x.readings.time DESC NULLS FIRST], first_value(x.readings.time) ORDER BY [x.readings.machine ASC NULLS LAST, x.readings.time DESC NULLS FIRST], first_value(x.readings.value) ORDER BY [x.readings.machine ASC NULLS LAST, x.readings.time DESC NULLS FIRST]]
+            DataSourceExec: file_groups={8 groups: [[LAKE/x/readings/data/FILE.parquet:0..5635222], ..., ...]}, projection=[machine, value, time], file_type=parquet
+
+== union of 4 
+Union
+  Projection: x.readings.id, x.readings.value
+    Filter: x.readings.machine = Int64(0)
+      TableScan: x.readings projection=[id, machine, value], partial_filters=[x.readings.machine = Int64(0)]
+  Projection: x.readings.id, x.readings.value
+    Filter: x.readings.machine = Int64(1)
+      TableScan: x.readings projection=[id, machine, value], partial_filters=[x.readings.machine = Int64(1)]
+  Projection: x.readings.id, x.readings.value
+    Filter: x.readings.machine = Int64(2)
+      TableScan: x.readings projection=[id, machine, value], partial_filters=[x.readings.machine = Int64(2)]
+  Projection: x.readings.id, x.readings.value
+    Filter: x.readings.machine = Int64(3)
+      TableScan: x.readings projection=[id, machine, value], partial_filters=[x.readings.machine = Int64(3)]
+UnionExec
+  DataSourceExec: file_groups={8 groups: [[LAKE/x/readings/data/FILE.parquet:0..5635222], ..., ...]}, projection=[id, value], file_type=parquet, predicate=machine@1 = 0, pruning_predicate=machine_null_count@2 != row_count@3 AND machine_min@0 <= 0 AND 0 <= machine_max@1, required_guarantees=[machine in (0)]
+  DataSourceExec: file_groups={8 groups: [[LAKE/x/readings/data/FILE.parquet:0..5635222], ..., ...]}, projection=[id, value], file_type=parquet, predicate=machine@1 = 1, pruning_predicate=machine_null_count@2 != row_count@3 AND machine_min@0 <= 1 AND 1 <= machine_max@1, required_guarantees=[machine in (1)]
+  DataSourceExec: file_groups={8 groups: [[LAKE/x/readings/data/FILE.parquet:0..5635222], ..., ...]}, projection=[id, value], file_type=parquet, predicate=machine@1 = 2, pruning_predicate=machine_null_count@2 != row_count@3 AND machine_min@0 <= 2 AND 2 <= machine_max@1, required_guarantees=[machine in (2)]
+  DataSourceExec: file_groups={8 groups: [[LAKE/x/readings/data/FILE.parquet:0..5635222], ..., ...]}, projection=[id, value], file_type=parquet, predicate=machine@1 = 3, pruning_predicate=machine_null_count@2 != row_count@3 AND machine_min@0 <= 3 AND 3 <= machine_max@1, required_guarantees=[machine in (3)]
+
+== 12 tables 
+Projection: count(Int64(1)) AS count(*)
+  Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
+    Projection:
+      Inner Join: t10.id = t11.id
+        Projection: t10.id
+          Inner Join: t9.id = t10.id
+            Projection: t9.id
+              Inner Join: t8.id = t9.id
+                Projection: t8.id
+                  Inner Join: t7.id = t8.id
+                    Projection: t7.id
+                      Inner Join: t6.id = t7.id
+                        Projection: t6.id
+                          Inner Join: t5.id = t6.id
+                            Projection: t5.id
+                              Inner Join: t4.id = t5.id
+                                Projection: t4.id
+                                  Inner Join: t3.id = t4.id
+                                    Projection: t3.id
+                                      Inner Join: t2.id = t3.id
+                                        Projection: t2.id
+                                          Inner Join: t1.id = t2.id
+                                            Projection: t1.id
+                                              Inner Join: t0.id = t1.id
+                                                SubqueryAlias: t0
+                                                  TableScan: x.sites projection=[id]
+                                                SubqueryAlias: t1
+                                                  TableScan: x.sites projection=[id]
+                                            SubqueryAlias: t2
+                                              TableScan: x.sites projection=[id]
+                                        SubqueryAlias: t3
+                                          TableScan: x.sites projection=[id]
+                                    SubqueryAlias: t4
+                                      TableScan: x.sites projection=[id]
+                                SubqueryAlias: t5
+                                  TableScan: x.sites projection=[id]
+                            SubqueryAlias: t6
+                              TableScan: x.sites projection=[id]
+                        SubqueryAlias: t7
+                          TableScan: x.sites projection=[id]
+                    SubqueryAlias: t8
+                      TableScan: x.sites projection=[id]
+                SubqueryAlias: t9
+                  TableScan: x.sites projection=[id]
+            SubqueryAlias: t10
+              TableScan: x.sites projection=[id]
+        SubqueryAlias: t11
+          TableScan: x.sites projection=[id]
+ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+  AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+    CoalescePartitionsExec
+      AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+        RepartitionExec: partitioning=RoundRobinBatch(8), input_partitions=1
+          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(id@0, id@0)], projection=[]
+            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(id@0, id@0)], projection=[id@1]
+              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(id@0, id@0)], projection=[id@1]
+                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(id@0, id@0)], projection=[id@1]
+                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(id@0, id@0)], projection=[id@1]
+                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(id@0, id@0)], projection=[id@1]
+                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(id@0, id@0)], projection=[id@1]
+                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(id@0, id@0)], projection=[id@1]
+                          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(id@0, id@0)], projection=[id@1]
+                            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(id@0, id@0)], projection=[id@1]
+                              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(id@0, id@0)], projection=[id@1]
+                                DataSourceExec: file_groups={1 group: [[LAKE/x/sites/data/FILE.parquet]]}, projection=[id], file_type=parquet
+                                DataSourceExec: file_groups={1 group: [[LAKE/x/sites/data/FILE.parquet]]}, projection=[id], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                              DataSourceExec: file_groups={1 group: [[LAKE/x/sites/data/FILE.parquet]]}, projection=[id], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                            DataSourceExec: file_groups={1 group: [[LAKE/x/sites/data/FILE.parquet]]}, projection=[id], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                          DataSourceExec: file_groups={1 group: [[LAKE/x/sites/data/FILE.parquet]]}, projection=[id], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                        DataSourceExec: file_groups={1 group: [[LAKE/x/sites/data/FILE.parquet]]}, projection=[id], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                      DataSourceExec: file_groups={1 group: [[LAKE/x/sites/data/FILE.parquet]]}, projection=[id], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                    DataSourceExec: file_groups={1 group: [[LAKE/x/sites/data/FILE.parquet]]}, projection=[id], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                  DataSourceExec: file_groups={1 group: [[LAKE/x/sites/data/FILE.parquet]]}, projection=[id], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                DataSourceExec: file_groups={1 group: [[LAKE/x/sites/data/FILE.parquet]]}, projection=[id], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+              DataSourceExec: file_groups={1 group: [[LAKE/x/sites/data/FILE.parquet]]}, projection=[id], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+            DataSourceExec: file_groups={1 group: [[LAKE/x/sites/data/FILE.parquet]]}, projection=[id], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
+== lookup, one site 
+Aggregate: groupBy=[[s.area]], aggr=[[avg(r.value)]]
+  Projection: r.value, s.area
+    Inner Join: m.site = s.id
+      Projection: r.value, m.site
+        Inner Join: r.machine = m.id
+          SubqueryAlias: r
+            TableScan: x.readings projection=[machine, value]
+          SubqueryAlias: m
+            Filter: x.machines.site = Int64(7)
+              TableScan: x.machines projection=[id, site], partial_filters=[x.machines.site = Int64(7)]
+      SubqueryAlias: s
+        Filter: x.sites.id = Int64(7)
+          TableScan: x.sites projection=[id, area], partial_filters=[x.sites.id = Int64(7)]
+AggregateExec: mode=FinalPartitioned, gby=[area@0 as area], aggr=[avg(r.value)]
+  RepartitionExec: partitioning=Hash([area@0], 8), input_partitions=8
+    AggregateExec: mode=Partial, gby=[area@1 as area], aggr=[avg(r.value)]
+      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(id@0, site@1)], projection=[value@2, area@1]
+        DataSourceExec: file_groups={1 group: [[LAKE/x/sites/data/FILE.parquet]]}, projection=[id, area], file_type=parquet, predicate=id@0 = 7, pruning_predicate=id_null_count@2 != row_count@3 AND id_min@0 <= 7 AND 7 <= id_max@1, required_guarantees=[id in (7)]
+        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(id@0, machine@0)], projection=[value@3, site@1]
+          DataSourceExec: file_groups={1 group: [[LAKE/x/machines/data/FILE.parquet]]}, projection=[id, site], file_type=parquet, predicate=site@1 = 7 AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible, pruning_predicate=site_null_count@2 != row_count@3 AND site_min@0 <= 7 AND 7 <= site_max@1, required_guarantees=[site in (7)]
+          DataSourceExec: file_groups={8 groups: [[LAKE/x/readings/data/FILE.parquet:0..5635222], ..., ...]}, projection=[machine, value], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
+== lookup, names 
+Sort: m.id ASC NULLS LAST
+  Aggregate: groupBy=[[m.id, m.site, s.area]], aggr=[[avg(r.value)]]
+    Projection: r.value, m.id, m.site, s.area
+      Inner Join: m.site = s.id
+        Projection: r.value, m.id, m.site
+          Inner Join: r.machine = m.id
+            SubqueryAlias: r
+              TableScan: x.readings projection=[machine, value]
+            SubqueryAlias: m
+              TableScan: x.machines projection=[id, site]
+        SubqueryAlias: s
+          TableScan: x.sites projection=[id, area]
+SortPreservingMergeExec: [id@0 ASC NULLS LAST]
+  SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[true]
+    AggregateExec: mode=FinalPartitioned, gby=[id@0 as id, site@1 as site, area@2 as area], aggr=[avg(r.value)]
+      RepartitionExec: partitioning=Hash([id@0, site@1, area@2], 8), input_partitions=8
+        AggregateExec: mode=Partial, gby=[id@1 as id, site@2 as site, area@3 as area], aggr=[avg(r.value)]
+          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(id@0, site@2)], projection=[value@2, id@3, site@4, area@1]
+            DataSourceExec: file_groups={1 group: [[LAKE/x/sites/data/FILE.parquet]]}, projection=[id, area], file_type=parquet
+            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(id@0, machine@0)], projection=[value@3, id@0, site@1]
+              DataSourceExec: file_groups={1 group: [[LAKE/x/machines/data/FILE.parquet]]}, projection=[id, site], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+              DataSourceExec: file_groups={8 groups: [[LAKE/x/readings/data/FILE.parquet:0..5635222], ..., ...]}, projection=[machine, value], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
+== left join 
+Sort: m.id ASC NULLS LAST
+  Aggregate: groupBy=[[m.id, m.site]], aggr=[[avg(r.value)]]
+    Projection: m.id, m.site, r.value
+      Left Join: m.id = r.machine
+        SubqueryAlias: m
+          TableScan: x.machines projection=[id, site]
+        SubqueryAlias: r
+          TableScan: x.readings projection=[machine, value]
+SortPreservingMergeExec: [id@0 ASC NULLS LAST]
+  SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[true]
+    AggregateExec: mode=FinalPartitioned, gby=[id@0 as id, site@1 as site], aggr=[avg(r.value)]
+      RepartitionExec: partitioning=Hash([id@0, site@1], 8), input_partitions=8
+        AggregateExec: mode=Partial, gby=[id@0 as id, site@1 as site], aggr=[avg(r.value)]
+          HashJoinExec: mode=CollectLeft, join_type=Left, on=[(id@0, machine@0)], projection=[id@0, site@1, value@3]
+            DataSourceExec: file_groups={1 group: [[LAKE/x/machines/data/FILE.parquet]]}, projection=[id, site], file_type=parquet
+            DataSourceExec: file_groups={8 groups: [[LAKE/x/readings/data/FILE.parquet:0..5635222], ..., ...]}, projection=[machine, value], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
+== grouped, joined 
+Projection: m.id, m.site, g.a
+  Inner Join: g.id = m.id
+    SubqueryAlias: g
+      Projection: x.readings.machine AS id, avg(x.readings.value) AS a
+        Aggregate: groupBy=[[x.readings.machine]], aggr=[[avg(x.readings.value)]]
+          TableScan: x.readings projection=[machine, value]
+    SubqueryAlias: m
+      Filter: x.machines.site = Int64(7)
+        TableScan: x.machines projection=[id, site], partial_filters=[x.machines.site = Int64(7)]
+HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(id@0, id@0)], projection=[id@0, site@1, a@3]
+  DataSourceExec: file_groups={1 group: [[LAKE/x/machines/data/FILE.parquet]]}, projection=[id, site], file_type=parquet, predicate=site@1 = 7, pruning_predicate=site_null_count@2 != row_count@3 AND site_min@0 <= 7 AND 7 <= site_max@1, required_guarantees=[site in (7)]
+  ProjectionExec: expr=[machine@0 as id, avg(x.readings.value)@1 as a]
+    AggregateExec: mode=FinalPartitioned, gby=[machine@0 as machine], aggr=[avg(x.readings.value)]
+      RepartitionExec: partitioning=Hash([machine@0], 8), input_partitions=8
+        AggregateExec: mode=Partial, gby=[machine@0 as machine], aggr=[avg(x.readings.value)]
+          DataSourceExec: file_groups={8 groups: [[LAKE/x/readings/data/FILE.parquet:0..5635222], ..., ...]}, projection=[machine, value], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
+== grouped, grouped 
+Sort: m.site ASC NULLS LAST
+  Aggregate: groupBy=[[m.site]], aggr=[[avg(g.a)]]
+    Projection: g.a, m.site
+      Inner Join: g.id = m.id
+        SubqueryAlias: g
+          Projection: x.readings.machine AS id, avg(x.readings.value) AS a
+            Aggregate: groupBy=[[x.readings.machine]], aggr=[[avg(x.readings.value)]]
+              TableScan: x.readings projection=[machine, value]
+        SubqueryAlias: m
+          TableScan: x.machines projection=[id, site]
+SortPreservingMergeExec: [site@0 ASC NULLS LAST]
+  SortExec: expr=[site@0 ASC NULLS LAST], preserve_partitioning=[true]
+    AggregateExec: mode=FinalPartitioned, gby=[site@0 as site], aggr=[avg(g.a)]
+      RepartitionExec: partitioning=Hash([site@0], 8), input_partitions=8
+        AggregateExec: mode=Partial, gby=[site@1 as site], aggr=[avg(g.a)]
+          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(id@0, id@0)], projection=[a@3, site@1]
+            DataSourceExec: file_groups={1 group: [[LAKE/x/machines/data/FILE.parquet]]}, projection=[id, site], file_type=parquet
+            ProjectionExec: expr=[machine@0 as id, avg(x.readings.value)@1 as a]
+              AggregateExec: mode=FinalPartitioned, gby=[machine@0 as machine], aggr=[avg(x.readings.value)]
+                RepartitionExec: partitioning=Hash([machine@0], 8), input_partitions=8
+                  AggregateExec: mode=Partial, gby=[machine@0 as machine], aggr=[avg(x.readings.value)]
+                    DataSourceExec: file_groups={8 groups: [[LAKE/x/readings/data/FILE.parquet:0..5635222], ..., ...]}, projection=[machine, value], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
+== grouped twice 
+Projection: g.id, g.a, r.day, count(Int64(1)) AS count(*)
+  Aggregate: groupBy=[[g.id, g.a, r.day]], aggr=[[count(Int64(1))]]
+    Projection: g.id, g.a, r.day
+      Inner Join: g.id = r.machine
+        SubqueryAlias: g
+          Projection: x.readings.machine AS id, avg(x.readings.value) AS a
+            Aggregate: groupBy=[[x.readings.machine]], aggr=[[avg(x.readings.value)]]
+              TableScan: x.readings projection=[machine, value]
+        SubqueryAlias: r
+          TableScan: x.readings projection=[machine, day]
+ProjectionExec: expr=[id@0 as id, a@1 as a, day@2 as day, count(Int64(1))@3 as count(*)]
+  AggregateExec: mode=SinglePartitioned, gby=[id@0 as id, a@1 as a, day@2 as day], aggr=[count(Int64(1))]
+    HashJoinExec: mode=Partitioned, join_type=Inner, on=[(id@0, machine@0)], projection=[id@0, a@1, day@3]
+      ProjectionExec: expr=[machine@0 as id, avg(x.readings.value)@1 as a]
+        AggregateExec: mode=FinalPartitioned, gby=[machine@0 as machine], aggr=[avg(x.readings.value)]
+          RepartitionExec: partitioning=Hash([machine@0], 8), input_partitions=8
+            AggregateExec: mode=Partial, gby=[machine@0 as machine], aggr=[avg(x.readings.value)]
+              DataSourceExec: file_groups={8 groups: [[LAKE/x/readings/data/FILE.parquet:0..5635222], ..., ...]}, projection=[machine, value], file_type=parquet
+      RepartitionExec: partitioning=Hash([machine@0], 8), input_partitions=8
+        DataSourceExec: file_groups={8 groups: [[LAKE/x/readings/data/FILE.parquet:0..5635222], ..., ...]}, projection=[machine, day], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
+== distinct of it 
+Aggregate: groupBy=[[d.id]], aggr=[[]]
+  SubqueryAlias: d
+    Projection: g.id
+      Aggregate: groupBy=[[g.id, r.day]], aggr=[[]]
+        Projection: g.id, r.day
+          Inner Join: g.id = r.machine
+            SubqueryAlias: g
+              Projection: x.readings.machine AS id
+                Aggregate: groupBy=[[x.readings.machine]], aggr=[[]]
+                  TableScan: x.readings projection=[machine]
+            SubqueryAlias: r
+              TableScan: x.readings projection=[machine, day]
+AggregateExec: mode=SinglePartitioned, gby=[id@0 as id], aggr=[]
+  ProjectionExec: expr=[id@0 as id]
+    AggregateExec: mode=SinglePartitioned, gby=[id@0 as id, day@1 as day], aggr=[]
+      HashJoinExec: mode=Partitioned, join_type=Inner, on=[(id@0, machine@0)], projection=[id@0, day@2]
+        ProjectionExec: expr=[machine@0 as id]
+          AggregateExec: mode=FinalPartitioned, gby=[machine@0 as machine], aggr=[]
+            RepartitionExec: partitioning=Hash([machine@0], 8), input_partitions=8
+              AggregateExec: mode=Partial, gby=[machine@0 as machine], aggr=[]
+                DataSourceExec: file_groups={8 groups: [[LAKE/x/readings/data/FILE.parquet:0..5635222], ..., ...]}, projection=[machine], file_type=parquet
+        RepartitionExec: partitioning=Hash([machine@0], 8), input_partitions=8
+          DataSourceExec: file_groups={8 groups: [[LAKE/x/readings/data/FILE.parquet:0..5635222], ..., ...]}, projection=[machine, day], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
+== running sum 
+Projection: g.id, sum(g.a) ORDER BY [g.id ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+  WindowAggr: windowExpr=[[sum(g.a) ORDER BY [g.id ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
+    SubqueryAlias: g
+      Projection: x.readings.machine AS id, avg(x.readings.value) AS a
+        Aggregate: groupBy=[[x.readings.machine]], aggr=[[avg(x.readings.value)]]
+          TableScan: x.readings projection=[machine, value]
+ProjectionExec: expr=[id@0 as id, sum(g.a) ORDER BY [g.id ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@2 as sum(g.a) ORDER BY [g.id ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
+  BoundedWindowAggExec: wdw=[sum(g.a) ORDER BY [g.id ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "sum(g.a) ORDER BY [g.id ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": nullable Float64 }, frame: ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+    SortPreservingMergeExec: [id@0 ASC NULLS LAST]
+      ProjectionExec: expr=[machine@0 as id, avg(x.readings.value)@1 as a]
+        SortExec: expr=[machine@0 ASC NULLS LAST], preserve_partitioning=[true]
+          AggregateExec: mode=FinalPartitioned, gby=[machine@0 as machine], aggr=[avg(x.readings.value)]
+            RepartitionExec: partitioning=Hash([machine@0], 8), input_partitions=8
+              AggregateExec: mode=Partial, gby=[machine@0 as machine], aggr=[avg(x.readings.value)]
+                DataSourceExec: file_groups={8 groups: [[LAKE/x/readings/data/FILE.parquet:0..5635222], ..., ...]}, projection=[machine, value], file_type=parquet
+
+== constant 
+Sort: b.k ASC NULLS LAST
+  Projection: r.id, b.k
+    Left Join: r.machine = b.id
+      SubqueryAlias: r
+        Projection: x.readings.id, x.readings.machine
+          Filter: x.readings.day = Int64(3)
+            TableScan: x.readings projection=[id, machine, day], partial_filters=[x.readings.day = Int64(3)]
+      SubqueryAlias: b
+        Projection: x.machines.id, Int64(2) AS k
+          Filter: x.machines.site < Int64(50)
+            TableScan: x.machines projection=[id, site], partial_filters=[x.machines.site < Int64(50)]
+CoalescePartitionsExec
+  HashJoinExec: mode=CollectLeft, join_type=Right, on=[(id@0, machine@1)], projection=[id@2, k@1]
+    DataSourceExec: file_groups={1 group: [[LAKE/x/machines/data/FILE.parquet]]}, projection=[id, 2 as k], file_type=parquet, predicate=site@1 < 50, pruning_predicate=site_null_count@1 != row_count@2 AND site_min@0 < 50, required_guarantees=[]
+    DataSourceExec: file_groups={8 groups: [[LAKE/x/readings/data/FILE.parquet:0..5635222], ..., ...]}, projection=[id, machine], file_type=parquet, predicate=day@2 = 3, pruning_predicate=day_null_count@2 != row_count@3 AND day_min@0 <= 3 AND 3 <= day_max@1, required_guarantees=[day in (3)]
+
+== constant, no sort 
+Aggregate: groupBy=[[m.id]], aggr=[[count(r.id)]]
+  Projection: m.id, r.id
+    Left Join: m.id = r.machine
+      SubqueryAlias: m
+        TableScan: x.machines projection=[id]
+      SubqueryAlias: r
+        Projection: x.readings.id, x.readings.machine
+          Filter: x.readings.day = Int64(3)
+            TableScan: x.readings projection=[id, machine, day], partial_filters=[x.readings.day = Int64(3)]
+AggregateExec: mode=FinalPartitioned, gby=[id@0 as id], aggr=[count(r.id)]
+  RepartitionExec: partitioning=Hash([id@0], 8), input_partitions=8
+    AggregateExec: mode=Partial, gby=[id@0 as id], aggr=[count(r.id)]
+      HashJoinExec: mode=CollectLeft, join_type=Left, on=[(id@0, machine@1)], projection=[id@0, id@1]
+        DataSourceExec: file_groups={1 group: [[LAKE/x/machines/data/FILE.parquet]]}, projection=[id], file_type=parquet
+        DataSourceExec: file_groups={8 groups: [[LAKE/x/readings/data/FILE.parquet:0..5635222], ..., ...]}, projection=[id, machine], file_type=parquet, predicate=day@2 = 3 AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible, pruning_predicate=day_null_count@2 != row_count@3 AND day_min@0 <= 3 AND 3 <= day_max@1, required_guarantees=[day in (3)]
+
+== rollup 
+Projection: x.readings.machine, x.readings.day, count(Int64(1)) AS count(*)
+  Aggregate: groupBy=[[ROLLUP (x.readings.machine, x.readings.day)]], aggr=[[count(Int64(1))]]
+    Filter: x.readings.day = Int64(3)
+      TableScan: x.readings projection=[machine, day], partial_filters=[x.readings.day = Int64(3)]
+ProjectionExec: expr=[machine@0 as machine, day@1 as day, count(Int64(1))@3 as count(*)]
+  AggregateExec: mode=FinalPartitioned, gby=[machine@0 as machine, day@1 as day, __grouping_id@2 as __grouping_id], aggr=[count(Int64(1))], ordering_mode=PartiallySorted([1])
+    RepartitionExec: partitioning=Hash([machine@0, day@1, __grouping_id@2], 8), input_partitions=8
+      AggregateExec: mode=Partial, gby=[(NULL as machine, NULL as day), (machine@0 as machine, NULL as day), (machine@0 as machine, day@1 as day)], aggr=[count(Int64(1))]
+        DataSourceExec: file_groups={8 groups: [[LAKE/x/readings/data/FILE.parquet:0..5635222], ..., ...]}, projection=[machine, day], file_type=parquet, predicate=day@2 = 3, pruning_predicate=day_null_count@2 != row_count@3 AND day_min@0 <= 3 AND 3 <= day_max@1, required_guarantees=[day in (3)]
+

@@ -4,14 +4,14 @@ title: Only keys and constants that are true reach the rules that rely on them
 status: accepted
 decided: 2027-01-02
 confidence: high
-raw-data: none
+raw-data: some
 specs: [23]
 issues: [747, 764, 793, 794, 795, 796]
 ---
 
 # 83. Only keys and constants that are true reach the rules that rely on them
 
-**Accepted** · decided 2027-01-02 · confidence: high · raw data: none · specs: [23](../0023-filter-pushdown.md)
+**Accepted** · decided 2027-01-02 · confidence: high · raw data: partly · specs: [23](../0023-filter-pushdown.md)
 
 ## Question
 
@@ -45,17 +45,34 @@ and other columns or take a list apart with `unnest`, and put `DISTINCT`, groupi
 | Main | 19,989 | 1,059 |
 | With the corrected keys | 19,988 | 2 |
 | Queries of record 70 (second set), with the corrected keys | 19,995 | 0 |
-| With constants and grouping sets among the queries, and both corrections | 19,999 | 0 |
+| With constants and grouping sets among the queries, and both corrections (40,000) | 39,994 | 0 |
 | An earlier set of such queries, with the corrected keys only | 19,999 | 5 |
 | The same, with both corrections | 19,999 | 0 |
 | Queries of record 70 (second set), with both corrections | 19,995 | 0 |
 
 The 2 and the 5 sort by a column with one value only, on the side that an outer join fills with NULL (#764). Up to 12 of each
-20,000 never ended, with and without the changes (#796). Times are still to be measured.
+20,000 never ended, with and without the changes (#796).
 
-**Raw results:** None in the repository.
+Times on a c8gd.2xlarge (8 Arm cores), 5 million readings of 1,000 machines on local disk, medians of four rounds, in ms:
 
-**To repeat it:** `test_joins.py` with a higher `GROUPED`. It waits for ever at a query of #796, so set `timelake.query_timeout` for it.
+| | Planning, main | Planning, corrected keys | Query, main | Query, corrected keys |
+|---|---:|---:|---:|---:|
+| One machine's rows | 0.97 | 1.03 | 4.2 | 4.6 |
+| A join of 12 tables | 5.87 | 6.18 | 8.3 | 8.9 |
+| Three tables joined and grouped | 2.45 | 2.73 | 38.5 | 37.7 |
+| A grouping joined and grouped by its key and another column | 2.23 | 2.45 | 49.0 | 49.4 |
+| `DISTINCT` of it (10,000 rows with main, 1,000 are right) | 1.95 | 2.40 | 38.0 | 38.3 |
+
+Of 17 queries, only the last one has another plan. Planning takes 0.06 to 0.44 ms longer.
+
+With both corrections it is 0.03 to 0.45 ms. One more plan changes: 500,000 rows sorted by a constant above an outer join. They take
+25.6 ms instead of 15.4 ms, which is the sort that main leaves out.
+
+**Raw results, except for the random queries:**
+[bench/results/experiments/2027-01-02/true-keys](../../bench/results/experiments/2027-01-02/true-keys/README.md).
+
+**To repeat it:** `random_queries.py.txt` in the same folder. Or `test_joins.py` with a higher `GROUPED`, which waits for ever at a query
+of #796.
 
 Plain DataFusion, without Timelake, on queries over a few constant rows:
 
