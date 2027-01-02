@@ -687,13 +687,13 @@
     "default": {
       "unset": "none"
     },
-    "description": "On a rollup: when a refresh failed that had a limit. As long as it is newer than the rollup's buckets, maintenance with a limit refreshes the table's other rollups first.",
+    "description": "On a rollup: when maintenance last began a long step of its refresh, or failed. If the rollup has no newer buckets, maintenance refreshes the table's other rollups first.",
     "kind": "milliseconds since the epoch",
     "levels": [],
-    "name": "rollup-failed-at",
-    "property": "timelake.rollup-failed-at",
+    "name": "rollup-tried-at",
+    "property": "timelake.rollup-tried-at",
     "since": "unreleased",
-    "sql": "timelake.rollup_failed_at"
+    "sql": "timelake.rollup_tried_at"
   },
   {
     "default": {

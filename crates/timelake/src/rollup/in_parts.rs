@@ -135,6 +135,93 @@ async fn a_rollup_that_fails_takes_no_turns_of_others() {
     check_buckets(&store, "none fails").await;
 }
 
+/// Maintenance is killed each time that it computes days, and writes nothing about that any more. The rollup that comes
+/// after days still gets all rows, and days do once nothing kills it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollup_that_kills_its_run_holds_up_no_other() {
+    for limit in [None, Some(Duration::from_secs(600))] {
+        let store = loaded().await;
+        let options = MaintainOptions { max_refresh_time: limit, compact: false, expire: false, ..Default::default() };
+        let run = |store: Arc<FaultyStore>| {
+            let options = options.clone();
+            tokio::spawn(async move {
+                let storage = Storage::from_store(store, "memory://test").refresh_in(3);
+                let raw = Lake::with_storage(storage, "memory://test/wh").table("iot.r").await?;
+                raw.maintain(options).await
+            })
+        };
+        for age in [30, 31, 32] {
+            table(&store, "r").await.append(&[days(&[age], 5, &[1, 2])], no_maintenance()).await.unwrap();
+            crate::flush().await;
+            let mut held = store.hold(Op::Put, "iot/r_day/data/");
+            let killed = run(Arc::clone(&store));
+            held.arrived().await;
+            killed.abort();
+            assert!(killed.await.unwrap_err().is_cancelled());
+            std::mem::drop(held);
+            crate::flush().await;
+            check_answers(&store, "killed").await;
+        }
+        let newest = table(&store, "r").await.current_snapshot().unwrap().sequence_number();
+        for name in ["r_hour", "r_week"] {
+            assert_eq!(reflected(&table(&store, name).await), newest, "{name}, {limit:?}");
+        }
+        assert!(reflected(&table(&store, "r_day").await) < newest);
+        run(Arc::clone(&store)).await.unwrap().unwrap();
+        crate::flush().await;
+        check_buckets(&store, "not killed").await;
+    }
+}
+
+/// Two rollups kill each run that computes them. Neither keeps the other from being tried.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_rollups_that_kill_their_runs_take_turns() {
+    let store = loaded().await;
+    let mut tried = vec![];
+    for age in [30, 31, 32, 33] {
+        table(&store, "r").await.append(&[days(&[age], 5, &[1, 2])], no_maintenance()).await.unwrap();
+        crate::flush().await;
+        let mut day = store.hold(Op::Put, "iot/r_day/data/");
+        let mut week = store.hold(Op::Put, "iot/r_week/data/");
+        let run = {
+            let store = Arc::clone(&store);
+            tokio::spawn(async move { maintain_with(&store, MaintainOptions::default()).await.map(|_| ()) })
+        };
+        tried.push(tokio::select! { _ = day.arrived() => "day", _ = week.arrived() => "week" });
+        run.abort();
+        assert!(run.await.unwrap_err().is_cancelled());
+        std::mem::drop((day, week));
+        crate::flush().await;
+    }
+    assert_eq!(tried, ["day", "week", "day", "week"]);
+}
+
+/// One process fails to refresh days while another one is about to commit them. What the first one writes about that
+/// doesn't stop the other, and means nothing once that has committed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_beside_another_refresh_changes_nothing() {
+    let store = loaded().await;
+    let mut commit = store.hold(Op::Put, "iot/r_day/metadata/*.avro");
+    let name = "iot.r_day".parse().unwrap();
+    let other = {
+        let lake = reopen(&store);
+        tokio::spawn(async move { refresh(&lake, &name, None, RollupRefresh::Always, None, Limits::default()).await })
+    };
+    commit.arrived().await;
+    store.fail(Op::Put, "iot/r_day/data/");
+    assert!(maintain_with(&store, MaintainOptions::default()).await.is_err());
+    store.heal();
+    let tried = |rollup: &Table| rollup.metadata().properties()[property::ROLLUP_TRIED_AT].parse::<i64>().unwrap();
+    assert!(tried(&table(&store, "r_day").await) > 0);
+    commit.release();
+    other.await.unwrap().unwrap();
+    crate::flush().await;
+    let rollup = table(&store, "r_day").await;
+    assert!(rollup.current_snapshot().unwrap().timestamp_ms() >= tried(&rollup));
+    refresh_only(&store).await;
+    check_buckets(&store, "two at once").await;
+}
+
 /// No bucket is computed twice, except for those that got rows meanwhile.
 #[tokio::test(flavor = "multi_thread")]
 async fn parts_have_as_many_rows_as_the_whole() {

@@ -24,3 +24,10 @@ All seven rollups of both builds have the same number of buckets, readings, sum,
 python rollups.py.txt FOLDER AFTER load rollups maintain late:20 refresh:1m refresh:5m refresh:15m refresh:1h refresh:6h refresh:12h late:20
 LAKE=COPY python rollups.py.txt FOLDER BUILD maintain:600s check    # for each build, with a copy of FOLDER/lake
 ```
+
+**Memory that the limit doesn't cover:** `memory.txt` is from one run of the day rollup alone, computed from the rows, with
+a diagnostic build that prints every half second what the queries have reserved of the limit, and what the C library's heap has in use
+and has kept. While files are read, about 2.8 GB more are in use than reserved. After that, it is 0.2 to 0.5 GB.
+
+**An older version:** `older.py.txt` takes the path of this version's `timelake` and an empty folder. This version fails to refresh a rollup and writes
+that down. Then `timelake==0.7.0` appends and refreshes, and the rollups have the sums of the table.

@@ -109,6 +109,10 @@ const FIRST_ROWS: u64 = 5_000_000;
 const LONGER_STEP: u64 = 4;
 /// After a query needed too much memory, the next ones are shorter. After this many that fitted, they get longer again.
 const LONGER_AFTER: u32 = 8;
+/// A run over several rollups writes down that it begins a step with at least one part of this many of a usual step's rows,
+/// in case the step kills it. Without that limit, one with this many rows.
+const PARTS_OF_LONG_STEP: u64 = 50;
+const LONG_STEP: u64 = 1_000_000;
 /// The buckets of one query of a refresh take one part of this many of the memory limit at most, about: it keeps them more
 /// than once, and what it reads.
 const PARTS_OF_MEMORY: u64 = 4;
@@ -837,7 +841,8 @@ struct RefreshOf<'a> {
     lake: &'a Lake,
     name: &'a TableName,
     mode: RollupRefresh,
-    /// For what changed in the raw table, if other rollups of it are refreshed as well.
+    /// For what changed in the raw table, if other rollups of it are refreshed as well. Then it writes down that it begins a
+    /// long step, so that these come first if it is killed.
     search: Option<&'a Search>,
     limits: Limits,
     /// How many rows are sorted and written at once, about.
@@ -962,6 +967,7 @@ impl RefreshOf<'_> {
         let session = crate::query::refresh_session(&raw, name, memory).await?;
         let share = share.filter(|_| in_steps);
         let most = lake.storage().refresh_rows().filter(|_| in_steps);
+        let long = lake.storage().refresh_rows().map_or(LONG_STEP, |rows| rows / PARTS_OF_LONG_STEP);
         let (goal, newest) = (todo.goal.sequence, todo.newest);
         let mut steps = Steps::of(todo);
         let has_limit = share.is_some() || limits.until.is_some();
@@ -992,7 +998,10 @@ impl RefreshOf<'_> {
             let mut record = step.buckets.reflects.record();
             record.insert(summary::ROLLUP_FIELD_IDS.into(), ids.clone());
             let in_parts = step.buckets.progress != Progress::default();
-            let marked = with_source(&rollup, &raw, (sequence, in_parts), (creation, step.buckets.reflects)).await?;
+            let is_long = step.values / costs.columns().max(1) >= long;
+            let tried = (self.search.is_some() && n == 0 && !has_steps && is_long).then(tried_now);
+            let marked = with_source(&rollup, &raw, (sequence, in_parts), (creation, step.buckets.reflects), tried);
+            let marked = marked.await?;
             if !Reflects::same_progress(&rollup, &marked) {
                 return Ok(End::Lost { steps: n });
             }
@@ -1132,12 +1141,13 @@ impl Pace {
 /// If it will have rows of a later version than the one it reflects (`later`), it has to say so for good: a program that commits without
 /// the note about them loses that. If it goes on with the first computation in place of the statement that began it, it
 /// says that, too: others needn't wait for that one any more. So it does if the rollup will reflect nothing (`next`) after a
-/// rollback, or a statement that ended long ago would seem to be at it.
+/// rollback, or a statement that ended long ago would seem to be at it. `tried` is what [`tried_now`] gives.
 async fn with_source(
     rollup: &Table,
     raw: &Table,
     (sequence, later): (i64, bool),
     (creation, next): (Creation<'_>, Reflects),
+    tried: Option<(String, String)>,
 ) -> Result<Table> {
     let ended = |rollup: &Table| {
         let other = create::run_of(rollup).filter(|run| !matches!(creation, Creation::Own(own) if own == *run));
@@ -1150,12 +1160,17 @@ async fn with_source(
         let says = rollup.metadata().properties().contains_key(property::ROLLUP_IN_PARTS);
         let in_parts = (later && !says).then(|| (property::ROLLUP_IN_PARTS.to_string(), "true".to_string()));
         let of_table = source_uuid(rollup).is_none().then(|| of_table(raw));
-        lowered.into_iter().chain(of_table).chain(in_parts).collect::<Vec<_>>()
+        lowered.into_iter().chain(of_table).chain(in_parts).chain(tried.clone()).collect::<Vec<_>>()
     };
     if changes(rollup).is_empty() && ended(rollup).is_empty() {
         return Ok(rollup.clone());
     }
     update_properties(rollup, |rollup| Ok((changes(rollup), ended(rollup)))).await
+}
+
+/// The property of a rollup that says that a refresh of it begins now, or failed. Any buckets that come later make it void.
+fn tried_now() -> (String, String) {
+    (property::ROLLUP_TRIED_AT.into(), chrono::Utc::now().timestamp_millis().to_string())
 }
 
 /// The property of a rollup that has rows of `raw`, which can be dropped and created again under its name.

@@ -58,8 +58,15 @@ half of the limit. Then that one has its turn with all that is left, and a step 
 just got, and no rollup waits forever. A rollup whose refresh failed comes after all others until it has newer buckets, so it
 doesn't take their time.
 
-- **The failure is written into the rollup** (`timelake.rollup-failed-at`), since the next run can be another process. That is one
+- **The failure is written into the rollup** (`timelake.rollup-tried-at`), since the next run can be another process. That is one
   commit to its properties. A failure only because another process came first isn't written.
+- **So is the beginning of a long step,** since a process that is killed, for its memory or its time, can't write anything after
+  that. It is a commit to the properties before the first step of a rollup, if the step has at least a 50th of the rows of a usual
+  step, which are 1 million. Shorter ones, as after most appends, cost no commit more. Newer buckets make the note void, so nothing has
+  to remove it. The last commit of a narrower rollup can't carry it: that is another table, and there may be none.
+- **Two processes at once:** the note is only a hint for the order. One that sees the note of another that is still at work takes
+  the other rollups first. If one fails while the other succeeds, the newer buckets count.
+- **Older versions of Timelake** ignore the note, and keep it. They refresh in their own order.
 - **All rollups of a run stay at one version of the table.** One whose earlier refresh had been stopped went on from that
   one's goal to the newest version, which the narrower ones didn't have yet, and read the rows. Now it goes on to the version
   that the run began with. After a commit that was lost to another process, too, unless the table was rolled back or the other
@@ -68,13 +75,17 @@ doesn't take their time.
 ## How sure we are
 
 High that wide rollups come from narrower ones: a test with seven rollups counts which files are read while appends
-come before the first commit to each of them, after a failure and after a refresh that was stopped. It fails without either of the two changes. Medium for the numbers,
+come before the first commit to each of them, after a failure (limit of time) and after a refresh that was stopped (limit of values). It fails without either of the two changes. Other tests
+kill a run three times in the middle of the same rollup, with and without a limit, and let two processes refresh one rollup at once. Version 0.7.0 refreshed a table with such a note right. Medium for the numbers,
 which are from one state of one table.
 
 ## What the measurements can't show
 
-- A process that is killed, for example for its memory, writes no failure. Its rollup keeps its turn, which comes after the
-  narrower ones.
+- A process that is killed in a step after the first one of a rollup has left newer buckets, so its rollup doesn't count as failed.
+  The next run goes on after the last step.
+- A rollup that is killed each time is tried again in each run that gets that far, after the others. Nothing gives it up.
+- The limit of memory covers what queries sort, group, and merge. What the readers of many files hold comes on top: about 2.8 GB
+  for the 1,000 files here, and up to 1.9 GB, while files were read, that was freed but not given back to the system.
 - If the narrower rollups can't catch up with half of the limit, the wide one still reads the table's rows for the whole of each
   bucket that lacks any.
 

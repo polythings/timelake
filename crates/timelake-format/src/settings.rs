@@ -902,13 +902,13 @@ pub static SETTINGS: &[Setting] = &[
                       all of its buckets.",
     },
     Setting {
-        name: "rollup-failed-at",
+        name: "rollup-tried-at",
         kind: Kind::EpochMillis,
         default: DefaultValue::Unset("none"),
         levels: &[],
         since: "unreleased",
-        description: "On a rollup: when a refresh failed that had a limit. As long as it is newer than the rollup's \
-                      buckets, maintenance with a limit refreshes the table's other rollups first.",
+        description: "On a rollup: when maintenance last began a long step of its refresh, or failed. If the rollup has no \
+                      newer buckets, maintenance refreshes the table's other rollups first.",
     },
     Setting {
         name: "rollup-source-uuid",
@@ -1054,7 +1054,7 @@ mod tests {
             property::ROLLUP_SKIP_EQUAL_ROWS,
             property::ROLLUP_CREATE_TIMEOUT,
             property::ROLLUP_CREATING,
-            property::ROLLUP_FAILED_AT,
+            property::ROLLUP_TRIED_AT,
             property::VERSION_CHECK_INTERVAL,
             property::COMMIT_TIMEOUT,
             property::DATA_PAGE_ROWS,
