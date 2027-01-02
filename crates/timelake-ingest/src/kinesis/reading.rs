@@ -1093,7 +1093,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_record_behind_deleted_ones_can_get_an_earlier_time_but_none_after_later_records() {
         let (stream, clock) = stream(1, 240 * SECOND);
-        let began = clock.now();
+        let (began, started) = (clock.now(), tokio::time::Instant::now());
         for (value, arrived_at) in [("1", began + 10), ("2", began), ("3", began + 10)] {
             stream.put_at("a", value, arrived_at);
         }
@@ -1102,8 +1102,7 @@ mod tests {
         let (before, taken) = (first.found(), first.take());
         let batch = Pending { id: "b".into(), number: 1, shards: taken.shards.clone(), gaps: vec![] };
         // The first two are deleted together by then, and the third one isn't.
-        let passed = Duration::from_millis(u64::try_from(clock.now() - began).unwrap());
-        tokio::time::sleep(240 * SECOND + Duration::from_millis(5) - passed).await;
+        tokio::time::sleep_until(started + 240 * SECOND + Duration::from_millis(5)).await;
         let again = reading(&stream, &clock, &before).again("s".into(), batch, None).await.unwrap();
         assert_eq!((data(&again), again.gaps.len()), (vec![&b"3"[..]], 1), "{:?}", again.gaps);
         let of_the_third = [&again.records[0], &taken.records[2]].map(|arrived| arrived.inserted);
