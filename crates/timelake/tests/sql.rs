@@ -4,7 +4,11 @@ pub mod common;
 
 use std::collections::HashMap;
 
+use arrow::datatypes::{DataType, Field, Schema};
+use arrow::util::display::array_value_to_string;
 use common::{T0, assert_usable, batch, opts, rows, scalar_i64, schema, session, strings, temp_lake};
+use datafusion::common::ToDFSchema;
+use datafusion::logical_expr::{Expr, Operator};
 use timelake::{AppendOptions, Lake, TableOptions};
 
 /// `SHOW TABLES` and `information_schema` list the lake without blocking the runtime, so they
@@ -75,5 +79,38 @@ async fn a_warehouse_can_be_in_any_folder() {
         assert!(folder.join("iot/readings/metadata/v1.metadata.json").exists(), "{name}");
         let folders: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
         assert_eq!(folders, [name]);
+    }
+}
+
+/// `a IS [NOT] DISTINCT FROM b OR c` is `(a IS [NOT] DISTINCT FROM b) OR c`, as in PostgreSQL (#810).
+#[tokio::test]
+async fn distinct_from_ends_before_and_and_or() {
+    let (_dir, lake) = temp_lake();
+    let s = session(lake.clone());
+    for (sql, right) in [
+        ("SELECT true IS DISTINCT FROM true OR true", "true"),
+        ("SELECT false IS NOT DISTINCT FROM true AND false", "false"),
+        ("SELECT 1 IS DISTINCT FROM 2 OR 3 IS DISTINCT FROM 3", "true"),
+        ("SELECT false AND true IS DISTINCT FROM false OR true", "true"),
+        ("SELECT NOT true IS DISTINCT FROM true AND false", "false"),
+        ("SELECT (SELECT true IS DISTINCT FROM true OR true)", "true"),
+        ("SELECT true IS DISTINCT FROM NULL IS DISTINCT FROM false IS NULL IN (true) OR false", "false"),
+        ("SELECT false IS DISTINCT FROM NULL IS NULL IN (false) OR false", "true"),
+        ("SELECT 1 IS DISTINCT FROM 1 IS NULL BETWEEN true AND true OR true", "true"),
+        ("SELECT count(*) = 1 FROM (VALUES (true)) v(a) WHERE a IS DISTINCT FROM true OR a", "true"),
+    ] {
+        let answer = rows(&s, sql).await.remove(0);
+        assert_eq!(array_value_to_string(answer.column(0), 0).unwrap(), right, "{sql}");
+    }
+
+    // A condition by itself, as in a rule.
+    let columns = Schema::new(vec![Field::new("a", DataType::Boolean, true)]).to_dfschema().unwrap();
+    for (sql, right) in [
+        ("a IS DISTINCT FROM true OR a", "a IS DISTINCT FROM Boolean(true) OR a"),
+        ("a AND a IS NOT DISTINCT FROM true OR a", "a AND a IS NOT DISTINCT FROM Boolean(true) OR a"),
+    ] {
+        let condition = s.expression(sql, &columns).unwrap();
+        assert!(matches!(&condition, Expr::BinaryExpr(or) if or.op == Operator::Or), "{condition}");
+        assert_eq!(condition.to_string(), right);
     }
 }

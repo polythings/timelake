@@ -27,6 +27,7 @@ FOUND_WRONG = (217, 2899)
 """Queries that were wrong with the first version of the engine's rules (#731)."""
 ONLY_LEFT = ("LEFT SEMI JOIN", "LEFT ANTI JOIN")
 GROUPED = 300
+CONDITIONS = 300
 AROUND = (
     "SELECT DISTINCT $key FROM d",
     "SELECT $key, count(*) AS n, sum(v) AS s FROM d GROUP BY $key",
@@ -223,6 +224,43 @@ class Grouped(Query):
         return f"WITH d AS ({self.several()}) {around}"
 
 
+class Conditions(Query):
+    """A random query whose conditions have no brackets, except around some parts of them (#810)."""
+
+    def part(self, columns: list[str], depth: int) -> str:
+        """An answer of yes, no, or NULL."""
+        kind, column, other = self.rng.random(), *self.rng.sample(columns, 2)
+        if kind < 0.3:
+            return self.rng.choice(["a.p", "a.q", "b.p", "b.q", "true", "false"])
+        if kind < 0.6:
+            return f"{column} {self.rng.choice(['=', '<', '<>'])} {self.rng.choice([other, f'{other} + 1', '3'])}"
+        if kind < 0.75 and depth < 2:
+            return f"({self.chain(columns, depth + 1)})"
+        operator = self.rng.choice(["IS DISTINCT FROM", "IS NOT DISTINCT FROM"])
+        return f"({column} {operator} {self.rng.choice([other, f'{other} + 1', '3', 'NULL'])})"
+
+    def chain(self, columns: list[str], depth: int = 0) -> str:
+        """Answers with `NOT`, `AND`, `OR`, and `IS [NOT] DISTINCT FROM` between them."""
+        term = self.part(columns, depth)
+        if self.rng.random() < 0.6:
+            term += f" {self.rng.choice(['IS DISTINCT FROM', 'IS NOT DISTINCT FROM'])} {self.part(columns, depth)}"
+            term += self.rng.choice(["", "", "", " IS NULL"])
+        if self.rng.random() < 0.3:
+            term = f"NOT {term}"
+        if self.rng.random() < 0.6:
+            term += f" {self.rng.choice(['AND', 'OR'])} {self.chain(columns, depth)}"
+        return term
+
+    def sql(self) -> str:
+        sides = [
+            f"({select('*, k < 3 AS p, v < 4 AS q', f'x.t{self.rng.randrange(len(SIZES))}')}) {alias}" for alias in "ab"
+        ]
+        columns = [f"{alias}.{name}" for alias in "ab" for name in COLUMNS]
+        source = f" {self.rng.choice(['JOIN', 'LEFT JOIN'])} ".join(sides)
+        found = f"a.id AS x, b.id AS y, {self.chain(columns)} AS z"
+        return select(found, source, "ON a.id = b.id AND", self.chain(columns), "WHERE", self.chain(columns))
+
+
 def is_sorted(sql: str) -> bool:
     """Whether the whole query has an `ORDER BY`, and not only a part in parentheses."""
     return " ORDER BY " in sql.rpartition(")")[2]
@@ -250,8 +288,9 @@ def test_joins_give_the_rows_that_duckdb_gives(tmp_path: Path, filters: str):
     }
     lake = timelake.Lake(warehouse, settings=settings)
     wrong = []
-    queries = [Query(seed) for seed in (*range(QUERIES), *FOUND_WRONG)]
-    for query in (*queries, *(Grouped(seed) for seed in range(GROUPED))):
+    queries: list[Query] = [Query(seed) for seed in (*range(QUERIES), *FOUND_WRONG)]
+    queries += [Grouped(seed) for seed in range(GROUPED)] + [Conditions(seed) for seed in range(CONDITIONS)]
+    for query in queries:
         sql = query.sql()
         expected = duck.execute(sql.replace("LEFT SEMI", "SEMI").replace("LEFT ANTI", "ANTI")).fetchall()
         rows = [tuple(row.values()) for row in pa.table(lake.sql(sql)).to_pylist()]
@@ -261,3 +300,23 @@ def test_joins_give_the_rows_that_duckdb_gives(tmp_path: Path, filters: str):
         if rows != expected:
             wrong.append(f"{len(rows)} rows, not {len(expected)}: {sql}")
     assert not wrong, "\n".join(wrong)
+
+
+def test_conditions_mean_what_they_mean_with_brackets(tmp_path: Path):
+    """Conditions whose answer is another one with other brackets (#810). DuckDB has no `IS NULL IN` without them."""
+    lake = timelake.Lake(tmp_path)
+    for sql, brackets in (
+        ("true IS DISTINCT FROM true OR true", "(true IS DISTINCT FROM true) OR true"),
+        ("false IS NOT DISTINCT FROM true AND false", "(false IS NOT DISTINCT FROM true) AND false"),
+        ("1 IS DISTINCT FROM 2 OR 3 IS DISTINCT FROM 3", "(1 IS DISTINCT FROM 2) OR (3 IS DISTINCT FROM 3)"),
+        ("false IS DISTINCT FROM NULL IS NULL IN (false)", "((false IS DISTINCT FROM NULL) IS NULL) IN (false)"),
+        (
+            "true IS DISTINCT FROM NULL IS DISTINCT FROM false IS NULL IN (true) OR true",
+            "((((true IS DISTINCT FROM NULL) IS DISTINCT FROM false) IS NULL) IN (true)) OR true",
+        ),
+    ):
+        (expected,) = duckdb.execute(f"SELECT {brackets}").fetchall()
+        assert tuple(pa.table(lake.sql(f"SELECT {sql} AS x")).to_pylist()[0].values()) == expected, sql
+    # Not supported, so an error and no other answer.
+    with pytest.raises(Exception, match="Collate"):
+        lake.sql("SELECT 'a' IS DISTINCT FROM 'b' COLLATE \"C\" OR true")

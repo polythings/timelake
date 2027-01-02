@@ -784,7 +784,7 @@ fn read_columns(
     projection: Option<&[usize]>,
     keys: &[String],
 ) -> DfResult<(Vec<usize>, Vec<usize>)> {
-    let requested: Vec<usize> = projection.map_or_else(|| (0..schema.fields().len()).collect());
+    let requested: Vec<usize> = projection.map_or_else(|| (0..schema.fields().len()).collect(), <[usize]>::to_vec);
     let mut read = requested.clone();
     for k in keys {
         let i = schema.index_of(k)?;
