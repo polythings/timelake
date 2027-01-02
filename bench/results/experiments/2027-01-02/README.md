@@ -9,4 +9,5 @@
 - [Raw rows of many series over some hours](series/README.md) ([decision 88](../../../../spec/decisions/0088-large-files-merged-in-parts.md))
 - [What it costs to take the filter from joins that could wait for ever](join-waits/README.md) ([decision 90](../../../../spec/decisions/0090-joins-without-a-wait.md))
 - [What it costs to sort a join by both sides](join-order/README.md) ([decision 91](../../../../spec/decisions/0091-one-order-after-a-join.md))
+- [Buckets from narrower buckets and rows](mixed-buckets/README.md) ([decision 93](../../../../spec/decisions/0093-no-mixed-buckets.md))
 - [Apache IoTDB and Apache Cassandra beside Timelake](iot-databases/README.md)

@@ -152,4 +152,5 @@ export const DECISION_PAGES: Record<string, () => Promise<{ default: MDXContent 
   "0090-joins-without-a-wait": () => import("@spec/decisions/0090-joins-without-a-wait.md"),
   "0091-one-order-after-a-join": () => import("@spec/decisions/0091-one-order-after-a-join.md"),
   "0092-constants-below-outer-joins": () => import("@spec/decisions/0092-constants-below-outer-joins.md"),
+  "0093-no-mixed-buckets": () => import("@spec/decisions/0093-no-mixed-buckets.md"),
 }
