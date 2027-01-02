@@ -135,21 +135,21 @@ async fn a_rollup_that_fails_takes_no_turns_of_others() {
     check_buckets(&store, "none fails").await;
 }
 
+/// Maintenance with steps so small that each counts as a long one.
+async fn maintain_in_short_steps(store: Arc<FaultyStore>, limit: Option<Duration>) -> Result<MaintainReport> {
+    let storage = Storage::from_store(store, "memory://test").refresh_in(3);
+    let raw = Lake::with_storage(storage, "memory://test/wh").table("iot.r").await?;
+    let options = MaintainOptions { max_refresh_time: limit, compact: false, expire: false, ..Default::default() };
+    Ok(raw.maintain(options).await?.1)
+}
+
 /// Maintenance is killed each time that it computes days, and writes nothing about that any more. The rollup that comes
 /// after days still gets all rows, and days do once nothing kills it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rollup_that_kills_its_run_holds_up_no_other() {
     for limit in [None, Some(Duration::from_secs(600))] {
         let store = loaded().await;
-        let options = MaintainOptions { max_refresh_time: limit, compact: false, expire: false, ..Default::default() };
-        let run = |store: Arc<FaultyStore>| {
-            let options = options.clone();
-            tokio::spawn(async move {
-                let storage = Storage::from_store(store, "memory://test").refresh_in(3);
-                let raw = Lake::with_storage(storage, "memory://test/wh").table("iot.r").await?;
-                raw.maintain(options).await
-            })
-        };
+        let run = |store: Arc<FaultyStore>| tokio::spawn(maintain_in_short_steps(store, limit));
         for age in [30, 31, 32] {
             table(&store, "r").await.append(&[days(&[age], 5, &[1, 2])], no_maintenance()).await.unwrap();
             crate::flush().await;
@@ -183,14 +183,12 @@ async fn two_rollups_that_kill_their_runs_take_turns() {
         crate::flush().await;
         let mut day = store.hold(Op::Put, "iot/r_day/data/");
         let mut week = store.hold(Op::Put, "iot/r_week/data/");
-        let run = {
-            let store = Arc::clone(&store);
-            tokio::spawn(async move { maintain_with(&store, MaintainOptions::default()).await.map(|_| ()) })
-        };
+        let run = tokio::spawn(maintain_in_short_steps(Arc::clone(&store), None));
         tried.push(tokio::select! { _ = day.arrived() => "day", _ = week.arrived() => "week" });
         run.abort();
         assert!(run.await.unwrap_err().is_cancelled());
         std::mem::drop((day, week));
+        store.open_gates();
         crate::flush().await;
     }
     assert_eq!(tried, ["day", "week", "day", "week"]);
