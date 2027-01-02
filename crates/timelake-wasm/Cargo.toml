@@ -43,9 +43,6 @@ arrow-schema = "60.2"
 arrow-select = "60.2"
 parquet = { version = "60.2", default-features = false, features = ["arrow", "zstd", "snap"] }
 chrono = { version = "0.4", default-features = false, features = ["alloc"] }
-# ahash (through arrow) seeds from getrandom 0.2, which needs its JavaScript backend on wasm32. The writer's own random
-# numbers come from loko's JsRandom.
-getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
 
 [profile.release]
 opt-level = "s"

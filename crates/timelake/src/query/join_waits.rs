@@ -18,7 +18,9 @@ use datafusion::error::Result as DfResult;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
-use datafusion::physical_plan::joins::{CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PartitionMode};
+use datafusion::physical_plan::joins::{
+    CrossJoinExec, HashJoinExec, HashJoinExecBuilder, NestedLoopJoinExec, PartitionMode,
+};
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::tree_node::PlanContext;
@@ -42,7 +44,7 @@ impl PhysicalOptimizerRule for NoWaitForSkipped {
 
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> DfResult<Arc<dyn ExecutionPlan>> {
         // Most plans have no such join, and are not built again.
-        if !plan.exists(|node| Ok(waits_for_all(node)))? {
+        if !plan.exists(|node| Ok(waiting(node).is_some()))? {
             return Ok(plan);
         }
         let without = Step::new_default(plan).transform_down(|mut step| {
@@ -51,22 +53,34 @@ impl PhysicalOptimizerRule for NoWaitForSkipped {
             for (input, skipped) in step.children.iter_mut().zip(below) {
                 input.data = skipped;
             }
-            Ok(if skipped && waits_for_all(&step.plan) {
-                step.plan = Arc::clone(&step.plan).reset_state()?;
-                Transformed::yes(step)
-            } else {
-                Transformed::no(step)
-            })
+            let waiting = if skipped { waiting(&step.plan) } else { None };
+            let Some(join) = waiting else { return Ok(Transformed::no(step)) };
+            step.plan = without_filter(join)?;
+            Ok(Transformed::yes(step))
         });
         without.data().map(|step| step.plan)
     }
 }
 
-/// Whether `node` is a join that waits for each of its partitions, also for one that is dropped.
-fn waits_for_all(node: &Arc<dyn ExecutionPlan>) -> bool {
-    node.downcast_ref::<HashJoinExec>().is_some_and(|join| {
+/// `node` if it is a join that waits for each of its partitions, also for one that is dropped.
+fn waiting(node: &Arc<dyn ExecutionPlan>) -> Option<&HashJoinExec> {
+    node.downcast_ref::<HashJoinExec>().filter(|join| {
         *join.partition_mode() == PartitionMode::CollectLeft && !join.dynamic_expressions_produced().is_empty()
     })
+}
+
+/// `join`, made again, as the optimizer makes one before it hands out filters.
+fn without_filter(join: &HashJoinExec) -> DfResult<Arc<dyn ExecutionPlan>> {
+    let [left, right] = [join.left(), join.right()].map(Arc::clone);
+    HashJoinExecBuilder::new(left, right, join.on.clone(), join.join_type)
+        .with_filter(join.filter.clone())
+        .with_projection_ref(join.projection.clone())
+        .with_partition_mode(join.mode)
+        .with_null_equality(join.null_equality)
+        .with_null_aware(join.null_aware)
+        .with_null_aware_value_keys(join.null_aware_value_keys)
+        .with_fetch(join.fetch())
+        .build_exec()
 }
 
 /// For each input of `node`, whether a partition of it can be skipped, if those of `node` can be as `skipped` says.

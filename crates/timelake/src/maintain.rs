@@ -1760,11 +1760,13 @@ mod tests {
 
     /// Each request to delete metadata files goes out only while the table is there: one that was dropped
     /// without a marker and created again during the first keeps the files the second would name. On S3 a
-    /// request deletes 250, and where each file takes its own, they go one after the other. So it is on a
+    /// request deletes 250, on Google Cloud 100, and where each file takes its own, they go one after the other. So it is on a
     /// store that gives no `ETag`s.
     #[tokio::test]
     async fn a_drop_between_two_deletes_ends_the_pruning() {
-        for (base, at_once, e_tags) in [("s3://test", 250, true), ("s3://test", 250, false), ("gs://test", 1, true)] {
+        for (base, at_once, e_tags) in
+            [("s3://test", 250, true), ("s3://test", 250, false), ("gs://test", 100, true), ("http://test", 1, true)]
+        {
             let store = Arc::new(crate::testing::FaultyStore::default());
             if !e_tags {
                 store.forget_e_tags();
