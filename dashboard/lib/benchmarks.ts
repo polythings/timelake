@@ -54,6 +54,8 @@ const RunHeaderSchema = z.object({
   systems: z.record(z.string(), z.object({ title: z.string(), readers: z.array(z.string()) })).optional(),
   versions: z.record(z.string(), z.string()),
   runs: z.number(),
+  /** Seconds that a query's first run and its repeats have together; absent in runs before 2027-01-02. */
+  timeout_s: z.number().optional(),
   live_interval_s: z.number().optional(),
   concurrency: z.array(z.number()).optional(),
   imported: z.string().optional(),
@@ -540,9 +542,16 @@ export const runInfo = (run: Run): RunInfo => ({
 
 /**
  * A query that failed or timed out: the engine's name, the query, its checkpoint and status, and whether its timeout may
- * be the harness's fault.
+ * be the harness's fault. `limit` is the time it had, in seconds, if it timed out and the run says so.
  */
-export type Failure = { engine: string; query: string; checkpoint: string; status: string; doubtful: boolean }
+export type Failure = {
+  engine: string
+  query: string
+  checkpoint: string
+  status: string
+  doubtful: boolean
+  limit?: number
+}
 
 /** Queries that failed or timed out. */
 export function failures(run: Run): Failure[] {
@@ -554,6 +563,7 @@ export function failures(run: Run): Failure[] {
       checkpoint: q.checkpoint,
       status: q.status,
       doubtful: timeoutInDoubt(FAULTS, run.header, q),
+      limit: q.status === "timeout" ? run.header.timeout_s : undefined,
     }))
 }
 

@@ -10,8 +10,8 @@
 # connections the ports from there to 60999, and one of them could have a server's.
 # They listen on this machine only: their passwords are no secret.
 # Names: timescaledb clickhouse questdb influxdb3 influxdb3-defaults postgres (DuckLake's catalog)
-# IoTDB has no container here: it runs from its project's archive, on Linux, with the JDK of jdk.sh. It is started only
-# by name: iotdb
+# IoTDB and Cassandra have no container here: they run from their projects' archives, on Linux, with the JDK of jdk.sh.
+# They are started only by name: iotdb cassandra cassandra-defaults
 set -euo pipefail
 source "$(dirname "$0")/jdk.sh"
 DIR=${BENCH_SERVERS_DIR:-$(cd "$(dirname "$0")/.." && pwd)/data/servers}
@@ -24,6 +24,8 @@ POSTGRES=postgres:18.7
 INFLUXDB=influxdb:3.12.1-core
 IOTDB=2.0.12
 IOTDB_SHA512=a6c5dd40a7220840f73176ef7fbcd2c4757be552a8604837f28a7e89ed3192d1d4bd2038d86904ed7edfb5a620b1b9863c6eed5619851486f5aac4c6bdfbe0d4
+CASSANDRA=5.0.9
+CASSANDRA_SHA512=beaf3df6342ef1a0ccc83fa80214f250b32c35cfbb1af591b00e3fd539eef0915bc3b89f0e7ae73f6d50cbb03f6075c4e4cf32d3c46ff9c33f745542fcc925df
 INFLUXDB_FILE_LIMIT=100000  # InfluxDB 3 Core's default is 432 files, about 3 days in 10-minute files
 
 # start <name> <image> [docker run options...] [-- command...]
@@ -100,6 +102,34 @@ iotdb() {
   echo "iotdb: started ($IOTDB)"
 }
 
+# One Cassandra node: `cassandra` with cassandra_latest.yaml, which the project ships for evaluating the version, and
+# `cassandra-defaults` with cassandra.yaml. Its own ports plus 20000, and one more for the defaults. Dropped tables
+# leave no snapshots, which would fill the disk. CASSANDRA_HEAP (such as 4G): by default a quarter of the machine's
+# memory, and 8 GB at most.
+cassandra() {
+  local name=$1 more=0 yaml=cassandra_latest.yaml home=$bench/.bin/cassandra-$CASSANDRA to=$DIR/$1
+  [ "$name" = cassandra-defaults ] && more=1 yaml=cassandra.yaml
+  if [ -n "$(pids "$name")" ]; then echo "$name: running ($CASSANDRA)"; return; fi
+  jdk
+  fetch "https://archive.apache.org/dist/cassandra/$CASSANDRA/apache-cassandra-$CASSANDRA-bin.tar.gz" sha512sum \
+    $CASSANDRA_SHA512 "$home"
+  mkdir -p "$to" && rm -rf "$to/conf" "$to/bin" "$to/pids" && cp -r "$home/conf" "$home/bin" "$to" && : > "$to/log"
+  ln -sfn "$home/lib" "$to/lib"  # it writes beside its programs
+  cp "$home/conf/$yaml" "$to/conf/cassandra.yaml"
+  sed -i -E -e "s/^native_transport_port:.*/native_transport_port: $((29042 + more))/" \
+    -e "s/^storage_port:.*/storage_port: $((27000 + 2 * more))/; s/127\.0\.0\.1:7000/127.0.0.1:$((27000 + 2 * more))/" \
+    -e "s/^ssl_storage_port:.*/ssl_storage_port: $((27001 + 2 * more))/; s/^auto_snapshot:.*/auto_snapshot: false/" \
+    "$to/conf/cassandra.yaml"
+  sed -i "s/^JMX_PORT=.*/JMX_PORT=$((27199 + more))/" "$to/conf/cassandra-env.sh"
+  (
+    export CASSANDRA_CONF=$to/conf CASSANDRA_LOG_DIR=$to/logs
+    [ -n "${CASSANDRA_HEAP:-}" ] && export MAX_HEAP_SIZE=$CASSANDRA_HEAP
+    launch "$name" bash "$to/bin/cassandra" -f -R
+  )
+  wait_for "$name" grep -q "Startup complete" "$to/log"
+  echo "$name: started ($CASSANDRA)"
+}
+
 # wait_for <name> <command...>: until the command succeeds. After SERVERS_WAIT seconds (120), it says which server didn't
 # come up, and the end of its log. The command needs a time limit of its own.
 wait_for() {
@@ -149,7 +179,8 @@ up() {
       wait_for postgres docker exec timelake-bench-postgres pg_isready -q -t 5 -h 127.0.0.1 -U postgres
       ;;
     iotdb) iotdb ;;
-    *) echo "unknown server $1 (${ALL[*]} iotdb)" >&2; return 1 ;;
+    cassandra | cassandra-defaults) cassandra "$1" ;;
+    *) echo "unknown server $1 (${ALL[*]} iotdb cassandra cassandra-defaults)" >&2; return 1 ;;
   esac
 }
 
@@ -161,6 +192,7 @@ env_vars() {
   echo "export BENCH_INFLUXDB_URL=http://localhost:28181"
   echo "export BENCH_INFLUXDB_DEFAULTS_URL=http://localhost:28182"
   echo "export BENCH_IOTDB=localhost:26667"
+  echo "export BENCH_CASSANDRA=localhost:29042 BENCH_CASSANDRA_DEFAULTS=localhost:29043"
 }
 
 cmd=${1:-}
@@ -172,7 +204,7 @@ case $cmd in
   down)
     for n in "${names[@]}"; do
       case $n in
-        iotdb) stop "$n" ;;
+        iotdb | cassandra | cassandra-defaults) stop "$n" ;;
         *) docker rm -f "timelake-bench-$n" > /dev/null 2>&1 || true ;;
       esac
     done

@@ -1,0 +1,65 @@
+"""Random queries in Timelake and in DuckDB, each wrong answer printed.
+
+random_queries.py CLASS FIRST COUNT PROCESSES, in the repository's folder, with `timelake` and `duckdb` installed. CLASS is
+`Grouped` or `Query` of `test_joins.py`. A seed is a query.
+"""
+
+import collections
+import multiprocessing
+import sys
+import tempfile
+
+import duckdb
+import pyarrow as pa
+
+import timelake
+
+sys.path.insert(0, "crates/timelake-py/tests")
+import test_joins
+
+MOST_ROWS = 20_000
+SETTINGS = {"datafusion.execution.target_partitions": "4", "timelake.query_timeout": "20s"}
+make, first, count, processes = getattr(test_joins, sys.argv[1]), *map(int, sys.argv[2:5])
+
+
+def compare(seeds):
+    """What came of each seed's query: `right`, `wrong`, or why it wasn't compared."""
+    duck = duckdb.connect()
+    duck.execute("SET threads=1; CREATE SCHEMA x")
+    found = []
+    with tempfile.TemporaryDirectory() as folder:
+        lake = timelake.Lake(folder)
+        for i, rows in enumerate(test_joins.tables()):
+            duck.register("data", rows)
+            duck.execute(f"CREATE TABLE x.t{i} AS FROM data")
+            table = lake.create_table(f"x.t{i}", rows.schema)
+            for start in range(0, len(rows), 5):
+                table.append(rows.slice(start, 5))
+        lake = timelake.Lake(folder, settings=SETTINGS)
+        for seed in seeds:
+            sql = make(seed).sql()
+            expected = duck.execute(sql.replace("LEFT SEMI", "SEMI").replace("LEFT ANTI", "ANTI")).fetchmany(MOST_ROWS + 1)
+            if len(expected) > MOST_ROWS:
+                found.append(("too many rows", seed, sql))
+                continue
+            try:
+                answer = pa.table(lake.sql(sql))
+            except Exception as error:
+                found.append((str(error)[:100], seed, sql))
+                continue
+            rows = list(zip(*(column.to_pylist() for column in answer.columns), strict=True))
+            if " ORDER BY " not in sql.rpartition(")")[2]:
+                rows, expected = test_joins.in_order(rows), test_joins.in_order(expected)
+            found.append(("right" if rows == expected else "wrong", seed, sql))
+    return found
+
+
+if __name__ == "__main__":
+    step = max(1, count // (processes * 8))
+    parts = [range(start, min(start + step, first + count)) for start in range(first, first + count, step)]
+    with multiprocessing.get_context("spawn").Pool(processes) as pool:
+        found = [one for part in pool.imap_unordered(compare, parts) for one in part]
+    print(sys.argv[1], first, count, dict(collections.Counter(what for what, _, _ in found)))
+    for what, seed, sql in sorted(found, key=lambda one: len(one[2])):
+        if what != "right":
+            print(what, seed, sql)

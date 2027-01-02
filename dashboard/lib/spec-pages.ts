@@ -143,6 +143,8 @@ export const DECISION_PAGES: Record<string, () => Promise<{ default: MDXContent 
   "0080-temporary-files-are-closed": () => import("@spec/decisions/0080-temporary-files-are-closed.md"),
   "0081-rows-of-series-first": () => import("@spec/decisions/0081-rows-of-series-first.md"),
   "0082-open-files-of-the-process": () => import("@spec/decisions/0082-open-files-of-the-process.md"),
+  "0083-only-true-keys": () => import("@spec/decisions/0083-only-true-keys.md"),
   "0085-iotdb-table-model": () => import("@spec/decisions/0085-iotdb-table-model.md"),
+  "0086-cassandra-layouts": () => import("@spec/decisions/0086-cassandra-layouts.md"),
   "0089-narrower-rollups-first": () => import("@spec/decisions/0089-narrower-rollups-first.md"),
 }

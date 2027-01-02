@@ -128,7 +128,7 @@ def test_clickbench_queries_come_from_the_download_cache(tmp_path: Path, monkeyp
     assert clickbench_queries("duckdb-parquet-partitioned") == [("q00", "SELECT 1;"), ("q01", "SELECT 2;")]
 
 
-@pytest.mark.parametrize("name", ["weekly", "iiot", "lakehouse"])
+@pytest.mark.parametrize("name", ["weekly", "iiot", "lakehouse", "iot-databases"])
 def test_the_profiles_name_real_workloads_systems_and_scales(name: str) -> None:
     profile = tomllib.loads((BENCH / "profiles" / f"{name}.toml").read_text())
     assert {Tuning(t) for t in profile.get("tunings", [Tuning.TUNED])}  # a tuning that doesn't exist raises
