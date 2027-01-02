@@ -4,12 +4,14 @@
 pub mod common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use arrow::array::{Array, Int64Array, RecordBatch};
 use arrow::compute::cast;
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::util::display::array_value_to_string;
 use common::{no_maintenance, session, temp_lake};
+use futures::StreamExt;
 use timelake::{Session, TableOptions};
 
 const TABLES: usize = 5;
@@ -490,5 +492,45 @@ async fn both_sides(ctx: &Session) {
             let sql = format!("SELECT p.id, q.b FROM {from} ORDER BY p.id, q.b");
             assert_eq!(in_order(ctx, &sql).await, "11 11 12 12 21", "{sql}");
         }
+    }
+}
+
+/// A join whose build side is empty in some partitions ends there without a look at its other side. A join below it that
+/// has one build side for all partitions must not wait for those (#796).
+#[tokio::test]
+async fn a_join_ends_if_a_partition_of_it_is_skipped() {
+    let (_dir, lake) = temp_lake();
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+    for (name, ids) in [("few", 1..4), ("many", 0..40)] {
+        let table = lake.create_table(&format!("x.{name}"), &schema, TableOptions::default()).await.unwrap();
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(ids))]).unwrap();
+        table.append(&[batch], no_maintenance()).await.unwrap();
+    }
+    let ctx = Session::with_config(lake, Session::config().with_target_partitions(4));
+    // The planner doesn't know how many rows a join on `<` gives, so it reads both sides of the join above in partitions.
+    // `a` has the ids 1, 1, and 2, so two or three of its four partitions are empty.
+    let a = "(SELECT l.id FROM x.few l JOIN x.few r ON l.id < r.id) a";
+    let more = "(SELECT l.id FROM x.many l JOIN x.few r ON l.id < r.id) o";
+    let counts = format!("(SELECT m.id, count(*) AS n FROM x.many m LEFT JOIN {more} ON m.id = o.id GROUP BY m.id) c");
+    let b = format!("(SELECT c.id, c.n FROM x.few f JOIN {counts} ON f.id = c.id) b");
+    let in_time = async |sql: &str| {
+        let answer =
+            tokio::time::timeout(Duration::from_secs(60), async { ctx.sql(sql).await.unwrap().collect().await });
+        answer.await.unwrap_or_else(|_| panic!("never ends: {sql}"))
+    };
+    for join in ["JOIN", "LEFT JOIN", "RIGHT JOIN"] {
+        let sql = format!("SELECT a.id, b.n FROM {a} {join} {b} ON a.id = b.id");
+        let all = if join == "RIGHT JOIN" { 4 } else { 3 };
+        for (end, expected) in [("", all), ("ORDER BY a.id", all), ("LIMIT 1", 1), ("LIMIT 50", all)] {
+            let rows = in_time(&format!("{sql} {end}")).await.unwrap();
+            assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), expected, "{join} {end}");
+        }
+        // An error in one partition ends the others, and so does a reader that leaves.
+        in_time(&format!("SELECT 1 / (n - 2) FROM ({sql}) d")).await.unwrap_err();
+        let mut rows = ctx.sql(&sql).await.unwrap().execute_stream().await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(60), rows.next()).await.expect("never ends");
+        assert!(first.is_some_and(|rows| rows.is_ok()), "{join}");
+        drop(rows);
+        assert!(in_time(&sql).await.is_ok(), "{join}");
     }
 }

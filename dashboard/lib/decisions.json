@@ -793,6 +793,32 @@
     "issues": [771]
   },
   {
+    "number": 90,
+    "slug": "0090-joins-without-a-wait",
+    "title": "Joins whose partitions can be skipped give no filter to scans",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2027-01-02",
+    "confidence": "high",
+    "rawData": "some",
+    "summary": "Joins with one build side for all partitions give no filter to scans if a step above can leave out single partitions of them (`query/join_waits.rs`). These queries read more, here 2.3 times as long, but they end. All other joins keep their filters.",
+    "specs": [23],
+    "issues": [796]
+  },
+  {
+    "number": 91,
+    "slug": "0091-one-order-after-a-join",
+    "title": "A join is sorted by one side only",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2027-01-02",
+    "confidence": "high",
+    "rawData": "some",
+    "summary": "`query/null_padding.rs` puts its step below the side whose order a hash join or sort-merge join doesn't keep, and above sort-merge joins. This part of the file stays with DataFusion 56, and goes with 57.",
+    "specs": [23],
+    "issues": [809]
+  },
+  {
     "number": 92,
     "slug": "0092-constants-below-outer-joins",
     "title": "Columns that NULL is put into don't count as constants",
