@@ -60,6 +60,15 @@ some, since the command line program ended before its tasks had.
 | Sort of 100 million rows, limit of 200 MB | 4.8 / 229 / 203 | 4.7 / 212 / 62 | 4.7 / 209 / 122 |
 | 75 million groups, limit of 200 MB | 3.0 / 268 / 267 | 3.0 / 265 / 61 | 2.9 / 255 / 127 |
 
+**Refreshes of files that don't overlap,** the case of decision 80 with 4 million series, 3 rounds on the same machine, in the same
+units:
+
+| Memory limit | Before | Open for one block |
+|---|--:|--:|
+| 64 MB | 11.7 / 1,158 / 34 | 11.7 / 1,181 / 28 |
+| 256 MB | 7.4 / 1,497 / 42 | 7.5 / 1,508 / 19 |
+| 1 GB | 6.0 / 1,527 / 33 | 6.0 / 1,547 / 16 |
+
 **Sizes of a block,** 4 rounds while other jobs ran, so only large differences count. The fastest run in seconds / the most memory in MB:
 
 | | 8 KB | 32 KB | 128 KB | 1 MB |

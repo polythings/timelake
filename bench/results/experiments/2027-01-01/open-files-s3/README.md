@@ -17,6 +17,7 @@ fans and time.
   one call. `disk` is the size of the temporary disk, a tmpfs. `before` is commit f37ffc3df.
 - `queries.jsonl`: 200,000 fans, a local disk, 7 rounds on a machine where nothing else ran. `closed` is what was chosen, `kept` the
   same with the last 64 files kept open.
+- `refresh.jsonl`: the refreshes of [`open-files/files.py.txt`](../open-files/files.py.txt) with `SERIES=4000000 MEMORY="" RUNS=3`.
 - `blocks.jsonl`: the same with other sizes of a block, 4 rounds on a machine with other jobs, so only large differences count. The
   numbers are per case: median, fastest, and slowest, in seconds, the most memory, and the most open files.
 
