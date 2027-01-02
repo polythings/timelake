@@ -1061,6 +1061,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - The engine uses DataFusion 56 and Arrow 60 ([#193](https://github.com/polythings/timelake/issues/193)). Programs that use the
   Rust crate have to use these versions, too. What changes in queries:
   - `value IN (0, 2, 3, 4)` finds `-0.0`, as `value = 0` does.
+  - `min` and `max` of each group are right with `NaN` among the values: `max` is `NaN`, and `min` the least number. They could
+    be any of the numbers, without an error. Rollups keep what they have stored until a bucket is computed again
+    ([#830](https://github.com/polythings/timelake/issues/830)).
   - `a IS DISTINCT FROM b OR c` is `(a IS DISTINCT FROM b) OR c`. It was `a IS DISTINCT FROM (b OR c)`, so a query could give
     wrong rows without an error ([#810](https://github.com/polythings/timelake/issues/810)).
   - A named window in brackets counts: `OVER (w ORDER BY time)` left out what `w` says, without an error
@@ -1069,6 +1072,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   - `CREATE EXTERNAL TABLE … STORED AS PARQUET` no longer believes a file that says it is sorted. If it wasn't,
     its rows could come in the wrong order without an error. DataFusion's own `register_parquet` still believes it.
 - Files on Google Cloud Storage are deleted in requests of up to 100.
+- Decimals with more than 18 digits are written with a dictionary if their values repeat. Such columns took 41 to 43% less space in
+  two made-up tables, and 3% more in one without repeated values.
+- In files that `COPY … TO` writes, the bounds of float columns follow an order that is new in the Parquet format. Programs that
+  don't know it yet, such as PyArrow 26, leave these bounds out and read all row groups. Files of tables are as before, except
+  for columns with `NaN`.
 - Queries about what has arrived read the last-value index instead of data files: whether there is a row since some time
   (`LIMIT 1`, `EXISTS`), `max(time)`, of all or for each series, which series have rows, and how many (`count(DISTINCT tag)`)
   (#57). On S3, in a table of 10,000 series with a new file each minute, and 2 cores, they take

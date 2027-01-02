@@ -117,7 +117,7 @@ async fn distinct_from_ends_before_and_and_or() {
 
 /// Queries that DataFusion 55 answered with other rows or with an error, and DataFusion 56 answers as DuckDB does.
 #[tokio::test]
-async fn windows_and_joins_that_datafusion_55_had_wrong() {
+async fn what_datafusion_55_had_wrong() {
     let (_dir, lake) = temp_lake();
     let (readings, two) =
         ("(VALUES (1, 5), (2, 7), (3, 7)) t(id, v)", "(SELECT id, 2 AS k FROM (VALUES (1), (2)) t(id))");
@@ -138,6 +138,13 @@ async fn windows_and_joins_that_datafusion_55_had_wrong() {
                 "SELECT count(*) OVER u AS n FROM {readings} WINDOW w AS (PARTITION BY v), u AS (w ORDER BY id) ORDER BY id"
             ),
             "1 1 2",
+        ),
+        // NaN among the values of a group (#830).
+        (
+            "",
+            "SELECT unnest([min(v), max(v)]) AS n FROM (VALUES (1, 1.0::double), (1, 'NaN'), (1, 3.0)) t(g, v) GROUP BY g"
+                .into(),
+            "1.0 NaN",
         ),
         // A window sorted by a constant of one side of a join (#813).
         ("", format!("SELECT count(*) OVER (ORDER BY b.k) AS n FROM {of_two} JOIN {two} b ON a.id = b.id"), "1"),
